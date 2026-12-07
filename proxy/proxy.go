@@ -9,8 +9,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
+	stderrors "errors"
 	"io"
-	"math/big"
+	"os"
 	"runtime"
 	"strconv"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
@@ -408,58 +411,86 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return nil
 }
 
-// IsCompleteRecord Is complete tls data record
+// IsCompleteRecord reports whether buffer consists of zero or more complete
+// non-empty TLS ApplicationData records (0x17 0x03 0x03 + uint16 length)
+// without allocating a contiguous copy of the MultiBuffer.
 func IsCompleteRecord(buffer buf.MultiBuffer) bool {
-	b := make([]byte, buffer.Len())
-	if buffer.Copy(b) != int(buffer.Len()) {
-		panic("impossible bytes allocation")
+	totalLen := int(buffer.Len())
+	if totalLen == 0 {
+		return true
 	}
-	var headerLen int = 5
-	var recordLen int
 
-	totalLen := len(b)
-	i := 0
-	for i < totalLen {
-		// record header: 0x17 0x3 0x3 + 2 bytes length
-		if headerLen > 0 {
+	headerIdx := 0
+	recordLen := 0
+	skipBody := 0
+	consumed := 0
+
+	for _, seg := range buffer {
+		if seg == nil {
+			continue
+		}
+		b := seg.Bytes()
+		i := 0
+		for i < len(b) {
+			if skipBody > 0 {
+				avail := len(b) - i
+				if avail < skipBody {
+					skipBody -= avail
+					consumed += avail
+					break
+				}
+				i += skipBody
+				consumed += skipBody
+				skipBody = 0
+				headerIdx = 0
+				continue
+			}
+
+			if headerIdx == 0 && len(b)-i >= 5 {
+				if b[i] != 0x17 || b[i+1] != 0x03 || b[i+2] != 0x03 {
+					return false
+				}
+				recordLen = int(b[i+3])<<8 | int(b[i+4])
+				if recordLen == 0 {
+					return false
+				}
+				i += 5
+				consumed += 5
+				if totalLen-consumed < recordLen {
+					return false
+				}
+				skipBody = recordLen
+				recordLen = 0
+				continue
+			}
+
 			data := b[i]
 			i++
-			switch headerLen {
-			case 5:
+			consumed++
+			switch headerIdx {
+			case 0:
 				if data != 0x17 {
 					return false
 				}
-			case 4:
+			case 1, 2:
 				if data != 0x03 {
 					return false
 				}
 			case 3:
-				if data != 0x03 {
+				recordLen = int(data) << 8
+			case 4:
+				recordLen |= int(data)
+				if recordLen == 0 || totalLen-consumed < recordLen {
 					return false
 				}
-			case 2:
-				recordLen = int(data) << 8
-			case 1:
-				recordLen = recordLen | int(data)
-			}
-			headerLen--
-		} else if recordLen > 0 {
-			remaining := totalLen - i
-			if remaining < recordLen {
-				return false
-			} else {
-				i += recordLen
+				skipBody = recordLen
 				recordLen = 0
-				headerLen = 5
 			}
-		} else {
-			return false
+			headerIdx++
 		}
 	}
-	if headerLen == 5 && recordLen == 0 {
-		return true
-	}
-	return false
+
+	return headerIdx == 0 && skipBody == 0
 }
 
 // ReshapeMultiBuffer prepare multi buffer for padding structure (max 21 bytes)
@@ -507,15 +538,35 @@ func XtlsPadding(b *buf.Buffer, command byte, userUUID *[]byte, longPadding bool
 		testseed = []uint32{900, 500, 900, 256}
 	}
 	randomPadding := func(upper uint32) int64 {
-		if upper == 0 {
+		if upper <= 1 {
 			return 0
 		}
-		value, err := rand.Int(rand.Reader, big.NewInt(int64(upper)))
-		if err != nil {
-			errors.LogDebugInner(ctx, err, "failed to generate padding")
-			return 0
+		if upper <= 1<<16 {
+			limit := uint32(1<<16) - (uint32(1<<16) % upper)
+			var rnd [2]byte
+			for {
+				if _, err := rand.Read(rnd[:]); err != nil {
+					errors.LogDebugInner(ctx, err, "failed to generate padding")
+					return 0
+				}
+				v := uint32(binary.BigEndian.Uint16(rnd[:]))
+				if v < limit {
+					return int64(v % upper)
+				}
+			}
 		}
-		return value.Int64()
+		limit := ^uint32(0) - (^uint32(0)%upper + 1)%upper
+		var rnd [4]byte
+		for {
+			if _, err := rand.Read(rnd[:]); err != nil {
+				errors.LogDebugInner(ctx, err, "failed to generate padding")
+				return 0
+			}
+			v := binary.BigEndian.Uint32(rnd[:])
+			if v <= limit {
+				return int64(v % upper)
+			}
+		}
 	}
 
 	var padding int64
@@ -556,13 +607,21 @@ func XtlsPadding(b *buf.Buffer, command byte, userUUID *[]byte, longPadding bool
 		_, _ = newbuffer.Write(*userUUID)
 		*userUUID = nil
 	}
-	_, _ = newbuffer.Write([]byte{command, byte(contentLen >> 8), byte(contentLen), byte(paddingLen >> 8), byte(paddingLen)})
+	var hdr [5]byte
+	hdr[0] = command
+	hdr[1] = byte(contentLen >> 8)
+	hdr[2] = byte(contentLen)
+	hdr[3] = byte(paddingLen >> 8)
+	hdr[4] = byte(paddingLen)
+	_, _ = newbuffer.Write(hdr[:])
 	if b != nil {
 		_, _ = newbuffer.Write(b.Bytes())
 		b.Release()
 	}
 	newbuffer.Extend(paddingLen)
-	errors.LogDebug(ctx, "XtlsPadding ", contentLen, " ", paddingLen, " ", command)
+	if log.GetSeverity() >= log.Severity_Debug {
+		errors.LogDebug(ctx, "XtlsPadding ", contentLen, " ", paddingLen, " ", command)
+	}
 	return newbuffer
 }
 
@@ -816,10 +875,15 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 			errors.LogDebug(ctx, "CopyRawConn splice")
 			legacyUserCounter := dispatcher.FindSizeStatCounter(writer)
 			nativeUserCounter := dispatcher.FindAccountingCounter(writer)
-			//runtime.Gosched() // necessary
-			timer.SetTimeout(24 * time.Hour) // prevent leak, just in case
+			// Preserve the caller's configured ConnectionIdle timer rather than
+			// overriding it to 24h: copyRawConnCounted refreshes activity per
+			// chunk (and slices trickling reads via rawCopyReadSlice) while
+			// half-open zombie connections still expire at ConnectionIdle.
+			if timer != nil {
+				timer.Update()
+			}
 			if inTimer != nil {
-				inTimer.SetTimeout(24 * time.Hour)
+				inTimer.Update()
 			}
 			return copyRawConnCounted(ctx, tc, readerConn, splicePacer, func(w int64) {
 				if readCounter != nil {
@@ -834,7 +898,9 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 				if nativeUserCounter != nil {
 					nativeUserCounter.Add(w)
 				}
-				timer.Update()
+				if timer != nil {
+					timer.Update()
+				}
 				if inTimer != nil {
 					inTimer.Update()
 				}
@@ -876,8 +942,21 @@ type readFromWriter interface {
 // connection below its configured rate, because a chunk that returns short
 // would have already spent the difference. The cost of paying afterwards is a
 // bounded overshoot of at most one chunk, which SpliceChunkBytes sizes.
+var rawCopyReadSlice = 15 * time.Second
+
+type readDeadlineSetter interface {
+	SetReadDeadline(time.Time) error
+}
+
 func copyRawConnCounted(ctx context.Context, dst readFromWriter, src io.Reader, pacer dispatcher.SplicePacer, onChunk func(int64)) error {
+	rd, hasReadDeadline := src.(readDeadlineSetter)
+	if hasReadDeadline {
+		defer func() { _ = rd.SetReadDeadline(time.Time{}) }()
+	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// The pacer can be retuned without reconnecting. Refresh its bound
 		// before each copy: retaining the initial unlimited 1 MiB chunk would
 		// keep overshooting a later low ceiling by that entire chunk.
@@ -886,6 +965,9 @@ func copyRawConnCounted(ctx context.Context, dst readFromWriter, src io.Reader, 
 			if n := pacer.SpliceChunkBytes(); n > 0 && int64(n) < chunk {
 				chunk = int64(n)
 			}
+		}
+		if hasReadDeadline && rawCopyReadSlice > 0 {
+			_ = rd.SetReadDeadline(time.Now().Add(rawCopyReadSlice))
 		}
 		limited := &io.LimitedReader{R: src, N: chunk}
 		written, err := dst.ReadFrom(limited)
@@ -903,6 +985,12 @@ func copyRawConnCounted(ctx context.Context, dst readFromWriter, src io.Reader, 
 			}
 		}
 		if err != nil {
+			if hasReadDeadline && stderrors.Is(err, os.ErrDeadlineExceeded) {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				continue
+			}
 			if errors.Cause(err) == io.EOF {
 				return nil
 			}
