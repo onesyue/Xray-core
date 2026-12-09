@@ -1,4 +1,9 @@
-//go:build (linux && !android) || freebsd
+//go:build !yue_profile_vless && ((linux && !android) || freebsd)
+
+// The yue_profile_vless half of this file is tun_system_dns_vless.go.
+// v26.10.21-yue.1 still imports app/dns from this probe, and app/dns's DoQ
+// name server imports quic-go. The VLESS role forbids both. go mod vendor
+// restores this build line; re-apply the split with the stub.
 
 package tun
 

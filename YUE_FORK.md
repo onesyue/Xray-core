@@ -520,3 +520,14 @@ is required.
 `AccessTLSBuffers`. The checkptr rule is unchanged (no stored `uintptr`). The
 function additionally accepts `rawInput *bytes.Buffer` so a Go 1.27.3+ stdlib
 does not fault, while REALITY yue.3 stays a by-value `bytes.Buffer`.
+
+### 2026-12-10 consumer overlay carried in the fork (`26042c97..`)
+
+`yue-node` kept five vendor-tree edits that the signed `v26.10.21-yue.3` tag did
+not contain (REALITY fallback shutdown ownership in `transport/internet/reality`
+and `transport/internet/tcp/hub.go`, the VLESS-profile split of
+`proxy/tun/tun_system_dns.go` with `tun_system_dns_vless.go`, and the
+`masque/connectip/proxy.go` HTTPStream error propagation). A clean
+`go mod vendor` deleted them. This commit makes them part of the fork so the
+vendor tree is reproducible from the pin. Tag: `v26.10.21-yue.4`. The tree
+is otherwise identical to `v26.10.21-yue.3`.

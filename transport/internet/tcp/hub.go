@@ -18,12 +18,14 @@ import (
 
 // Listener is an internet.Listener that listens for TCP connections.
 type Listener struct {
-	listener      net.Listener
-	tlsConfig     *gotls.Config
-	realityConfig *goreality.Config
-	authConfig    internet.ConnectionAuthenticator
-	config        *Config
-	addConn       internet.ConnHandler
+	fallbackContext context.Context
+	cancelFallback  context.CancelFunc
+	listener        net.Listener
+	tlsConfig       *gotls.Config
+	realityConfig   *goreality.Config
+	authConfig      internet.ConnectionAuthenticator
+	config          *Config
+	addConn         internet.ConnHandler
 }
 
 // ListenTCP creates a new Listener based on configurations.
@@ -83,6 +85,11 @@ func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSe
 		l.authConfig = auth
 	}
 
+	// Default listeners keep their historical lifetime behavior. Only the new
+	// opt-in fallback waits need cancellation while the handler owns the socket.
+	if l.realityConfig != nil && (l.realityConfig.LimitFallbackUpload.BytesPerSec != 0 || l.realityConfig.LimitFallbackDownload.BytesPerSec != 0) {
+		l.fallbackContext, l.cancelFallback = context.WithCancel(ctx)
+	}
 	go l.keepAccepting()
 	return l, nil
 }
@@ -106,7 +113,12 @@ func (v *Listener) keepAccepting() {
 			if v.tlsConfig != nil {
 				conn = tls.Server(conn, v.tlsConfig)
 			} else if v.realityConfig != nil {
-				if conn, err = reality.Server(conn, v.realityConfig); err != nil {
+				if v.fallbackContext != nil {
+					conn, err = reality.ServerContext(v.fallbackContext, conn, v.realityConfig)
+				} else {
+					conn, err = reality.Server(conn, v.realityConfig)
+				}
+				if err != nil {
 					errors.LogInfo(context.Background(), err.Error())
 					return
 				}
@@ -126,6 +138,9 @@ func (v *Listener) Addr() net.Addr {
 
 // Close implements internet.Listener.Close.
 func (v *Listener) Close() error {
+	if v.cancelFallback != nil {
+		v.cancelFallback()
+	}
 	return v.listener.Close()
 }
 
