@@ -2,6 +2,7 @@ package internet
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -21,6 +22,30 @@ var (
 type SystemDialer interface {
 	Dial(ctx context.Context, source net.Address, destination net.Destination, sockopt *SocketConfig) (net.Conn, error)
 	DestIpAddress() net.IP
+}
+
+type preConnectAddrValidatorKey struct{}
+
+// PreConnectAddrValidator inspects a resolved target IP and port right before
+// DefaultSystemDialer connects a TCP socket or opens a UDP socket. Returning a
+// non-nil error aborts the dial before any packet is sent on the wire.
+type PreConnectAddrValidator func(network net.Network, ip net.IP, port net.Port) error
+
+// ContextWithPreConnectAddrValidator attaches a pre-connect destination validator to ctx.
+func ContextWithPreConnectAddrValidator(ctx context.Context, fn PreConnectAddrValidator) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, preConnectAddrValidatorKey{}, fn)
+}
+
+// PreConnectAddrValidatorFromContext extracts a pre-connect destination validator from ctx.
+func PreConnectAddrValidatorFromContext(ctx context.Context) PreConnectAddrValidator {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(preConnectAddrValidatorKey{}).(PreConnectAddrValidator)
+	return fn
 }
 
 type DefaultSystemDialer struct {
@@ -49,10 +74,16 @@ func resolveSrcAddr(network net.Network, src net.Address) net.Addr {
 func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
 	errors.LogDebug(ctx, "dialing to "+dest.String())
 
+	validator := PreConnectAddrValidatorFromContext(ctx)
 	if dest.Network == net.Network_UDP {
 		destAddr, err := net.ResolveUDPAddr("udp", dest.NetAddr())
 		if err != nil {
 			return nil, err
+		}
+		if validator != nil && destAddr != nil {
+			if err := validator(net.Network_UDP, destAddr.IP, net.Port(destAddr.Port)); err != nil {
+				return nil, err
+			}
 		}
 		srcAddr := resolveSrcAddr(net.Network_UDP, src)
 		if srcAddr == nil {
@@ -130,11 +161,25 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		KeepAliveConfig: keepAliveConfig,
 	}
 
-	if sockopt != nil || len(Controllers) > 0 {
+	if sockopt != nil || len(Controllers) > 0 || validator != nil {
 		if sockopt != nil && sockopt.TcpMptcp {
 			dialer.SetMultipathTCP(true)
 		}
 		dialer.Control = func(network, address string, c syscall.RawConn) error {
+			if validator != nil {
+				if host, portStr, splitErr := net.SplitHostPort(address); splitErr == nil {
+					if zoneIdx := strings.IndexByte(host, '%'); zoneIdx >= 0 {
+						host = host[:zoneIdx]
+					}
+					if ip := net.ParseIP(host); ip != nil {
+						if p, portErr := net.PortFromString(portStr); portErr == nil {
+							if err := validator(net.Network_TCP, ip, p); err != nil {
+								return err
+							}
+						}
+					}
+				}
+			}
 			for _, ctl := range Controllers {
 				if err := ctl(network, address, c); err != nil {
 					return errors.New("failed to apply external controller").Base(err)

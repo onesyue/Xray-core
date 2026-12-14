@@ -3,8 +3,11 @@ package freedom
 import (
 	"context"
 	"crypto/rand"
+	stderrors "errors"
 	"io"
+	stdnet "net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,6 +26,7 @@ import (
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/proxy"
@@ -186,6 +190,81 @@ func (h *Handler) matchFinalRule(network net.Network, address net.Address, port 
 	return nil
 }
 
+// mayBlockDestination reports whether any configured or default FinalRule can
+// return RuleAction_Block for (network, port). An unconditional RuleAction_Allow
+// matching (network, port) with no IP filter shadows all subsequent rules.
+func (h *Handler) mayBlockDestination(network net.Network, port net.Port, defaultRule *FinalRule) bool {
+	for _, rule := range h.finalRules {
+		if !rule.matchNetwork(network) || !rule.matchPort(port) {
+			continue
+		}
+		if rule.action == RuleAction_Block {
+			return true
+		}
+		if rule.ip == nil {
+			return false
+		}
+	}
+	return defaultRule != nil &&
+		defaultRule.action == RuleAction_Block &&
+		defaultRule.matchNetwork(network) &&
+		defaultRule.matchPort(port)
+}
+
+var errBlockedByFinalRule = stderrors.New("blocked by freedom final rule")
+
+type retryableError interface {
+	Retryable() bool
+}
+
+func isRetryableFreedomDialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if stderrors.Is(err, context.Canceled) ||
+		stderrors.Is(err, context.DeadlineExceeded) ||
+		stderrors.Is(err, stdnet.ErrClosed) ||
+		stderrors.Is(err, errBlockedByFinalRule) ||
+		stderrors.Is(err, dns.ErrEmptyResponse) {
+		return false
+	}
+	var re retryableError
+	if stderrors.As(err, &re) && !re.Retryable() {
+		return false
+	}
+	var bindErr *internet.BindError
+	if stderrors.As(err, &bindErr) {
+		return false
+	}
+	var dnsErr *stdnet.DNSError
+	if stderrors.As(err, &dnsErr) {
+		if dnsErr.IsNotFound || (!dnsErr.IsTimeout && !dnsErr.IsTemporary) {
+			return false
+		}
+	}
+	var addrErr *stdnet.AddrError
+	if stderrors.As(err, &addrErr) {
+		return false
+	}
+	var unknownNetErr stdnet.UnknownNetworkError
+	if stderrors.As(err, &unknownNetErr) {
+		return false
+	}
+	var invalidAddrErr stdnet.InvalidAddrError
+	if stderrors.As(err, &invalidAddrErr) {
+		return false
+	}
+	if isDeterministicDialErrno(err) {
+		return false
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "blocked private or metadata egress destination") ||
+		strings.Contains(msg, "resolved to no usable egress IP address") {
+		return false
+	}
+	return true
+}
+
 // Init initializes the Handler with necessary parameters.
 func (h *Handler) Init(config *Config, pm policy.Manager) error {
 	h.config = config
@@ -288,56 +367,82 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	output := link.Writer
 
 	var conn stat.Connection
+	var blockedMu sync.Mutex
 	var blockedDest *net.Destination
 	var blockedRule *FinalRule
-	err := retry.ExponentialBackoff(5, 100).On(func() error {
+	recordBlocked := func(addr net.Address, rule *FinalRule) {
+		blockedMu.Lock()
+		if blockedDest == nil {
+			d := destination
+			d.Address = addr
+			blockedDest = &d
+			blockedRule = rule
+		}
+		blockedMu.Unlock()
+	}
+	loadBlocked := func() (*net.Destination, *FinalRule) {
+		blockedMu.Lock()
+		defer blockedMu.Unlock()
+		return blockedDest, blockedRule
+	}
+
+	mayBlock := h.mayBlockDestination(destination.Network, destination.Port, defaultRule)
+	err := retry.ExponentialBackoff(5, 100).OnContext(ctx, isRetryableFreedomDialError, func() error {
+		dialCtx := ctx
+		var cancelAttempt context.CancelFunc
 		if destination.Address.Family().IsDomain() {
-			if defaultRule != nil || len(h.finalRules) > 0 {
+			if mayBlock {
 				if strategy := h.resolveStrategy; strategy.HasStrategy() {
 					ips, err := internet.LookupForIP(destination.Address.Domain(), strategy, outGateway)
 					if err != nil { // non-force may still dial with system DNS
 						errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", destination.Address.Domain())
 						if strategy.ForceIP() {
-							return err // retry
+							return err
 						}
 					}
 					for _, ip := range ips {
 						if addr := net.IPAddress(ip); addr != nil {
 							if rule := h.matchFinalRule(destination.Network, addr, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
-								blockedDest = &destination
-								blockedDest.Address = addr
-								blockedRule = rule
+								recordBlocked(addr, rule)
 								return nil
 							}
 						}
 					}
 				} else {
-					addrs, err := net.DefaultResolver.LookupIPAddr(ctx, destination.Address.Domain())
-					if err != nil { // dialer may retry DNS
-						errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", destination.Address.Domain())
-					}
-					for _, addr := range addrs {
-						if ipAddr := net.IPAddress(addr.IP); ipAddr != nil {
-							if rule := h.matchFinalRule(destination.Network, ipAddr, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
-								blockedDest = &destination
-								blockedDest.Address = ipAddr
-								blockedRule = rule
-								return nil
+					// Avoid calling net.DefaultResolver.LookupIPAddr up-front under AS_IS:
+					// an installed AlternativeSystemDialer (e.g. yue-node's dnscache +
+					// SSRF guard) already resolves and validates IPs once, while
+					// DefaultSystemDialer validates each resolved IP pre-connect via
+					// PreConnectAddrValidator without a second DNS query.
+					var attemptCtx context.Context
+					attemptCtx, cancelAttempt = context.WithCancel(ctx)
+					dialCtx = internet.ContextWithPreConnectAddrValidator(attemptCtx, func(network net.Network, ip net.IP, port net.Port) error {
+						if ipAddr := net.IPAddress(ip); ipAddr != nil {
+							if rule := h.matchFinalRule(network, ipAddr, port, defaultRule); rule != nil && rule.action == RuleAction_Block {
+								recordBlocked(ipAddr, rule)
+								cancelAttempt()
+								return errBlockedByFinalRule
 							}
 						}
-					}
+						return nil
+					})
 				}
 			}
-		} else {
+		} else if mayBlock {
 			if rule := h.matchFinalRule(destination.Network, destination.Address, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
-				blockedDest = &destination
-				blockedRule = rule
+				recordBlocked(destination.Address, rule)
 				return nil
 			}
 		}
 
-		rawConn, err := dialer.Dial(ctx, destination)
+		rawConn, err := dialer.Dial(dialCtx, destination)
+		if cancelAttempt != nil {
+			defer cancelAttempt()
+		}
 		if err != nil {
+			if bDest, _ := loadBlocked(); bDest != nil || stderrors.Is(err, errBlockedByFinalRule) {
+				return nil
+			}
 			return err
 		}
 
@@ -347,15 +452,21 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	if err != nil {
 		return errors.New("failed to open connection to ", destination).Base(err)
 	}
-	if blockedDest != nil {
-		return h.blackhole(ctx, input, output, blockedRule, blockedDest)
+	if bDest, bRule := loadBlocked(); bDest != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return h.blackhole(ctx, input, output, bRule, bDest)
 	}
-	if destination.Address.Family().IsDomain() && (defaultRule != nil || len(h.finalRules) > 0) {
-		// pre-check may fail or dialer may select another IP
-		remoteDest := net.DestinationFromAddr(conn.RemoteAddr())
-		if rule := h.matchFinalRule(remoteDest.Network, remoteDest.Address, remoteDest.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
-			conn.Close()
-			return h.blackhole(ctx, input, output, rule, &remoteDest)
+	if mayBlock && destination.Address.Family().IsDomain() {
+		// pre-check may fail or an alternative dialer may select another IP
+		switch ra := conn.RemoteAddr().(type) {
+		case *stdnet.TCPAddr, *stdnet.UDPAddr:
+			remoteDest := net.DestinationFromAddr(ra)
+			if rule := h.matchFinalRule(remoteDest.Network, remoteDest.Address, remoteDest.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
+				conn.Close()
+				return h.blackhole(ctx, input, output, rule, &remoteDest)
+			}
 		}
 	}
 
