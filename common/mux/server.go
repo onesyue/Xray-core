@@ -93,9 +93,15 @@ type ServerWorker struct {
 }
 
 func NewServerWorker(ctx context.Context, d routing.Dispatcher, link *transport.Link) (*ServerWorker, error) {
+	syncWriter := buf.NewBufferedWriter(link.Writer)
+	_ = syncWriter.SetBuffered(false)
+	syncedLink := &transport.Link{
+		Reader: link.Reader,
+		Writer: syncWriter,
+	}
 	worker := &ServerWorker{
 		dispatcher:     d,
-		link:           link,
+		link:           syncedLink,
 		sessionManager: NewSessionManager(),
 		done:           done.New(),
 		timer:          time.NewTicker(60 * time.Second),

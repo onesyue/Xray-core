@@ -205,9 +205,24 @@ func (w *BufferedWriter) SetBuffered(f bool) error {
 
 	w.buffered = f
 	if !f {
-		return w.flushInternal()
+		err := w.flushInternal()
+		if w.buffer != nil && w.buffer.IsEmpty() {
+			w.buffer.Release()
+			w.buffer = nil
+		}
+		return err
 	}
 	return nil
+}
+
+// Interrupt implements common.Interruptible by forwarding to the underlying writer.
+func (w *BufferedWriter) Interrupt() {
+	common.Interrupt(w.writer)
+}
+
+// UnwrapWriter allows transparent dispatcher counter traversal through BufferedWriter.
+func (w *BufferedWriter) UnwrapWriter() Writer {
+	return w.writer
 }
 
 // SetFlushNext will wait the next WriteMultiBuffer to flush and set buffered = false

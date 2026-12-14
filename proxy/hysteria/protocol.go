@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 
 	"github.com/apernet/quic-go/quicvarint"
 	"github.com/xtls/xray-core/common/errors"
@@ -256,9 +257,13 @@ func FragUDPMessage(m *UDPMessage, maxSize int) []UDPMessage {
 	if maxPayloadSize <= 0 {
 		return nil
 	}
+	fragCountInt := (len(fullPayload) + maxPayloadSize - 1) / maxPayloadSize // round up
+	if fragCountInt > math.MaxUint8 {
+		return nil
+	}
 	off := 0
 	fragID := uint8(0)
-	fragCount := uint8((len(fullPayload) + maxPayloadSize - 1) / maxPayloadSize) // round up
+	fragCount := uint8(fragCountInt)
 	frags := make([]UDPMessage, fragCount)
 	for off < len(fullPayload) {
 		payloadSize := len(fullPayload) - off

@@ -188,6 +188,9 @@ var (
 
 // NewClientWorker creates a new mux.Client.
 func NewClientWorker(stream transport.Link, s ClientStrategy) (*ClientWorker, error) {
+	syncWriter := buf.NewBufferedWriter(stream.Writer)
+	_ = syncWriter.SetBuffered(false)
+	stream.Writer = syncWriter
 	c := &ClientWorker{
 		sessionManager: NewSessionManager(),
 		link:           stream,
