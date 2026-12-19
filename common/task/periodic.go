@@ -12,41 +12,37 @@ type Periodic struct {
 	// Execute is the task function
 	Execute func() error
 
-	access  sync.Mutex
-	timer   *time.Timer
-	running bool
+	access     sync.Mutex
+	timer      *time.Timer
+	running    bool
+	generation uint64
 }
 
-func (t *Periodic) hasClosed() bool {
+func (t *Periodic) checkedExecute(generation uint64) error {
 	t.access.Lock()
-	defer t.access.Unlock()
-
-	return !t.running
-}
-
-func (t *Periodic) checkedExecute() error {
-	if t.hasClosed() {
+	if !t.running || t.generation != generation {
+		t.access.Unlock()
 		return nil
 	}
+	t.access.Unlock()
 
-	if err := t.Execute(); err != nil {
-		t.access.Lock()
+	err := t.Execute()
+
+	t.access.Lock()
+	defer t.access.Unlock()
+	// Close and a subsequent Start may have run while Execute was in flight.
+	if !t.running || t.generation != generation {
+		return err
+	}
+	if err != nil {
 		t.running = false
-		t.access.Unlock()
+		t.timer = nil
 		return err
 	}
 
-	t.access.Lock()
-	defer t.access.Unlock()
-
-	if !t.running {
-		return nil
-	}
-
 	t.timer = time.AfterFunc(t.Interval, func() {
-		t.checkedExecute()
+		t.checkedExecute(generation)
 	})
-
 	return nil
 }
 
@@ -58,16 +54,10 @@ func (t *Periodic) Start() error {
 		return nil
 	}
 	t.running = true
+	t.generation++
+	generation := t.generation
 	t.access.Unlock()
-
-	if err := t.checkedExecute(); err != nil {
-		t.access.Lock()
-		t.running = false
-		t.access.Unlock()
-		return err
-	}
-
-	return nil
+	return t.checkedExecute(generation)
 }
 
 // Close implements common.Closable.

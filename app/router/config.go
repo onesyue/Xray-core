@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
 )
@@ -31,6 +32,9 @@ func (r *Rule) Apply(ctx routing.Context) bool {
 }
 
 func (rr *RoutingRule) BuildCondition() (Condition, error) {
+	if rr == nil {
+		return nil, errors.New("nil routing rule")
+	}
 	conds := NewConditionChan()
 
 	if len(rr.LocalOs) > 0 {
@@ -42,6 +46,11 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
 	}
 
 	if len(rr.Networks) > 0 {
+		for _, n := range rr.Networks {
+			if _, ok := net.Network_name[int32(n)]; !ok {
+				return nil, errors.New("invalid network: ", int32(n))
+			}
+		}
 		conds.Add(NewNetworkMatcher(rr.Networks))
 	}
 
@@ -49,20 +58,24 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
 		conds.Add(NewProtocolMatcher(rr.Protocol))
 	}
 
-	if rr.PortList != nil {
-		conds.Add(NewPortMatcher(rr.PortList, MatcherAsType_Target))
-	}
-
-	if rr.SourcePortList != nil {
-		conds.Add(NewPortMatcher(rr.SourcePortList, MatcherAsType_Source))
-	}
-
-	if rr.LocalPortList != nil {
-		conds.Add(NewPortMatcher(rr.LocalPortList, MatcherAsType_Local))
-	}
-
-	if rr.VlessRouteList != nil {
-		conds.Add(NewPortMatcher(rr.VlessRouteList, MatcherAsType_VlessRoute))
+	for _, ports := range []struct {
+		list   *net.PortList
+		asType MatcherAsType
+	}{
+		{rr.PortList, MatcherAsType_Target},
+		{rr.SourcePortList, MatcherAsType_Source},
+		{rr.LocalPortList, MatcherAsType_Local},
+		{rr.VlessRouteList, MatcherAsType_VlessRoute},
+	} {
+		if ports.list == nil {
+			continue
+		}
+		for _, r := range ports.list.Range {
+			if r == nil || r.From > r.To || r.To > 65535 {
+				return nil, errors.New("invalid port range: ", r)
+			}
+		}
+		conds.Add(NewPortMatcher(ports.list, ports.asType))
 	}
 
 	if len(rr.UserEmail) > 0 {
@@ -72,7 +85,11 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
 	if len(rr.Attributes) > 0 {
 		configuredKeys := make(map[string]*regexp.Regexp)
 		for key, value := range rr.Attributes {
-			configuredKeys[strings.ToLower(key)] = regexp.MustCompile(value)
+			pattern, err := regexp.Compile(value)
+			if err != nil {
+				return nil, errors.New("invalid attribute pattern for ", key).Base(err)
+			}
+			configuredKeys[strings.ToLower(key)] = pattern
 		}
 		conds.Add(&AttributeMatcher{configuredKeys})
 	}
@@ -123,6 +140,9 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
 
 // Build builds the balancing rule
 func (br *BalancingRule) Build(ohm outbound.Manager, dispatcher routing.Dispatcher) (*Balancer, error) {
+	if br == nil {
+		return nil, errors.New("nil balancing rule")
+	}
 	switch strings.ToLower(br.Strategy) {
 	case "leastping":
 		return &Balancer{
@@ -139,6 +159,9 @@ func (br *BalancingRule) Build(ohm outbound.Manager, dispatcher routing.Dispatch
 			ohm:         ohm,
 		}, nil
 	case "leastload":
+		if br.StrategySettings == nil {
+			return nil, errors.New("missing leastload strategy settings")
+		}
 		i, err := br.StrategySettings.GetInstance()
 		if err != nil {
 			return nil, err

@@ -1,10 +1,6 @@
 package task
 
-import (
-	"context"
-
-	"github.com/xtls/xray-core/common/signal/semaphore"
-)
+import "context"
 
 // OnSuccess executes g() after f() returns nil.
 func OnSuccess(f func() error, g func() error) func() error {
@@ -16,49 +12,30 @@ func OnSuccess(f func() error, g func() error) func() error {
 	}
 }
 
-// Run executes a list of tasks in parallel, returns the first error encountered or nil if all tasks pass.
+// Run returns on cancellation, the first error, or completion of all tasks.
+// Tasks already started must observe cancellation themselves.
 func Run(ctx context.Context, tasks ...func() error) error {
-	n := len(tasks)
-	s := semaphore.New(n)
-	done := make(chan error, 1)
-
-	for _, task := range tasks {
-		<-s.Wait()
-		go func(f func() error) {
-			err := f()
-			if err == nil {
-				s.Signal()
-				return
-			}
-
-			select {
-			case done <- err:
-			default:
-			}
-		}(task)
+	if len(tasks) == 0 {
+		return nil
+	}
+	// Each task can report once, even after Run has returned.
+	results := make(chan error, len(tasks))
+	for _, run := range tasks {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		go func() { results <- run() }()
 	}
 
-	/*
-		if altctx := ctx.Value("altctx"); altctx != nil {
-			ctx = altctx.(context.Context)
-		}
-	*/
-
-	for i := 0; i < n; i++ {
+	for range tasks {
 		select {
-		case err := <-done:
-			return err
+		case err := <-results:
+			if err != nil {
+				return err
+			}
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-s.Wait():
 		}
 	}
-
-	/*
-		if cancel := ctx.Value("cancel"); cancel != nil {
-			cancel.(context.CancelFunc)()
-		}
-	*/
-
-	return nil
+	return ctx.Err()
 }

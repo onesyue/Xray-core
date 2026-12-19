@@ -5,9 +5,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/xtls/xray-core/common"
-	"github.com/xtls/xray-core/common/task"
 )
 
 type ActivityUpdater interface {
@@ -15,71 +12,79 @@ type ActivityUpdater interface {
 }
 
 type ActivityTimer struct {
-	mu        sync.RWMutex
-	updated   chan struct{}
-	checkTask *task.Periodic
-	onTimeout func()
-	consumed  atomic.Bool
-	once      sync.Once
+	mu         sync.Mutex
+	updated    atomic.Bool
+	timer      *time.Timer
+	generation uint64
+	onTimeout  func()
 }
 
 func (t *ActivityTimer) Update() {
-	select {
-	case t.updated <- struct{}{}:
-	default:
-	}
+	t.updated.Store(true)
 }
 
-func (t *ActivityTimer) check() error {
-	select {
-	case <-t.updated:
-	default:
-		t.finish()
+func (t *ActivityTimer) check(generation uint64, interval time.Duration) {
+	t.mu.Lock()
+	// Stop cannot recall a callback that has already started.
+	if t.timer == nil || t.generation != generation {
+		t.mu.Unlock()
+		return
 	}
-	return nil
+	if t.updated.Swap(false) {
+		t.timer.Reset(interval)
+		t.mu.Unlock()
+		return
+	}
+	cancel := t.stopLocked()
+	t.mu.Unlock()
+	cancel()
 }
 
-func (t *ActivityTimer) finish() {
-	t.once.Do(func() {
-		t.consumed.Store(true)
-		t.mu.Lock()
-		defer t.mu.Unlock()
+// stopLocked detaches the callback so it can run once, outside the lock.
+func (t *ActivityTimer) stopLocked() func() {
+	if t.timer != nil {
+		t.timer.Stop()
+		t.timer = nil
+	}
+	cancel := t.onTimeout
+	t.onTimeout = nil
+	return cancel
+}
 
-		common.CloseIfExists(t.checkTask)
-		t.onTimeout()
-	})
+// Stop permanently disarms the timer without invoking its cancellation function.
+// It returns false if the timer was already stopped or had expired.
+func (t *ActivityTimer) Stop() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.stopLocked() != nil
 }
 
 func (t *ActivityTimer) SetTimeout(timeout time.Duration) {
-	if t.consumed.Load() {
+	t.mu.Lock()
+	if t.onTimeout == nil {
+		t.mu.Unlock()
 		return
 	}
 	if timeout == 0 {
-		t.finish()
+		cancel := t.stopLocked()
+		t.mu.Unlock()
+		cancel()
 		return
 	}
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	// double check, just in case
-	if t.consumed.Load() {
-		return
+	if t.timer != nil {
+		t.timer.Stop()
 	}
-	newCheckTask := &task.Periodic{
-		Interval: timeout,
-		Execute:  t.check,
-	}
-	common.CloseIfExists(t.checkTask)
-	t.checkTask = newCheckTask
-	t.Update()
-	common.Must(newCheckTask.Start())
+	t.generation++
+	generation := t.generation
+	t.updated.Store(false)
+	t.timer = time.AfterFunc(timeout, func() { t.check(generation, timeout) })
+	t.mu.Unlock()
 }
 
+// CancelAfterInactivity checks for activity once per interval. The callback may
+// own resources independent of ctx, so only inactivity or SetTimeout(0) fires it.
 func CancelAfterInactivity(ctx context.Context, cancel context.CancelFunc, timeout time.Duration) *ActivityTimer {
-	timer := &ActivityTimer{
-		updated:   make(chan struct{}, 1),
-		onTimeout: cancel,
-	}
+	timer := &ActivityTimer{onTimeout: cancel}
 	timer.SetTimeout(timeout)
 	return timer
 }
