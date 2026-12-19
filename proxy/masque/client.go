@@ -220,6 +220,10 @@ func (c *Client) getTunnel(ctx context.Context, dialer internet.Dialer) (*splith
 	if c.ctx.Err() != nil {
 		return nil, nil, errors.New("closed")
 	}
+	// The shared dial may have outlived the flow that initiated it.
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	xmuxClient.AddRunning()
 	return xmuxClient, t, nil
 }

@@ -426,7 +426,7 @@ func (s *stack) writeUDP(payload []byte, src net.Destination, dst net.Destinatio
 
 func (s *stack) sendUDP(payload []byte, src, dst netip.AddrPort) error {
 	srcIP, dstIP := src.Addr().Unmap(), dst.Addr().Unmap()
-	if !srcIP.IsValid() || srcIP.Is4() != dstIP.Is4() || len(payload) > math.MaxUint16-udpHeaderSize {
+	if !srcIP.IsValid() || !dstIP.IsValid() || srcIP.Is4() != dstIP.Is4() || len(payload) > math.MaxUint16-udpHeaderSize {
 		return errors.New("failed to write udp packet of ", len(payload), " bytes from ", src, " to ", dst)
 	}
 	var b [ipv6HeaderSize + udpHeaderSize]byte
@@ -509,14 +509,18 @@ func (u *udpSocket) ReadFrom(p []byte) (int, net.Addr, error) {
 
 func (u *udpSocket) WriteTo(p []byte, addr net.Addr) (int, error) {
 	to, ok := addr.(*net.UDPAddr)
-	if !ok {
-		return 0, errors.New("not a udp address: ", addr)
+	if !ok || to == nil || to.Port < 0 || to.Port > math.MaxUint16 {
+		return 0, errors.New("invalid udp address")
 	}
-	local, err := u.stack.local(to.AddrPort().Addr().Unmap())
+	dst := to.AddrPort()
+	if !dst.IsValid() {
+		return 0, errors.New("invalid udp destination IP")
+	}
+	local, err := u.stack.local(dst.Addr().Unmap())
 	if err != nil {
 		return 0, err
 	}
-	if err := u.stack.sendUDP(p, netip.AddrPortFrom(local, u.port), to.AddrPort()); err != nil {
+	if err := u.stack.sendUDP(p, netip.AddrPortFrom(local, u.port), dst); err != nil {
 		return 0, err
 	}
 	return len(p), nil

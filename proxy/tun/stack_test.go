@@ -1428,6 +1428,32 @@ func TestTCPDialUnanswered(t *testing.T) {
 	}
 }
 
+func TestUDPWriteToInvalidAddress(t *testing.T) {
+	_, l := newPeer(t, "[fd00::1]:53", "[fd00::2]:0")
+	s := newDialStack(t, l, "10.0.0.2", "fd00::2")
+	conn, err := s.DialUDP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, test := range []struct {
+		name string
+		addr *net.UDPAddr
+	}{
+		{"nil", nil},
+		{"empty IP", &net.UDPAddr{Port: 53}},
+		{"short IP", &net.UDPAddr{IP: net.IP{1, 2, 3}, Port: 53}},
+		{"negative port", &net.UDPAddr{IP: net.IP{10, 0, 0, 1}, Port: -1}},
+		{"overflowing port", &net.UDPAddr{IP: net.IP{10, 0, 0, 1}, Port: 65536}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if n, err := conn.WriteTo([]byte("abc"), test.addr); n != 0 || err == nil {
+				t.Fatalf("WriteTo = (%d, %v), want (0, error)", n, err)
+			}
+		})
+	}
+}
+
 // A UDP port that is opened from here sends to anyone and takes what anyone sends to it.
 // A stack that only opens connections takes none.
 func TestUDPDial(t *testing.T) {
