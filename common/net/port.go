@@ -17,7 +17,7 @@ func PortFromBytes(port []byte) Port {
 }
 
 // PortFromInt converts an integer to a Port.
-// @error when the integer is not positive or larger then 65535
+// Port zero is valid. Values above 65535 are rejected.
 func PortFromInt(val uint32) (Port, error) {
 	if val > 65535 {
 		return Port(0), errors.New("invalid port range: ", val)
@@ -55,9 +55,14 @@ func (p *PortRange) ToPort() Port {
 	return Port(p.To)
 }
 
+// Check the full-width protobuf fields before narrowing them to Port.
+func (p *PortRange) valid() bool {
+	return p != nil && p.From <= p.To && p.To <= 65535
+}
+
 // Contains returns true if the given port is within the range of a PortRange.
 func (p *PortRange) Contains(port Port) bool {
-	return p.FromPort() <= port && port <= p.ToPort()
+	return p.valid() && p.FromPort() <= port && port <= p.ToPort()
 }
 
 // SinglePortRange returns a PortRange contains a single port.
@@ -80,8 +85,14 @@ func (r MemoryPortRange) Contains(port Port) bool {
 type MemoryPortList []MemoryPortRange
 
 func PortListFromProto(l *PortList) MemoryPortList {
-	mpl := make(MemoryPortList, 0, len(l.Range))
-	for _, r := range l.Range {
+	mpl := make(MemoryPortList, 0, len(l.GetRange()))
+	for _, r := range l.GetRange() {
+		if !r.valid() {
+			// Some callers treat an empty list as a wildcard. Keep an
+			// invalid entry non-matching even when it is the only one.
+			mpl = append(mpl, MemoryPortRange{From: 1, To: 0})
+			continue
+		}
 		mpl = append(mpl, MemoryPortRange{From: Port(r.From), To: Port(r.To)})
 	}
 	return mpl
@@ -89,8 +100,11 @@ func PortListFromProto(l *PortList) MemoryPortList {
 
 func (l *PortList) Ports() []uint32 {
 	var ports []uint32
-	for _, r := range l.Range {
-		for i := uint32(r.From); i <= uint32(r.To); i++ {
+	for _, r := range l.GetRange() {
+		if !r.valid() {
+			continue
+		}
+		for i := r.From; i <= r.To; i++ {
 			ports = append(ports, i)
 		}
 	}

@@ -91,5 +91,5 @@ func (sc *SecurityConfig) GetSecurityType() SecurityType {
 }
 
 func isDomainTooLong(domain string) bool {
-	return len(domain) > 256
+	return len(domain) > 255
 }

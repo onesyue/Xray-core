@@ -165,6 +165,26 @@ func TestInvalidAddressConvertion(t *testing.T) {
 	}
 }
 
+func TestParsePaddedIPv6(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  Address
+	}{
+		{" \t[::1]\n", LocalHostIPv6},
+		{" [ ::ffff:127.0.0.1 ] ", LocalHostIP},
+		{"\t:: ", AnyIPv6},
+		{" [::1 ", DomainAddress("[::1")},
+		{" [ ", DomainAddress("[")},
+		{"  ", DomainAddress("")},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			if got := ParseAddress(tc.input); got != tc.want {
+				t.Fatalf("ParseAddress(%q) = %v, want %v", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
 func BenchmarkParseAddressIPv4(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		addr := ParseAddress("8.8.8.8")

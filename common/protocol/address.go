@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"io"
+	"strings"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -103,11 +104,7 @@ func (p portFirstAddressParser) ReadAddressPort(buffer *buf.Buffer, input io.Rea
 }
 
 func (p portFirstAddressParser) WriteAddressPort(writer io.Writer, addr net.Address, port net.Port) error {
-	if err := writePort(writer, port); err != nil {
-		return err
-	}
-
-	return p.ap.writeAddress(writer, addr)
+	return p.ap.writeAddressPort(writer, addr, port, true)
 }
 
 type portLastAddressParser struct {
@@ -134,11 +131,7 @@ func (p portLastAddressParser) ReadAddressPort(buffer *buf.Buffer, input io.Read
 }
 
 func (p portLastAddressParser) WriteAddressPort(writer io.Writer, addr net.Address, port net.Port) error {
-	if err := p.ap.writeAddress(writer, addr); err != nil {
-		return err
-	}
-
-	return writePort(writer, port)
+	return p.ap.writeAddressPort(writer, addr, port, false)
 }
 
 func readPort(b *buf.Buffer, reader io.Reader) (net.Port, error) {
@@ -152,8 +145,9 @@ func writePort(writer io.Writer, port net.Port) error {
 	return common.Error2(serial.WriteUint16(writer, port.Value()))
 }
 
-func maybeIPPrefix(b byte) bool {
-	return b == '[' || (b >= '0' && b <= '9')
+func maybeIP(domain string) bool {
+	b := domain[0]
+	return b == '[' || (b >= '0' && b <= '9') || strings.Contains(domain, ":")
 }
 
 func isValidDomain(d string) bool {
@@ -206,14 +200,21 @@ func (p *addressParser) readAddress(b *buf.Buffer, reader io.Reader) (net.Addres
 			return nil, err
 		}
 		domainLength := int32(b.Byte(b.Len() - 1))
+		if domainLength == 0 {
+			return nil, errors.New("empty domain name")
+		}
 		if _, err := b.ReadFullFrom(reader, domainLength); err != nil {
 			return nil, err
 		}
 		domain := string(b.BytesFrom(-domainLength))
-		if maybeIPPrefix(domain[0]) {
-			addr := net.ParseAddress(domain)
-			if addr.Family().IsIP() {
-				return addr, nil
+		if maybeIP(domain) {
+			literal := domain
+			if domain[0] == '[' && domain[len(domain)-1] == ']' {
+				literal = domain[1 : len(domain)-1]
+			}
+			// Wire literals must parse as-is, without trimming whitespace.
+			if ip := net.ParseIP(literal); ip != nil {
+				return net.IPAddress(ip), nil
 			}
 		}
 		if !isValidDomain(domain) {
@@ -225,13 +226,30 @@ func (p *addressParser) readAddress(b *buf.Buffer, reader io.Reader) (net.Addres
 	}
 }
 
-func (p *addressParser) writeAddress(writer io.Writer, address net.Address) error {
-	tb := p.addrByteMap[address.Family()]
-	if tb == afInvalid {
-		return errors.New("unknown address family", address.Family())
+func (p *addressParser) writeAddressPort(writer io.Writer, address net.Address, port net.Port, portFirst bool) error {
+	if address == nil {
+		return errors.New("missing address")
+	}
+	family := address.Family()
+	if int(family) >= len(p.addrByteMap) || p.addrByteMap[family] == afInvalid {
+		return errors.New("unknown address family", family)
+	}
+	tb := p.addrByteMap[family]
+	var domain string
+	if family == net.AddressFamilyDomain {
+		domain = address.Domain()
+		if len(domain) == 0 || isDomainTooLong(domain) {
+			return errors.New("invalid domain length: ", len(domain))
+		}
+	}
+	// Validate the address before writing either part of the frame.
+	if portFirst {
+		if err := writePort(writer, port); err != nil {
+			return err
+		}
 	}
 
-	switch address.Family() {
+	switch family {
 	case net.AddressFamilyIPv4, net.AddressFamilyIPv6:
 		if _, err := writer.Write([]byte{tb}); err != nil {
 			return err
@@ -240,11 +258,6 @@ func (p *addressParser) writeAddress(writer io.Writer, address net.Address) erro
 			return err
 		}
 	case net.AddressFamilyDomain:
-		domain := address.Domain()
-		if isDomainTooLong(domain) {
-			return errors.New("Super long domain is not supported: ", domain)
-		}
-
 		if _, err := writer.Write([]byte{tb, byte(len(domain))}); err != nil {
 			return err
 		}
@@ -255,5 +268,8 @@ func (p *addressParser) writeAddress(writer io.Writer, address net.Address) erro
 		panic("Unknown family type.")
 	}
 
+	if !portFirst {
+		return writePort(writer, port)
+	}
 	return nil
 }

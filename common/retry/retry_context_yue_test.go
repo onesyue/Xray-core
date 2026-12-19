@@ -3,7 +3,9 @@ package retry_test
 import (
 	"context"
 	stderrors "errors"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	. "github.com/xtls/xray-core/common/retry"
@@ -93,5 +95,66 @@ func TestOnContextRetriesTransientErrorsAndSucceeds(t *testing.T) {
 	}
 	if calls != 3 {
 		t.Fatalf("calls = %d, want 3", calls)
+	}
+}
+
+func TestSharedBackoffStartsOverPerCall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		strategy := ExponentialBackoff(4, 10)
+		var wg sync.WaitGroup
+		for i := range 8 {
+			wg.Go(func() {
+				calls := 0
+				method := func() error {
+					calls++
+					if calls < 3 {
+						return errorTestOnly
+					}
+					return nil
+				}
+				start := time.Now()
+				var err error
+				if i%2 == 0 {
+					err = strategy.On(method)
+				} else {
+					err = strategy.OnContext(context.Background(), nil, method)
+				}
+				if elapsed := time.Since(start); err != nil || calls != 3 || elapsed != 10*time.Millisecond {
+					t.Errorf("calls = %d, delay = %v, err = %v", calls, elapsed, err)
+				}
+			})
+		}
+		wg.Wait()
+	})
+}
+
+func TestCancellationDuringRetryDecision(t *testing.T) {
+	for _, attempts := range []int{1, 2} {
+		ctx, cancel := context.WithCancel(context.Background())
+		calls := 0
+		err := Timed(attempts, 0).OnContext(ctx, func(error) bool {
+			cancel()
+			return true
+		}, func() error {
+			calls++
+			return errorTestOnly
+		})
+		cancel()
+		if err != context.Canceled || calls != 1 {
+			t.Fatalf("attempts = %d, err = %v, calls = %d", attempts, err, calls)
+		}
+	}
+}
+
+func TestNonPositiveAttempts(t *testing.T) {
+	for _, attempts := range []int{0, -1} {
+		strategy := Timed(attempts, 0)
+		method := func() error {
+			t.Fatal("unexpected attempt")
+			return nil
+		}
+		if !stderrors.Is(strategy.On(method), ErrRetryFailed) || !stderrors.Is(strategy.OnContext(context.Background(), nil, method), ErrRetryFailed) {
+			t.Fatalf("attempts = %d, expected retry failure", attempts)
+		}
 	}
 }

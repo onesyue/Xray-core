@@ -15,11 +15,28 @@ type Destination struct {
 // DestinationFromAddr generates a Destination from a net address.
 func DestinationFromAddr(addr net.Addr) Destination {
 	switch addr := addr.(type) {
+	case nil:
+		return Destination{}
 	case *net.TCPAddr:
+		if addr == nil || addr.Port < 0 || addr.Port > 65535 {
+			return Destination{}
+		}
 		return TCPDestination(IPAddress(addr.IP), Port(addr.Port))
 	case *net.UDPAddr:
+		if addr == nil || addr.Port < 0 || addr.Port > 65535 {
+			return Destination{}
+		}
+		if len(addr.IP) == 0 {
+			return UDPDestination(AnyIP, Port(addr.Port))
+		}
+		if len(addr.IP) != net.IPv4len && len(addr.IP) != net.IPv6len {
+			return Destination{}
+		}
 		return UDPDestination(IPAddress(addr.IP), Port(addr.Port))
 	case *net.UnixAddr:
+		if addr == nil {
+			return Destination{}
+		}
 		return UnixDestination(DomainAddress(addr.Name))
 	default:
 		panic("Net: Unknown address type.")
@@ -49,6 +66,9 @@ func ParseDestination(dest string) (Destination, error) {
 	}
 	if len(hstr) > 0 {
 		d.Address = ParseAddress(hstr)
+		if d.Address.Family().IsDomain() && strings.Contains(hstr, ":") {
+			return d, &net.AddrError{Err: "invalid IPv6 address", Addr: hstr}
+		}
 	}
 	if len(pstr) > 0 {
 		port, err := PortFromString(pstr)
@@ -88,6 +108,9 @@ func UnixDestination(address Address) Destination {
 
 // NetAddr returns the network address in this Destination in string form.
 func (d Destination) NetAddr() string {
+	if d.Address == nil {
+		return ""
+	}
 	addr := ""
 	if d.Network == Network_TCP || d.Network == Network_UDP {
 		addr = d.Address.String() + ":" + d.Port.String()
@@ -99,6 +122,9 @@ func (d Destination) NetAddr() string {
 
 // RawNetAddr converts a net.Addr from its Destination presentation.
 func (d Destination) RawNetAddr() net.Addr {
+	if d.Address == nil {
+		return nil
+	}
 	var addr net.Addr
 	switch d.Network {
 	case Network_TCP:
@@ -147,6 +173,9 @@ func (d Destination) IsValid() bool {
 
 // AsDestination converts current Endpoint into Destination.
 func (p *Endpoint) AsDestination() Destination {
+	if p == nil || p.Port > 65535 {
+		return Destination{}
+	}
 	return Destination{
 		Network: p.Network,
 		Address: p.Address.AsAddress(),

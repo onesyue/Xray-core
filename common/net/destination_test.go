@@ -62,6 +62,11 @@ func TestDestinationParse(t *testing.T) {
 			Input:  "udp:8.8.8.8:53",
 			Output: UDPDestination(IPAddress([]byte{8, 8, 8, 8}), Port(53)),
 		},
+		{Input: "udp:[::1]:65535", Output: UDPDestination(LocalHostIPv6, 65535)},
+		{Input: "udp:[::ffff:127.0.0.1]:0", Output: UDPDestination(LocalHostIP, 0)},
+		{Input: "udp:[::1]:65536", Error: true},
+		{Input: "udp:[1::2::3]:53", Error: true},
+		{Input: "udp:[::1:53", Error: true},
 		{
 			Input:  "unix:/tmp/test.sock",
 			Output: UnixDestination(DomainAddress("/tmp/test.sock")),
@@ -105,6 +110,32 @@ func TestDestinationParse(t *testing.T) {
 			}
 		} else if err == nil {
 			t.Error("for test case: ", testcase.Input, " expected error, but got nil")
+		}
+	}
+}
+
+func TestUDPDestinationBoundaries(t *testing.T) {
+	for _, addr := range []*UDPAddr{nil, {IP: IP{1}}, {Port: -1}, {Port: 65536}} {
+		if got := DestinationFromAddr(addr); got.IsValid() {
+			t.Errorf("unexpected destination for %#v: %v", addr, got)
+		}
+	}
+	if got := DestinationFromAddr(&UDPAddr{Port: 53}); got != UDPDestination(AnyIP, 53) {
+		t.Fatalf("wildcard destination = %v", got)
+	}
+	if got := (&Endpoint{Network: Network_UDP, Address: NewIPOrDomain(LocalHostIP), Port: 65536}).AsDestination(); got.IsValid() {
+		t.Fatalf("overflowing endpoint became %v", got)
+	}
+	if d := UDPDestination(nil, 0); d.NetAddr() != "" || d.String() != "udp:" || d.RawNetAddr() != nil {
+		t.Fatal("unexpected partial UDP destination")
+	}
+	if UDPDestination(DomainAddress("example.com"), 53).RawNetAddr() != nil {
+		t.Fatal("domain turned into a raw UDP address")
+	}
+	for _, ip := range []Address{LocalHostIP, LocalHostIPv6} {
+		d := UDPDestination(ip, 65535)
+		if got := DestinationFromAddr(d.RawNetAddr()); got != d {
+			t.Fatalf("UDP round trip = %v, want %v", got, d)
 		}
 	}
 }

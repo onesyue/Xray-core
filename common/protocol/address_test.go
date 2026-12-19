@@ -2,6 +2,7 @@ package protocol_test
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -138,6 +139,44 @@ func TestAddressWriting(t *testing.T) {
 			if diff := cmp.Diff(tc.Bytes, b.Bytes()); diff != "" {
 				t.Error(err)
 			}
+		}
+	}
+}
+
+func TestAddressDomainBoundaries(t *testing.T) {
+	parser := NewAddressParser(AddressFamilyByte(3, net.AddressFamilyDomain))
+	for _, domain := range []string{"::1", "fe80::1", "FD00::abcd", "[::ffff:127.0.0.1]", strings.Repeat("a", 255)} {
+		t.Run(domain, func(t *testing.T) {
+			var b bytes.Buffer
+			if err := parser.WriteAddressPort(&b, net.DomainAddress(domain), 65535); err != nil {
+				t.Fatal(err)
+			}
+			if b.Len() != len(domain)+4 || b.Bytes()[1] != byte(len(domain)) {
+				t.Fatalf("invalid domain framing: %x", b.Bytes())
+			}
+			addr, port, err := parser.ReadAddressPort(nil, &b)
+			if err != nil || addr != net.ParseAddress(domain) || port != 65535 || b.Len() != 0 {
+				t.Fatalf("round trip = %v, %d, %v, remaining %d", addr, port, err, b.Len())
+			}
+		})
+	}
+	portFirst := NewAddressParser(AddressFamilyByte(3, net.AddressFamilyDomain), PortThenAddress())
+	var frame bytes.Buffer
+	if err := portFirst.WriteAddressPort(&frame, net.DomainAddress("a"), 53); err != nil || !bytes.Equal(frame.Bytes(), []byte{0, 53, 3, 1, 'a'}) {
+		t.Fatalf("port-first frame = %x, err = %v", frame.Bytes(), err)
+	}
+	for _, p := range []AddressSerializer{parser, portFirst} {
+		for _, addr := range []net.Address{nil, net.DomainAddress(""), net.DomainAddress(strings.Repeat("a", 256))} {
+			var b bytes.Buffer
+			if err := p.WriteAddressPort(&b, addr, 53); err == nil || b.Len() != 0 {
+				t.Fatalf("wrote invalid address %v", addr)
+			}
+		}
+	}
+	for _, domain := range []string{"", ":::", "foo:bar", "\r\n::1", "fe80::1 ", "[ ::1]"} {
+		frame := append([]byte{3, byte(len(domain))}, domain...)
+		if _, _, err := parser.ReadAddressPort(nil, bytes.NewReader(append(frame, 0, 53))); err == nil {
+			t.Fatalf("accepted invalid domain %q", domain)
 		}
 	}
 }

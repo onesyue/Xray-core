@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"maps"
 	_ "unsafe"
 
 	"github.com/xtls/xray-core/common/ctx"
@@ -45,18 +46,19 @@ func ContextWithOutbounds(ctx context.Context, outbounds []*Outbound) context.Co
 	return context.WithValue(ctx, outboundSessionKey, outbounds)
 }
 
-func SubContextFromMuxInbound(ctx context.Context) context.Context {
-	newOutbounds := []*Outbound{{}}
-
+// Derived streams share read-only sniffing settings, but own their routing attributes.
+func cloneContent(ctx context.Context) *Content {
 	content := ContentFromContext(ctx)
-	newContent := Content{}
-	if content != nil {
-		newContent = *content
-		if content.Attributes != nil {
-			panic("content.Attributes != nil")
-		}
+	if content == nil {
+		return &Content{}
 	}
-	return ContextWithContent(ContextWithOutbounds(ctx, newOutbounds), &newContent)
+	clone := *content
+	clone.Attributes = maps.Clone(content.Attributes)
+	return &clone
+}
+
+func SubContextFromMuxInbound(ctx context.Context) context.Context {
+	return ContextWithContent(ContextWithOutbounds(ctx, []*Outbound{{}}), cloneContent(ctx))
 }
 
 func OutboundsFromContext(ctx context.Context) []*Outbound {
@@ -107,11 +109,9 @@ func GetForcedOutboundTagFromContext(ctx context.Context) string {
 }
 
 func SetForcedOutboundTagToContext(ctx context.Context, tag string) context.Context {
-	if contentFromContext := ContentFromContext(ctx); contentFromContext == nil {
-		ctx = ContextWithContent(ctx, &Content{})
-	}
-	ContentFromContext(ctx).SetAttribute("forcedOutboundTag", tag)
-	return ctx
+	content := cloneContent(ctx)
+	content.SetAttribute("forcedOutboundTag", tag)
+	return ContextWithContent(ctx, content)
 }
 
 type TrackedRequestErrorFeedback interface {
