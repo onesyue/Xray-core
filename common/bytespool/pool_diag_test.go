@@ -1,0 +1,63 @@
+package bytespool
+
+import (
+	"math"
+	"testing"
+)
+
+func TestSnapshotCapacities(t *testing.T) {
+	want := [4]int32{2048, 8192, 32768, 131072}
+	sizes := Snapshot()
+	if sizes != want {
+		t.Fatalf("capacities = %v, want %v", sizes, want)
+	}
+	sizes[0] = 0
+	if Snapshot() != want {
+		t.Fatal("snapshot aliases pool configuration")
+	}
+	for _, size := range want {
+		if p := poolForCapacity(int(size)); p == nil || p != GetPool(size) {
+			t.Fatalf("capacity %d does not return to its own pool", size)
+		}
+	}
+	for _, capacity := range []int{0, 2049, 131073, math.MaxInt} {
+		if poolForCapacity(capacity) != nil {
+			t.Fatalf("would retain non-bucket capacity %d", capacity)
+		}
+	}
+	if _, ok := BucketSize(math.MaxInt32); ok || GetPool(math.MaxInt32) != nil {
+		t.Fatal("maximum int32 request matched a pool")
+	}
+}
+
+func TestAllocationBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		size     int32
+		capacity int
+	}{
+		{"minimum", math.MinInt32, 0},
+		{"negative", -1, 0},
+		{"zero", 0, 2048},
+		{"first", 2048, 2048},
+		{"second", 2049, 8192},
+		{"third", 8193, 32768},
+		{"fourth", 32769, 131072},
+		{"largest", 131072, 131072},
+		{"direct", 131073, 131073},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pooled := tc.size >= 0 && tc.size <= 131072
+			size, ok := BucketSize(tc.size)
+			if ok != pooled || (GetPool(tc.size) != nil) != pooled || (ok && int(size) != tc.capacity) || (!ok && size != 0) {
+				t.Errorf("unexpected pool selection for %d bytes: capacity %d, pooled %t", tc.size, size, ok)
+			}
+			b := Alloc(tc.size)
+			if (b == nil) != (tc.size < 0) || len(b) != tc.capacity || cap(b) != tc.capacity {
+				t.Fatalf("Alloc(%d) len/cap = %d/%d, want %d", tc.size, len(b), cap(b), tc.capacity)
+			}
+			Free(b[:0])
+		})
+	}
+}
