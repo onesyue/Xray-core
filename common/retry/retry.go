@@ -2,6 +2,7 @@ package retry // import "github.com/xtls/xray-core/common/retry"
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -24,15 +25,53 @@ type ContextStrategy interface {
 
 type retryer struct {
 	totalAttempt int
-	nextDelay    func() uint32
+	delay        func(attempt int) uint32
+
+	mu    sync.Mutex
+	stats Stats
+}
+
+// Stats counts method calls and scheduled delays across all uses of a strategy.
+// Backoffs includes zero delays and the final delay of an exhausted On call.
+type Stats struct {
+	Attempts  uint64
+	Backoffs  uint64
+	LastDelay time.Duration
+}
+
+// Snapshot returns a copy of the counters for Timed or ExponentialBackoff.
+// Other Strategy implementations return false.
+func Snapshot(s Strategy) (Stats, bool) {
+	r, ok := s.(*retryer)
+	if !ok || r == nil {
+		return Stats{}, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stats, true
+}
+
+func (r *retryer) attempt(method func() error) error {
+	r.mu.Lock()
+	r.stats.Attempts++
+	r.mu.Unlock()
+	return method()
+}
+
+func (r *retryer) backoff(attempt int) time.Duration {
+	delay := time.Duration(r.delay(attempt)) * time.Millisecond
+	r.mu.Lock()
+	r.stats.Backoffs++
+	r.stats.LastDelay = delay
+	r.mu.Unlock()
+	return delay
 }
 
 // On implements Strategy.On.
 func (r *retryer) On(method func() error) error {
-	attempt := 0
 	accumulatedError := make([]error, 0, r.totalAttempt)
-	for attempt < r.totalAttempt {
-		err := method()
+	for attempt := range r.totalAttempt {
+		err := r.attempt(method)
 		if err == nil {
 			return nil
 		}
@@ -40,9 +79,7 @@ func (r *retryer) On(method func() error) error {
 		if numErrors == 0 || err.Error() != accumulatedError[numErrors-1].Error() {
 			accumulatedError = append(accumulatedError, err)
 		}
-		delay := r.nextDelay()
-		time.Sleep(time.Duration(delay) * time.Millisecond)
-		attempt++
+		time.Sleep(r.backoff(attempt))
 	}
 	return errors.New(accumulatedError).Base(ErrRetryFailed)
 }
@@ -63,8 +100,8 @@ func (r *retryer) OnContext(ctx context.Context, shouldRetry func(error) bool, m
 			timer.Stop()
 		}
 	}()
-	for attempt := 0; attempt < r.totalAttempt; attempt++ {
-		err := method()
+	for attempt := range r.totalAttempt {
+		err := r.attempt(method)
 		if err == nil {
 			return nil
 		}
@@ -81,7 +118,7 @@ func (r *retryer) OnContext(ctx context.Context, shouldRetry func(error) bool, m
 		if attempt+1 >= r.totalAttempt {
 			break
 		}
-		delay := time.Duration(r.nextDelay()) * time.Millisecond
+		delay := r.backoff(attempt)
 		if delay <= 0 {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
@@ -95,14 +132,11 @@ func (r *retryer) OnContext(ctx context.Context, shouldRetry func(error) bool, m
 		}
 		select {
 		case <-ctx.Done():
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
 			return ctx.Err()
 		case <-timer.C:
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 		}
 	}
 	return errors.New(accumulatedError).Base(ErrRetryFailed)
@@ -111,21 +145,19 @@ func (r *retryer) OnContext(ctx context.Context, shouldRetry func(error) bool, m
 // Timed returns a retry strategy with fixed interval.
 func Timed(attempts int, delay uint32) ContextStrategy {
 	return &retryer{
-		totalAttempt: attempts,
-		nextDelay: func() uint32 {
+		totalAttempt: max(0, attempts),
+		delay: func(int) uint32 {
 			return delay
 		},
 	}
 }
 
 func ExponentialBackoff(attempts int, delay uint32) ContextStrategy {
-	nextDelay := uint32(0)
 	return &retryer{
-		totalAttempt: attempts,
-		nextDelay: func() uint32 {
-			r := nextDelay
-			nextDelay += delay
-			return r
+		totalAttempt: max(0, attempts),
+		// Keep the original 0, delay, 2*delay, ... schedule local to each call.
+		delay: func(attempt int) uint32 {
+			return uint32(attempt) * delay
 		},
 	}
 }
