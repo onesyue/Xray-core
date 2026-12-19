@@ -16,6 +16,8 @@ import (
 // Instance is a log.Handler that handles logs.
 type Instance struct {
 	sync.RWMutex
+	lifecycle    sync.Mutex
+	handling     sync.WaitGroup
 	config       *Config
 	accessLogger log.Handler
 	errorLogger  log.Handler
@@ -27,6 +29,9 @@ type Instance struct {
 
 // New creates a new log.Instance based on the given config.
 func New(ctx context.Context, config *Config) (*Instance, error) {
+	if config == nil {
+		return nil, errors.New("日志配置为空")
+	}
 	m4, m6, err := ParseMaskAddress(config.MaskAddress)
 	if err != nil {
 		return nil, err
@@ -39,38 +44,40 @@ func New(ctx context.Context, config *Config) (*Instance, error) {
 		mask4:  m4,
 		mask6:  m6,
 	}
-	log.RegisterHandler(g)
 
 	// start logger now,
 	// then other modules will be able to log during initialization
-	if err := g.startInternal(); err != nil {
+	if err := g.Start(); err != nil {
 		return nil, err
 	}
 
+	log.RegisterHandler(g)
 	errors.LogDebug(ctx, "Logger started")
 	return g, nil
 }
 
-func (g *Instance) initAccessLogger() error {
-	handler, err := createHandler(g.config.AccessLogType, HandlerCreatorOptions{
-		Path: g.config.AccessLogPath,
-	})
-	if err != nil {
-		return err
-	}
-	g.accessLogger = handler
-	return nil
+// HandlerSummary reports configured and attached handlers. It does not probe
+// the underlying writers or include destinations or message contents.
+type HandlerSummary struct {
+	Active                      bool
+	AccessEnabled, ErrorEnabled bool
+	AccessReady, ErrorReady     bool
 }
 
-func (g *Instance) initErrorLogger() error {
-	handler, err := createHandler(g.config.ErrorLogType, HandlerCreatorOptions{
-		Path: g.config.ErrorLogPath,
-	})
-	if err != nil {
-		return err
+// HandlerSummary takes a read-only snapshot of both handlers.
+func (g *Instance) HandlerSummary() HandlerSummary {
+	if g == nil {
+		return HandlerSummary{}
 	}
-	g.errorLogger = handler
-	return nil
+	g.RLock()
+	defer g.RUnlock()
+	return HandlerSummary{
+		Active:        g.active,
+		AccessEnabled: g.config.GetAccessLogType() != LogType_None,
+		ErrorEnabled:  g.config.GetErrorLogType() != LogType_None,
+		AccessReady:   g.accessLogger != nil,
+		ErrorReady:    g.errorLogger != nil,
+	}
 }
 
 // Type implements common.HasType.
@@ -78,93 +85,100 @@ func (*Instance) Type() interface{} {
 	return (*Instance)(nil)
 }
 
-func (g *Instance) startInternal() error {
-	g.Lock()
-	defer g.Unlock()
-
+// Start implements common.Runnable.Start().
+func (g *Instance) Start() error {
+	g.lifecycle.Lock()
+	defer g.lifecycle.Unlock()
 	if g.active {
 		return nil
 	}
+	if g.config == nil {
+		return errors.New("日志配置为空")
+	}
 
-	g.active = true
-
-	if err := g.initAccessLogger(); err != nil {
+	// Creator callbacks may inspect the logger. Publish the pair only when complete.
+	access, err := createHandler(g.config.AccessLogType, HandlerCreatorOptions{Path: g.config.AccessLogPath})
+	if err != nil {
 		return errors.New("failed to initialize access logger").Base(err)
 	}
-	if err := g.initErrorLogger(); err != nil {
+	errorHandler, err := createHandler(g.config.ErrorLogType, HandlerCreatorOptions{Path: g.config.ErrorLogPath})
+	if err != nil {
+		common.Close(access)
 		return errors.New("failed to initialize error logger").Base(err)
 	}
-
+	g.Lock()
+	g.accessLogger, g.errorLogger, g.active = access, errorHandler, true
+	g.Unlock()
 	return nil
-}
-
-// Start implements common.Runnable.Start().
-func (g *Instance) Start() error {
-	return g.startInternal()
 }
 
 // Handle implements log.Handler.
 func (g *Instance) Handle(msg log.Message) {
-	g.RLock()
-	defer g.RUnlock()
-
-	if !g.active {
+	handler := g.beginHandle(msg)
+	if handler == nil {
 		return
 	}
-
-	var Msg log.Message
+	defer g.handling.Done()
 	if g.config.MaskAddress != "" {
-		Msg = &MaskedMsgWrapper{
-			Message: msg,
-			Mask4:   g.mask4,
-			Mask6:   g.mask6,
-		}
-	} else {
-		Msg = msg
+		msg = &MaskedMsgWrapper{Message: msg, Mask4: g.mask4, Mask6: g.mask6}
 	}
+	handler.Handle(msg)
+}
 
+// Reserve a handler while active, then release the lock before calling it.
+func (g *Instance) beginHandle(msg log.Message) log.Handler {
+	g.RLock()
+	defer g.RUnlock()
+	if !g.active {
+		return nil
+	}
+	var handler log.Handler
 	switch msg := msg.(type) {
 	case *log.AccessMessage:
-		if g.accessLogger != nil {
-			g.accessLogger.Handle(Msg)
+		if msg != nil {
+			handler = g.accessLogger
 		}
 	case *log.DNSLog:
-		if g.dns && g.accessLogger != nil {
-			g.accessLogger.Handle(Msg)
+		if msg != nil && g.dns {
+			handler = g.accessLogger
 		}
 	case *log.GeneralMessage:
-		if g.errorLogger != nil && msg.Severity <= g.config.ErrorLogLevel {
-			g.errorLogger.Handle(Msg)
+		if msg != nil && msg.Severity <= g.config.ErrorLogLevel {
+			handler = g.errorLogger
 		}
-	default:
-		// Swallow
 	}
+	if handler != nil {
+		g.handling.Add(1)
+	}
+	return handler
 }
 
 func (g *Instance) Severity() log.Severity {
-	return g.config.ErrorLogLevel
+	return g.config.GetErrorLogLevel()
 }
 
 // Close implements common.Closable.Close().
 func (g *Instance) Close() error {
 	errors.LogDebug(context.Background(), "Logger closing")
+	g.closeHandlers()
+	return nil
+}
 
-	g.Lock()
-	defer g.Unlock()
-
+func (g *Instance) closeHandlers() {
+	g.lifecycle.Lock()
+	defer g.lifecycle.Unlock()
 	if !g.active {
-		return nil
+		return
 	}
 
-	g.active = false
+	g.Lock()
+	access, errorHandler := g.accessLogger, g.errorLogger
+	g.accessLogger, g.errorLogger, g.active = nil, nil, false
+	g.Unlock()
 
-	common.Close(g.accessLogger)
-	g.accessLogger = nil
-
-	common.Close(g.errorLogger)
-	g.errorLogger = nil
-
-	return nil
+	g.handling.Wait()
+	common.Close(access)
+	common.Close(errorHandler)
 }
 
 func ParseMaskAddress(c string) (int, int, error) {

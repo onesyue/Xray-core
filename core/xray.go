@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	stderrors "errors"
 	"reflect"
 	"sync"
 
@@ -35,15 +36,6 @@ type resolution struct {
 	callback interface{}
 }
 
-func getFeature(allFeatures []features.Feature, t reflect.Type) features.Feature {
-	for _, f := range allFeatures {
-		if reflect.TypeOf(f.Type()) == t {
-			return f
-		}
-	}
-	return nil
-}
-
 func (r *resolution) callbackResolution(allFeatures []features.Feature) error {
 	callback := reflect.ValueOf(r.callback)
 	var input []reflect.Value
@@ -59,7 +51,7 @@ func (r *resolution) callbackResolution(allFeatures []features.Feature) error {
 	}
 
 	if len(input) != callbackType.NumIn() {
-		panic("Can't get all input parameters")
+		return errors.New("功能与依赖参数类型不匹配")
 	}
 
 	var err error
@@ -80,25 +72,52 @@ func (r *resolution) callbackResolution(allFeatures []features.Feature) error {
 
 // Instance combines all Xray features.
 type Instance struct {
-	statusLock                 sync.Mutex
+	// lifecycle serializes Start and Close. mu protects the append-only registry,
+	// pending callbacks and state. Never run lifecycle hooks or callbacks under mu.
+	lifecycle                  sync.Mutex
+	mu                         sync.RWMutex
+	liveStarts                 sync.WaitGroup
 	features                   []features.Feature
+	featuresByType             map[reflect.Type]features.Feature
 	pendingResolutions         []resolution
 	pendingOptionalResolutions []resolution
 	running                    bool
-	resolveLock                sync.Mutex
+	closed                     bool
 
 	ctx context.Context
 }
 
-// Instance state
-func (server *Instance) IsRunning() bool {
-	server.statusLock.Lock()
-	defer server.statusLock.Unlock()
-	return server.running
+// FeatureSummary is a point-in-time view of registration, without feature identities.
+type FeatureSummary struct {
+	Registered, PendingRequired, PendingOptional int
+	Running, Closed                              bool
+}
+
+// FeatureSummary reports registration and lifecycle state without invoking features.
+func (s *Instance) FeatureSummary() FeatureSummary {
+	if s == nil {
+		return FeatureSummary{}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return FeatureSummary{
+		Registered:      len(s.features),
+		PendingRequired: len(s.pendingResolutions),
+		PendingOptional: len(s.pendingOptionalResolutions),
+		Running:         s.running,
+		Closed:          s.closed,
+	}
+}
+
+func (s *Instance) IsRunning() bool {
+	return s.FeatureSummary().Running
 }
 
 func AddInboundHandler(server *Instance, config *InboundHandlerConfig) error {
-	inboundManager := server.GetFeature(inbound.ManagerType()).(inbound.Manager)
+	inboundManager, ok := server.GetFeature(inbound.ManagerType()).(inbound.Manager)
+	if !ok || config == nil {
+		return errors.New("缺少入站管理器或配置")
+	}
 	rawHandler, err := CreateObject(server, config)
 	if err != nil {
 		return err
@@ -124,7 +143,10 @@ func addInboundHandlers(server *Instance, configs []*InboundHandlerConfig) error
 }
 
 func AddOutboundHandler(server *Instance, config *OutboundHandlerConfig) error {
-	outboundManager := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	outboundManager, ok := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	if !ok || config == nil {
+		return errors.New("缺少出站管理器或配置")
+	}
 	rawHandler, err := CreateObject(server, config)
 	if err != nil {
 		return err
@@ -167,46 +189,50 @@ func OptionalFeatures(ctx context.Context, callback interface{}) error {
 // The instance is not started at this point.
 // To ensure Xray instance works properly, the config must contain one Dispatcher, one InboundHandlerManager and one OutboundHandlerManager. Other features are optional.
 func New(config *Config) (*Instance, error) {
-	server := &Instance{ctx: context.Background()}
-
-	done, err := initInstanceWithConfig(config, server)
-	if done {
-		return nil, err
-	}
-
-	return server, nil
+	return NewWithContext(context.Background(), config)
 }
 
 func NewWithContext(ctx context.Context, config *Config) (*Instance, error) {
 	server := &Instance{ctx: ctx}
-
-	done, err := initInstanceWithConfig(config, server)
-	if done {
+	if err := initInstanceWithConfig(config, server); err != nil {
 		return nil, err
 	}
-
 	return server, nil
 }
 
-func initInstanceWithConfig(config *Config, server *Instance) (bool, error) {
+func initInstanceWithConfig(config *Config, server *Instance) (err error) {
+	// Some features (notably the logger) acquire resources during construction.
+	defer func() {
+		if err != nil {
+			if closeErr := server.Close(); closeErr != nil {
+				err = stderrors.Join(err, closeErr)
+			}
+		}
+	}()
+	if config == nil || server.ctx == nil {
+		return errors.New("缺少实例配置或上下文")
+	}
 	if err := platform.ReloadEnvSettings(); err != nil {
-		return true, errors.New("failed to reload environment settings").Base(err)
+		return errors.New("failed to reload environment settings").Base(err)
 	}
 	server.ctx = context.WithValue(server.ctx, "cone",
 		platform.NewEnvFlag(platform.UseCone).GetValue(func() string { return "" }) != "true")
 
 	for _, appSettings := range config.App {
+		if appSettings == nil {
+			return errors.New("应用配置为空")
+		}
 		settings, err := appSettings.GetInstance()
 		if err != nil {
-			return true, err
+			return err
 		}
 		obj, err := CreateObject(server, settings)
 		if err != nil {
-			return true, err
+			return err
 		}
 		if feature, ok := obj.(features.Feature); ok {
 			if err := server.AddFeature(feature); err != nil {
-				return true, err
+				return err
 			}
 		}
 	}
@@ -224,7 +250,7 @@ func initInstanceWithConfig(config *Config, server *Instance) (bool, error) {
 	for _, f := range essentialFeatures {
 		if server.GetFeature(f.Type) == nil {
 			if err := server.AddFeature(f.Instance); err != nil {
-				return true, err
+				return err
 			}
 		}
 	}
@@ -237,21 +263,18 @@ func initInstanceWithConfig(config *Config, server *Instance) (bool, error) {
 		}(),
 	)
 
-	server.resolveLock.Lock()
-	if server.pendingResolutions != nil {
-		server.resolveLock.Unlock()
-		return true, errors.New("not all dependencies are resolved.")
+	if server.FeatureSummary().PendingRequired != 0 {
+		return errors.New("not all dependencies are resolved.")
 	}
-	server.resolveLock.Unlock()
 
 	if err := addInboundHandlers(server, config.Inbound); err != nil {
-		return true, err
+		return err
 	}
 
 	if err := addOutboundHandlers(server, config.Outbound); err != nil {
-		return true, err
+		return err
 	}
-	return false, nil
+	return nil
 }
 
 // Type implements common.HasType.
@@ -259,15 +282,28 @@ func (s *Instance) Type() interface{} {
 	return ServerType()
 }
 
-// Close shutdown the Xray instance.
+// Close shuts down registered features in registration order.
 func (s *Instance) Close() error {
-	s.statusLock.Lock()
-	defer s.statusLock.Unlock()
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
+	return s.closeFeatures()
+}
 
-	s.running = false
+// closeFeatures runs with lifecycle held, including on failed startup.
+func (s *Instance) closeFeatures() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.running, s.closed = false, true
+	registered := s.features
+	s.mu.Unlock()
 
+	// Once closed, no more live registrations can begin or publish.
+	s.liveStarts.Wait()
 	var errs []interface{}
-	for _, f := range s.features {
+	for _, f := range registered {
 		if err := f.Close(); err != nil {
 			errs = append(errs, err)
 		}
@@ -275,129 +311,150 @@ func (s *Instance) Close() error {
 	if len(errs) > 0 {
 		return errors.New("failed to close all features").Base(errors.New(serial.Concat(errs...)))
 	}
-
 	return nil
+}
+
+func (r resolution) ready(registered map[reflect.Type]features.Feature) bool {
+	for _, d := range r.deps {
+		if registered[d] == nil {
+			return false
+		}
+	}
+	return true
 }
 
 // RequireFeatures registers a callback, which will be called when all dependent features are registered.
 // The callback must be a func(). All its parameters must be features.Feature.
 func (s *Instance) RequireFeatures(callback interface{}, optional bool) error {
 	callbackType := reflect.TypeOf(callback)
-	if callbackType.Kind() != reflect.Func {
-		panic("not a function")
+	if callbackType == nil || callbackType.Kind() != reflect.Func || reflect.ValueOf(callback).IsNil() {
+		return errors.New("无效的功能回调")
 	}
-
-	var featureTypes []reflect.Type
+	r := resolution{callback: callback}
 	for i := 0; i < callbackType.NumIn(); i++ {
-		featureTypes = append(featureTypes, reflect.PtrTo(callbackType.In(i)))
+		r.deps = append(r.deps, reflect.PtrTo(callbackType.In(i)))
 	}
 
-	r := resolution{
-		deps:     featureTypes,
-		callback: callback,
+	s.mu.Lock()
+	registered := s.features
+	if r.ready(s.featuresByType) {
+		s.mu.Unlock()
+		return r.callbackResolution(registered)
 	}
-
-	s.resolveLock.Lock()
-	foundAll := true
-	for _, d := range r.deps {
-		f := getFeature(s.features, d)
-		if f == nil {
-			foundAll = false
-			break
-		}
-	}
-	if foundAll {
-		s.resolveLock.Unlock()
-		return r.callbackResolution(s.features)
+	if optional {
+		s.pendingOptionalResolutions = append(s.pendingOptionalResolutions, r)
 	} else {
-		if optional {
-			s.pendingOptionalResolutions = append(s.pendingOptionalResolutions, r)
-		} else {
-			s.pendingResolutions = append(s.pendingResolutions, r)
-		}
-		s.resolveLock.Unlock()
-		return nil
+		s.pendingResolutions = append(s.pendingResolutions, r)
 	}
+	s.mu.Unlock()
+	return nil
 }
 
-// AddFeature registers a feature into current Instance.
+// AddFeature registers a feature into the current Instance. Live additions
+// become visible only after Start succeeds.
 func (s *Instance) AddFeature(feature features.Feature) error {
-	if s.IsRunning() {
-		if err := feature.Start(); err != nil {
-			errors.LogInfoInner(s.ctx, err, "failed to start feature")
+	v := reflect.ValueOf(feature)
+	if feature == nil || (v.Kind() == reflect.Pointer && v.IsNil()) {
+		return errors.New("功能实例为空")
+	}
+	// Type may consult the instance. Cache the first registration for each key.
+	key := reflect.TypeOf(feature.Type())
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return errors.New("实例已关闭")
+	}
+	if s.running {
+		s.liveStarts.Add(1)
+		s.mu.Unlock()
+		err := feature.Start()
+		s.mu.Lock()
+		if err != nil || s.closed {
+			s.mu.Unlock()
+			if err == nil {
+				err = errors.New("实例已关闭")
+			}
+			closeErr := feature.Close()
+			s.liveStarts.Done()
+			if closeErr != nil {
+				return stderrors.Join(err, closeErr)
+			}
+			return err
 		}
-		return nil
+		s.liveStarts.Done()
 	}
 
-	s.resolveLock.Lock()
+	if s.featuresByType == nil {
+		s.featuresByType = make(map[reflect.Type]features.Feature)
+	}
+	if s.featuresByType[key] == nil {
+		s.featuresByType[key] = feature
+	}
 	s.features = append(s.features, feature)
-
-	var availableResolution []resolution
-	var pending []resolution
-	for _, r := range s.pendingResolutions {
-		foundAll := true
-		for _, d := range r.deps {
-			f := getFeature(s.features, d)
-			if f == nil {
-				foundAll = false
-				break
+	registered := s.features
+	var available []resolution
+	collect := func(queue []resolution) []resolution {
+		var pending []resolution
+		for _, r := range queue {
+			if r.ready(s.featuresByType) {
+				available = append(available, r)
+			} else {
+				pending = append(pending, r)
 			}
 		}
-		if foundAll {
-			availableResolution = append(availableResolution, r)
-		} else {
-			pending = append(pending, r)
-		}
+		return pending
 	}
-	s.pendingResolutions = pending
+	s.pendingResolutions = collect(s.pendingResolutions)
+	s.pendingOptionalResolutions = collect(s.pendingOptionalResolutions)
+	s.mu.Unlock()
 
-	var pendingOptional []resolution
-	for _, r := range s.pendingOptionalResolutions {
-		foundAll := true
-		for _, d := range r.deps {
-			f := getFeature(s.features, d)
-			if f == nil {
-				foundAll = false
-				break
-			}
-		}
-		if foundAll {
-			availableResolution = append(availableResolution, r)
-		} else {
-			pendingOptional = append(pendingOptional, r)
+	var firstErr error
+	for _, r := range available {
+		if err := r.callbackResolution(registered); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	s.pendingOptionalResolutions = pendingOptional
-	s.resolveLock.Unlock()
-
-	var err error
-	for _, r := range availableResolution {
-		err = r.callbackResolution(s.features) // only return the last error for now
-	}
-	return err
+	return firstErr
 }
 
 // GetFeature returns a feature of the given type, or nil if such feature is not registered.
 func (s *Instance) GetFeature(featureType interface{}) features.Feature {
-	return getFeature(s.features, reflect.TypeOf(featureType))
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.featuresByType[reflect.TypeOf(featureType)]
 }
 
-// Start starts the Xray instance, including all registered features. When Start returns error, the state of the instance is unknown.
+// Start starts the Xray instance, including all registered features.
 // A Xray instance can be started only once. Upon closing, the instance is not guaranteed to start again.
 //
 // xray:api:stable
 func (s *Instance) Start() error {
-	s.statusLock.Lock()
-	defer s.statusLock.Unlock()
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
 
-	s.running = true
-	for _, f := range s.features {
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = false
+	// Include features registered while an earlier Start hook was running.
+	for i := 0; i < len(s.features); i++ {
+		f := s.features[i]
+		s.mu.Unlock()
 		if err := f.Start(); err != nil {
+			if closeErr := s.closeFeatures(); closeErr != nil {
+				return stderrors.Join(err, closeErr)
+			}
 			return err
 		}
+		s.mu.Lock()
 	}
-
+	s.running = true
+	s.mu.Unlock()
 	errors.LogWarning(s.ctx, "Xray ", Version(), " started")
-
 	return nil
 }
