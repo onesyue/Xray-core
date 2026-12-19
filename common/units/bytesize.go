@@ -64,7 +64,7 @@ func (b ByteSize) String() string {
 	return result + unit
 }
 
-// Parse parses ByteSize from string
+// Parse parses a positive size, truncating fractional bytes. On error b is unchanged.
 func (b *ByteSize) Parse(s string) error {
 	s = strings.TrimSpace(s)
 	s = strings.ToUpper(s)
@@ -74,27 +74,47 @@ func (b *ByteSize) Parse(s string) error {
 	}
 
 	bytesString, multiple := s[:i], s[i:]
-	bytes, err := strconv.ParseFloat(bytesString, 64)
-	if err != nil || bytes <= 0 {
+	// Keep the existing decimal syntax, but don't round the byte count through float64.
+	if n, err := strconv.ParseFloat(bytesString, 64); err != nil || n <= 0 {
 		return errInvalidSize
 	}
+	var unit ByteSize
 	switch multiple {
 	case "B":
-		*b = ByteSize(bytes)
+		unit = 1
 	case "K", "KB", "KIB":
-		*b = ByteSize(bytes * float64(KB))
+		unit = KB
 	case "M", "MB", "MIB":
-		*b = ByteSize(bytes * float64(MB))
+		unit = MB
 	case "G", "GB", "GIB":
-		*b = ByteSize(bytes * float64(GB))
+		unit = GB
 	case "T", "TB", "TIB":
-		*b = ByteSize(bytes * float64(TB))
+		unit = TB
 	case "P", "PB", "PIB":
-		*b = ByteSize(bytes * float64(PB))
+		unit = PB
 	case "E", "EB", "EIB":
-		*b = ByteSize(bytes * float64(EB))
+		unit = EB
 	default:
 		return errInvalidUnit
 	}
+
+	number := strings.ReplaceAll(strings.TrimPrefix(bytesString, "+"), "_", "")
+	whole, fraction, _ := strings.Cut(number, ".")
+	if whole == "" {
+		whole = "0"
+	}
+	n, err := strconv.ParseUint(whole, 10, 64)
+	if err != nil || ByteSize(n) > ^ByteSize(0)/unit {
+		return errInvalidSize
+	}
+
+	// Scale fractional digits from right to left, carrying only whole bytes.
+	// The numerator stays below 10*EB, and the carry is always less than unit.
+	var carry ByteSize
+	for j := len(fraction) - 1; j >= 0; j-- {
+		carry = (ByteSize(fraction[j]-'0')*unit + carry) / 10
+	}
+	// Each unit divides 2^64, so the checked whole part leaves room for the carry.
+	*b = ByteSize(n)*unit + carry
 	return nil
 }

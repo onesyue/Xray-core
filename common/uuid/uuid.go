@@ -63,18 +63,16 @@ func ParseBytes(b []byte) (UUID, error) {
 	return uuid, nil
 }
 
-// ParseString converts a UUID in string form to object.
+// ParseString accepts compact or hyphenated UUIDs and maps 1–30 byte IDs to UUIDv5.
 func ParseString(str string) (UUID, error) {
 	var uuid UUID
-
-	text := []byte(str)
-	if l := len(text); l < 32 || l > 36 {
-		if l == 0 || l > 30 {
-			return uuid, errors.New("invalid UUID: ", str)
+	if len(str) != 32 && len(str) != 36 {
+		if len(str) == 0 || len(str) > 30 {
+			return uuid, errors.New("invalid UUID length")
 		}
 		h := sha1.New()
 		h.Write(uuid[:])
-		h.Write(text)
+		h.Write([]byte(str))
 		u := h.Sum(nil)[:16]
 		u[6] = (u[6] & 0x0f) | (5 << 4)
 		u[8] = (u[8]&(0xff>>2) | (0x02 << 6))
@@ -82,19 +80,18 @@ func ParseString(str string) (UUID, error) {
 		return uuid, nil
 	}
 
+	text := []byte(str)
 	b := uuid.Bytes()
-
-	for _, byteGroup := range byteGroups {
-		if len(text) > 0 && text[0] == '-' {
+	for i, byteGroup := range byteGroups {
+		if len(str) == 36 && i > 0 {
+			if text[0] != '-' {
+				return UUID{}, errors.New("invalid UUID separator")
+			}
 			text = text[1:]
 		}
 
-		if len(text) < byteGroup {
-			return uuid, errors.New("invalid UUID: ", str)
-		}
-
 		if _, err := hex.Decode(b[:byteGroup/2], text[:byteGroup]); err != nil {
-			return uuid, err
+			return UUID{}, errors.New("invalid UUID digit")
 		}
 
 		text = text[byteGroup:]
