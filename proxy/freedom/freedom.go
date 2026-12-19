@@ -331,13 +331,20 @@ func isValidAddress(addr *net.IPOrDomain) bool {
 // Process implements proxy.Outbound.
 func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 {
+		return errors.New("target not specified.")
+	}
 	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() {
+	if ob == nil || ob.Target.Address == nil || !ob.Target.IsValid() {
 		return errors.New("target not specified.")
 	}
 	ob.Name = "freedom"
 	ob.CanSpliceCopy = 1
 	inbound := session.InboundFromContext(ctx)
+	useProxyProtocol := h.config.ProxyProtocol > 0 && h.config.ProxyProtocol <= 2
+	if useProxyProtocol && (inbound == nil || (inbound.Source.IsValid() && inbound.Source.Address == nil)) {
+		return errors.New("missing inbound source for PROXY protocol")
+	}
 	var defaultRule *FinalRule
 	if !h.usesDialerProxy { // freedom is not the final outbound, final rules do not apply (and the domain is not resolved)
 		defaultRule = getDefaultFinalRule(inbound)
@@ -470,7 +477,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		}
 	}
 
-	if h.config.ProxyProtocol > 0 && h.config.ProxyProtocol <= 2 {
+	if useProxyProtocol {
 		version := byte(h.config.ProxyProtocol)
 		srcAddr := inbound.Source.RawNetAddr()
 		dstAddr := conn.RemoteAddr()
