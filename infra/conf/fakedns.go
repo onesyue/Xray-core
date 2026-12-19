@@ -7,6 +7,7 @@ import (
 
 	"github.com/xtls/xray-core/app/dns/fakedns"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/features/dns"
 )
 
@@ -38,34 +39,81 @@ func (f *FakeDNSConfig) UnmarshalJSON(data []byte) error {
 	var pools []*FakeDNSPoolElementConfig
 	switch {
 	case json.Unmarshal(data, &pool) == nil:
-		f.pool = &pool
+		*f = FakeDNSConfig{pool: &pool}
 	case json.Unmarshal(data, &pools) == nil:
-		f.pools = pools
+		*f = FakeDNSConfig{pools: pools}
 	default:
-		return errors.New("invalid fakedns config")
+		return errors.New("虚拟域名系统配置格式无效")
 	}
 	return nil
 }
 
-func (f *FakeDNSConfig) Build() (*fakedns.FakeDnsPoolMulti, error) {
-	fakeDNSPool := fakedns.FakeDnsPoolMulti{}
-
+func (f *FakeDNSConfig) poolList() []*FakeDNSPoolElementConfig {
+	if f == nil {
+		return nil
+	}
 	if f.pool != nil {
-		fakeDNSPool.Pools = append(fakeDNSPool.Pools, &fakedns.FakeDnsPool{
-			IpPool:  f.pool.IPPool,
-			LruSize: f.pool.LRUSize,
-		})
-		return &fakeDNSPool, nil
+		return []*FakeDNSPoolElementConfig{f.pool}
 	}
+	return f.pools
+}
 
-	if f.pools != nil {
-		for _, v := range f.pools {
-			fakeDNSPool.Pools = append(fakeDNSPool.Pools, &fakedns.FakeDnsPool{IpPool: v.IPPool, LruSize: v.LRUSize})
+// validate returns the address width without retaining the parsed network.
+func (p *FakeDNSPoolElementConfig) validate() (int, error) {
+	if p == nil || strings.TrimSpace(p.IPPool) == "" {
+		return 0, errors.New("地址池不能为空")
+	}
+	_, network, err := net.ParseCIDR(p.IPPool)
+	if err != nil {
+		return 0, errors.New("地址池网段格式无效")
+	}
+	prefix, bits := network.Mask.Size()
+	// The allocator needs a spare address. Large IPv6 pools exceed int64.
+	if hostBits := bits - prefix; p.LRUSize <= 0 || (hostBits < 63 && p.LRUSize >= 1<<hostBits) {
+		return 0, errors.New("地址池容量必须大于零且小于网段地址数")
+	}
+	return bits, nil
+}
+
+// FakeDNSDiagnosticSummary counts valid pools by address family and invalid entries separately.
+type FakeDNSDiagnosticSummary struct {
+	PoolCount        int `json:"poolCount"`
+	IPv4PoolCount    int `json:"ipv4PoolCount"`
+	IPv6PoolCount    int `json:"ipv6PoolCount"`
+	InvalidPoolCount int `json:"invalidPoolCount"`
+}
+
+// DiagnosticSummary inspects configured pools without installing defaults.
+func (f *FakeDNSConfig) DiagnosticSummary() FakeDNSDiagnosticSummary {
+	pools := f.poolList()
+	summary := FakeDNSDiagnosticSummary{PoolCount: len(pools)}
+	for _, pool := range pools {
+		bits, err := pool.validate()
+		switch {
+		case err != nil:
+			summary.InvalidPoolCount++
+		case bits == 32:
+			summary.IPv4PoolCount++
+		default:
+			summary.IPv6PoolCount++
 		}
-		return &fakeDNSPool, nil
 	}
+	return summary
+}
 
-	return nil, errors.New("no valid FakeDNS config")
+func (f *FakeDNSConfig) Build() (*fakedns.FakeDnsPoolMulti, error) {
+	pools := f.poolList()
+	if len(pools) == 0 {
+		return nil, errors.New("至少需要一个虚拟地址池")
+	}
+	config := &fakedns.FakeDnsPoolMulti{}
+	for i, pool := range pools {
+		if _, err := pool.validate(); err != nil {
+			return nil, errors.New("虚拟地址池索引 ", i, " 的配置无效").Base(err)
+		}
+		config.Pools = append(config.Pools, &fakedns.FakeDnsPool{IpPool: pool.IPPool, LruSize: pool.LRUSize})
+	}
+	return config, nil
 }
 
 type FakeDNSPostProcessingStage struct{}
@@ -76,6 +124,9 @@ func (FakeDNSPostProcessingStage) Process(config *Config) error {
 
 	if config.DNSConfig != nil {
 		for _, v := range config.DNSConfig.Servers {
+			if v == nil || v.Address == nil || v.Address.Address == nil {
+				continue // DNSConfig.Build reports the invalid server with its index.
+			}
 			if v.Address.Family().IsDomain() && strings.EqualFold(v.Address.Domain(), "fakedns") {
 				fakeDNSInUse = true
 			}

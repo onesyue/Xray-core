@@ -88,6 +88,9 @@ func (c *DNSOutboundConfig) Build() (proto.Message, error) {
 		UserLevel: c.UserLevel,
 	}
 	if c.RewriteAddress != nil {
+		if !validDNSAddress(c.RewriteAddress) {
+			return nil, errors.New("域名服务器重写地址或端口无效")
+		}
 		config.RewriteServer.Address = c.RewriteAddress.Build()
 	}
 

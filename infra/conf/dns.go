@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"encoding/json"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -39,68 +41,72 @@ type NameServerConfig struct {
 func (c *NameServerConfig) UnmarshalJSON(data []byte) error {
 	var address Address
 	if err := json.Unmarshal(data, &address); err == nil {
-		c.Address = &address
+		*c = NameServerConfig{Address: &address}
 		return nil
 	}
 
-	var advanced struct {
-		ID              string     `json:"id"`
-		Address         *Address   `json:"address"`
-		ClientIP        *Address   `json:"clientIp"`
-		Port            uint16     `json:"port"`
-		SkipFallback    bool       `json:"skipFallback"`
-		Domains         StringList `json:"domains"`
-		ExpectedIPs     StringList `json:"expectedIPs"`
-		ExpectIPs       StringList `json:"expectIPs"`
-		QueryStrategy   string     `json:"queryStrategy"`
-		Tag             string     `json:"tag"`
-		TimeoutMs       uint64     `json:"timeoutMs"`
-		DisableCache    *bool      `json:"disableCache"`
-		ServeStale      *bool      `json:"serveStale"`
-		ServeExpiredTTL *uint32    `json:"serveExpiredTTL"`
-		FinalQuery      bool       `json:"finalQuery"`
-		UnexpectedIPs   StringList `json:"unexpectedIPs"`
+	type plain NameServerConfig
+	var advanced plain
+	if err := json.Unmarshal(data, &advanced); err != nil {
+		return errors.New("域名服务器配置格式或端口无效")
 	}
-	if err := json.Unmarshal(data, &advanced); err == nil {
-		c.ID = advanced.ID
-		c.Address = advanced.Address
-		c.ClientIP = advanced.ClientIP
-		c.Port = advanced.Port
-		c.SkipFallback = advanced.SkipFallback
-		c.Domains = advanced.Domains
-		c.ExpectedIPs = advanced.ExpectedIPs
-		c.ExpectIPs = advanced.ExpectIPs
-		c.QueryStrategy = advanced.QueryStrategy
-		c.Tag = advanced.Tag
-		c.TimeoutMs = advanced.TimeoutMs
-		c.DisableCache = advanced.DisableCache
-		c.ServeStale = advanced.ServeStale
-		c.ServeExpiredTTL = advanced.ServeExpiredTTL
-		c.FinalQuery = advanced.FinalQuery
-		c.UnexpectedIPs = advanced.UnexpectedIPs
-		return nil
-	}
+	*c = NameServerConfig(advanced)
+	return nil
+}
 
-	return errors.New("failed to parse name server: ", string(data))
+func validDNSAddress(address *Address) bool {
+	if address == nil || address.Address == nil {
+		return false
+	}
+	if address.Family().IsIP() {
+		return true
+	}
+	addr := address.Domain()
+	if !strings.Contains(addr, ":") {
+		return addr != ""
+	}
+	// Parse a bare host:port as an authority, after excluding IPv6 literals.
+	if !strings.Contains(addr, "://") {
+		addr = "//" + addr
+	}
+	u, err := url.Parse(addr)
+	return err == nil && validURLHost(u)
+}
+
+func (c *NameServerConfig) expectedIPs() StringList {
+	if len(c.ExpectedIPs) == 0 {
+		return c.ExpectIPs
+	}
+	return c.ExpectedIPs
+}
+
+func parseDNSIPRules(rules StringList) ([]*geodata.IPRule, error) {
+	parsed, err := geodata.ParseIPRules(rules)
+	if err != nil {
+		return nil, errors.New("请检查 IP 地址、网段或地理数据引用")
+	}
+	// The shared parser treats a trailing slash as a bare host address.
+	for i, rule := range parsed {
+		if rule.GetCustom() != nil && strings.HasSuffix(rules[i], "/") {
+			return nil, errors.New("网段缺少前缀长度")
+		}
+	}
+	return parsed, nil
 }
 
 func (c *NameServerConfig) Build() (*dns.NameServer, error) {
-	if c.Address == nil {
-		return nil, errors.New("nameserver address is not specified")
+	if c == nil || !validDNSAddress(c.Address) {
+		return nil, errors.New("域名服务器地址或端口无效")
 	}
 
 	domainRules, err := geodata.ParseDomainRules(c.Domains, geodata.Domain_Substr)
 	if err != nil {
-		return nil, err
-	}
-
-	if len(c.ExpectedIPs) == 0 {
-		c.ExpectedIPs = c.ExpectIPs
+		return nil, errors.New("域名服务器的域名规则无效")
 	}
 
 	actPrior := false
 	var newExpectedIPs StringList
-	for _, s := range c.ExpectedIPs {
+	for _, s := range c.expectedIPs() {
 		if s == "*" {
 			actPrior = true
 		} else {
@@ -118,20 +124,20 @@ func (c *NameServerConfig) Build() (*dns.NameServer, error) {
 		}
 	}
 
-	expectedIPRules, err := geodata.ParseIPRules(newExpectedIPs)
+	expectedIPRules, err := parseDNSIPRules(newExpectedIPs)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("预期 IP 规则无效").Base(err)
 	}
 
-	unexpectedIPRules, err := geodata.ParseIPRules(newUnexpectedIPs)
+	unexpectedIPRules, err := parseDNSIPRules(newUnexpectedIPs)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("非预期 IP 规则无效").Base(err)
 	}
 
 	var myClientIP []byte
 	if c.ClientIP != nil {
 		if !c.ClientIP.Family().IsIP() {
-			return nil, errors.New("not an IP address:", c.ClientIP.String())
+			return nil, errors.New("客户端 IP 地址无效")
 		}
 		myClientIP = []byte(c.ClientIP.IP())
 	}
@@ -175,6 +181,53 @@ type DNSConfig struct {
 	DisableFallbackIfMatch bool                `json:"disableFallbackIfMatch"`
 	EnableParallelQuery    bool                `json:"enableParallelQuery"`
 	UseSystemHosts         bool                `json:"useSystemHosts"`
+}
+
+// DNSDiagnosticSummary describes the input before duplicate removal or system host lookup.
+type DNSDiagnosticSummary struct {
+	ServerCount          int  `json:"serverCount"`
+	InvalidAddressCount  int  `json:"invalidAddressCount"`
+	DuplicateServerCount int  `json:"duplicateServerCount"`
+	DomainRuleCount      int  `json:"domainRuleCount"`
+	HostCount            int  `json:"hostCount"`
+	HasScript            bool `json:"hasScript"`
+}
+
+// Servers sharing an address can have distinct IDs, ports, routing rules or cache settings.
+type dnsServerSet map[string][]*NameServerConfig
+
+func (seen dnsServerSet) duplicate(server *NameServerConfig) bool {
+	key := server.Address.String()
+	for _, previous := range seen[key] {
+		if reflect.DeepEqual(previous, server) {
+			return true
+		}
+	}
+	seen[key] = append(seen[key], server)
+	return false
+}
+
+// DiagnosticSummary inspects the configured entries without building or resolving them.
+func (c *DNSConfig) DiagnosticSummary() DNSDiagnosticSummary {
+	if c == nil {
+		return DNSDiagnosticSummary{}
+	}
+	summary := DNSDiagnosticSummary{ServerCount: len(c.Servers), HasScript: c.Script != ""}
+	if c.Hosts != nil {
+		summary.HostCount = len(c.Hosts.Hosts)
+	}
+	seen := make(dnsServerSet)
+	for _, server := range c.Servers {
+		if server != nil {
+			summary.DomainRuleCount += len(server.Domains)
+		}
+		if server == nil || !validDNSAddress(server.Address) {
+			summary.InvalidAddressCount++
+		} else if seen.duplicate(server) {
+			summary.DuplicateServerCount++
+		}
+	}
+	return summary
 }
 
 type HostAddress struct {
@@ -276,11 +329,6 @@ func (c *DNSConfig) Build() (*dns.Config, error) {
 		if c.DisableFallback || c.DisableFallbackIfMatch || c.EnableParallelQuery {
 			return nil, errors.New("DNS script cannot be used with disableFallback, disableFallbackIfMatch or enableParallelQuery")
 		}
-		for i, server := range c.Servers {
-			if len(server.Domains) > 0 || server.SkipFallback || server.FinalQuery {
-				return nil, errors.New("DNS script cannot be used with domains, skipFallback or finalQuery in server ", i)
-			}
-		}
 	}
 
 	config := &dns.Config{
@@ -297,7 +345,7 @@ func (c *DNSConfig) Build() (*dns.Config, error) {
 
 	if c.ClientIP != nil {
 		if !c.ClientIP.Family().IsIP() {
-			return nil, errors.New("not an IP address:", c.ClientIP.String())
+			return nil, errors.New("客户端 IP 地址无效")
 		}
 		config.ClientIp = []byte(c.ClientIP.IP())
 	}
@@ -353,7 +401,7 @@ func (c *DNSConfig) Build() (*dns.Config, error) {
 		}
 
 		writeList("domains", nsc.Domains)
-		writeList("expected", nsc.ExpectedIPs)
+		writeList("expected", nsc.expectedIPs())
 		writeList("expect", nsc.ExpectIPs)
 		writeList("unexpected", nsc.UnexpectedIPs)
 
@@ -368,10 +416,18 @@ func (c *DNSConfig) Build() (*dns.Config, error) {
 		return id
 	}
 
-	for _, server := range c.Servers {
+	seen := make(dnsServerSet)
+	for i, server := range c.Servers {
+		if c.Script != "" && server != nil && (len(server.Domains) > 0 || server.SkipFallback || server.FinalQuery) {
+			return nil, errors.New("DNS script cannot be used with domains, skipFallback or finalQuery in server ", i)
+		}
 		ns, err := server.Build()
 		if err != nil {
-			return nil, errors.New("failed to build nameserver").Base(err)
+			return nil, errors.New("域名服务器索引 ", i, " 的配置无效").Base(err)
+		}
+		// Scripts address servers by index, including repeated entries.
+		if c.Script == "" && seen.duplicate(server) {
+			continue
 		}
 		ns.PolicyID = buildPolicyID(server)
 		config.NameServer = append(config.NameServer, ns)
