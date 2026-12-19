@@ -3,6 +3,7 @@ package reflect
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -12,13 +13,62 @@ import (
 	"github.com/xtls/xray-core/infra/conf"
 )
 
+// Marshal errors classify failures without embedding input values.
+var (
+	ErrNilInput            = errors.New("nil marshal input")
+	ErrUnsupportedType     = errors.New("unsupported marshal type")
+	ErrInvalidTypedMessage = errors.New("invalid typed message")
+	ErrInvalidValue        = errors.New("invalid marshal value")
+	ErrCyclicValue         = errors.New("cyclic marshal value")
+	ErrJSONEncoding        = errors.New("JSON encoding failed")
+)
+
+// MarshalToJson preserves the original best-effort handling of nested fields.
 func MarshalToJson(v interface{}, insertTypeInfo bool) (string, bool) {
-	if itf := marshalInterface(v, true, insertTypeInfo); itf != nil {
-		if b, err := JSONMarshalWithoutEscape(itf); err == nil {
-			return string(b[:]), true
-		}
+	m := marshaler{insertTypeInfo: insertTypeInfo}
+	s, err := m.marshal(v)
+	return s, err == nil
+}
+
+// MarshalToJsonWithError also reports nested unsupported values and undecodable
+// TypedMessages that MarshalToJson would omit or render as null.
+func MarshalToJsonWithError(v interface{}, insertTypeInfo bool) (string, error) {
+	m := marshaler{insertTypeInfo: insertTypeInfo, strict: true}
+	return m.marshal(v)
+}
+
+type visit struct {
+	typ reflect.Type
+	ptr uintptr
+	len int
+}
+
+type marshaler struct {
+	insertTypeInfo bool
+	strict         bool
+	path           map[visit]bool
+	err            error
+}
+
+func (m *marshaler) marshal(v interface{}) (string, error) {
+	value := m.marshalInterface(v)
+	if m.err != nil {
+		return "", m.err
 	}
-	return "", false
+	if value == nil {
+		return "", ErrNilInput
+	}
+	b, err := JSONMarshalWithoutEscape(value)
+	if err != nil {
+		switch err.(type) {
+		case *json.UnsupportedTypeError:
+			return "", ErrUnsupportedType
+		case *json.UnsupportedValueError:
+			return "", ErrInvalidValue
+		}
+		return "", ErrJSONEncoding
+	}
+	return string(b), nil
 }
 
 func JSONMarshalWithoutEscape(t interface{}) ([]byte, error) {
@@ -30,46 +80,50 @@ func JSONMarshalWithoutEscape(t interface{}) ([]byte, error) {
 	return buffer.Bytes(), err
 }
 
-func marshalTypedMessage(v *cserial.TypedMessage, ignoreNullValue bool, insertTypeInfo bool) interface{} {
+func (m *marshaler) marshalTypedMessage(v *cserial.TypedMessage) interface{} {
 	if v == nil {
 		return nil
 	}
 	tmsg, err := v.GetInstance()
 	if err != nil {
+		if m.strict {
+			m.err = ErrInvalidTypedMessage
+		}
 		return nil
 	}
-	r := marshalInterface(tmsg, ignoreNullValue, insertTypeInfo)
-	if msg, ok := r.(map[string]interface{}); ok && insertTypeInfo {
+	r := m.marshalInterface(tmsg)
+	if msg, ok := r.(map[string]interface{}); ok && m.insertTypeInfo {
 		msg["_TypedMessage_"] = v.Type
 	}
 	return r
 }
 
-func marshalSlice(v reflect.Value, ignoreNullValue bool, insertTypeInfo bool) interface{} {
+func (m *marshaler) marshalSlice(v reflect.Value) interface{} {
 	r := make([]interface{}, 0)
 	for i := 0; i < v.Len(); i++ {
 		rv := v.Index(i)
 		if rv.CanInterface() {
 			value := rv.Interface()
-			r = append(r, marshalInterface(value, ignoreNullValue, insertTypeInfo))
+			r = append(r, m.marshalInterface(value))
 		}
 	}
 	return r
 }
 
 func isNullValue(f reflect.StructField, rv reflect.Value) bool {
-	if rv.Kind() == reflect.Struct {
+	switch rv.Kind() {
+	case reflect.Struct:
 		return false
-	} else if rv.Kind() == reflect.String && rv.Len() == 0 {
-		return true
-	} else if !isValueKind(rv.Kind()) && rv.IsNil() {
-		return true
-	} else if tag := f.Tag.Get("json"); strings.Contains(tag, "omitempty") {
-		if !rv.IsValid() || rv.IsZero() {
+	case reflect.String:
+		if rv.Len() == 0 {
+			return true
+		}
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice, reflect.UnsafePointer:
+		if rv.IsNil() {
 			return true
 		}
 	}
-	return false
+	return strings.Contains(f.Tag.Get("json"), "omitempty") && rv.IsZero()
 }
 
 func toJsonName(f reflect.StructField) string {
@@ -90,17 +144,17 @@ func toJsonName(f reflect.StructField) string {
 	return f.Name
 }
 
-func marshalStruct(v reflect.Value, ignoreNullValue bool, insertTypeInfo bool) interface{} {
+func (m *marshaler) marshalStruct(v reflect.Value) interface{} {
 	r := make(map[string]interface{})
 	t := v.Type()
 	for i := 0; i < v.NumField(); i++ {
 		rv := v.Field(i)
 		if rv.CanInterface() {
 			ft := t.Field(i)
-			if !ignoreNullValue || !isNullValue(ft, rv) {
+			if !isNullValue(ft, rv) {
 				name := toJsonName(ft)
 				value := rv.Interface()
-				tv := marshalInterface(value, ignoreNullValue, insertTypeInfo)
+				tv := m.marshalInterface(value)
 				r[name] = tv
 			}
 		}
@@ -108,19 +162,20 @@ func marshalStruct(v reflect.Value, ignoreNullValue bool, insertTypeInfo bool) i
 	return r
 }
 
-func marshalMap(v reflect.Value, ignoreNullValue bool, insertTypeInfo bool) interface{} {
+func (m *marshaler) marshalMap(v reflect.Value) interface{} {
 	// policy.level is map[uint32] *struct
 	kt := v.Type().Key()
 	vt := reflect.TypeOf((*interface{})(nil))
 	mt := reflect.MapOf(kt, vt)
 	r := reflect.MakeMap(mt)
-	for _, key := range v.MapKeys() {
-		rv := v.MapIndex(key)
+	iter := v.MapRange()
+	for iter.Next() {
+		rv := iter.Value()
 		if rv.CanInterface() {
 			iv := rv.Interface()
-			tv := marshalInterface(iv, ignoreNullValue, insertTypeInfo)
-			if tv != nil || !ignoreNullValue {
-				r.SetMapIndex(key, reflect.ValueOf(&tv))
+			tv := m.marshalInterface(iv)
+			if tv != nil {
+				r.SetMapIndex(iter.Key(), reflect.ValueOf(&tv))
 			}
 		}
 	}
@@ -140,35 +195,32 @@ func marshalIString(v interface{}) (r string, ok bool) {
 	return "", false
 }
 
-func serializePortList(portList *cnet.PortList) (interface{}, bool) {
-	if portList == nil {
-		return nil, false
-	}
-
+func (m *marshaler) serializePortList(portList *cnet.PortList) interface{} {
 	n := len(portList.Range)
-	if n == 1 {
-		if first := portList.Range[0]; first.From == first.To {
-			return first.From, true
-		}
-	}
-
 	r := make([]string, 0, n)
 	for _, pr := range portList.Range {
+		if pr == nil {
+			m.err = ErrInvalidValue
+			return nil
+		}
 		if pr.From == pr.To {
+			if n == 1 {
+				return pr.From
+			}
 			r = append(r, pr.FromPort().String())
 		} else {
 			r = append(r, fmt.Sprintf("%d-%d", pr.From, pr.To))
 		}
 	}
-	return strings.Join(r, ","), true
+	return strings.Join(r, ",")
 }
 
-func marshalKnownType(v interface{}, ignoreNullValue bool, insertTypeInfo bool) (interface{}, bool) {
+func (m *marshaler) marshalKnownType(v interface{}) (interface{}, bool) {
 	switch ty := v.(type) {
 	case cserial.TypedMessage:
-		return marshalTypedMessage(&ty, ignoreNullValue, insertTypeInfo), true
+		return m.marshalTypedMessage(&ty), true
 	case *cserial.TypedMessage:
-		return marshalTypedMessage(ty, ignoreNullValue, insertTypeInfo), true
+		return m.marshalTypedMessage(ty), true
 	case map[string]json.RawMessage:
 		return ty, true
 	case []json.RawMessage:
@@ -176,16 +228,22 @@ func marshalKnownType(v interface{}, ignoreNullValue bool, insertTypeInfo bool) 
 	case *json.RawMessage, json.RawMessage:
 		return ty, true
 	case *cnet.IPOrDomain:
-		if domain := v.(*cnet.IPOrDomain); domain != nil {
-			return domain.AsAddress().String(), true
+		switch addr := ty.Address.(type) {
+		case *cnet.IPOrDomain_Domain:
+			if addr != nil {
+				return addr.Domain, true
+			}
+		case *cnet.IPOrDomain_Ip:
+			if addr != nil && (len(addr.Ip) == 4 || len(addr.Ip) == 16) {
+				return ty.AsAddress().String(), true
+			}
 		}
-		return nil, false
+		m.err = ErrInvalidValue
+		return nil, true
 	case *cnet.PortList:
-		npl := v.(*cnet.PortList)
-		return serializePortList(npl)
+		return m.serializePortList(ty), true
 	case *conf.PortList:
-		cpl := v.(*conf.PortList)
-		return serializePortList(cpl.Build())
+		return m.serializePortList(ty.Build()), true
 	case conf.Int32Range:
 		i32rng := v.(conf.Int32Range)
 		if i32rng.Left == i32rng.Right {
@@ -227,19 +285,43 @@ func isValueKind(kind reflect.Kind) bool {
 	}
 }
 
-func marshalInterface(v interface{}, ignoreNullValue bool, insertTypeInfo bool) interface{} {
-	if r, ok := marshalKnownType(v, ignoreNullValue, insertTypeInfo); ok {
+func (m *marshaler) marshalInterface(v interface{}) interface{} {
+	if m.err != nil || v == nil {
+		return nil
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Kind() == reflect.Ptr && rv.IsNil() {
+		// The JSON encoder accepts a nil *RawMessage as JSON null.
+		if _, ok := v.(*json.RawMessage); ok {
+			return v
+		}
+		return nil
+	}
+	if r, ok := m.marshalKnownType(v); ok {
 		return r
 	}
 
-	rv := reflect.ValueOf(v)
+	// Only track the active path. Siblings may share the same underlying
+	// object, and slices with the same start may have different lengths.
+	if rv.Kind() == reflect.Ptr || rv.Kind() == reflect.Map || rv.Kind() == reflect.Slice {
+		key := visit{typ: rv.Type(), ptr: rv.Pointer()}
+		if rv.Kind() == reflect.Slice {
+			key.len = rv.Len()
+		}
+		if m.path[key] {
+			m.err = ErrCyclicValue
+			return nil
+		}
+		if m.path == nil {
+			m.path = make(map[visit]bool)
+		}
+		m.path[key] = true
+		defer delete(m.path, key)
+	}
 	if rv.Kind() == reflect.Ptr {
 		rv = rv.Elem()
 	}
 	k := rv.Kind()
-	if k == reflect.Invalid {
-		return nil
-	}
 
 	if ty := rv.Type().Name(); isValueKind(k) {
 		if k.String() != ty {
@@ -250,23 +332,20 @@ func marshalInterface(v interface{}, ignoreNullValue bool, insertTypeInfo bool) 
 		return v
 	}
 
-	// fmt.Println("kind:", k, "type:", rv.Type().Name())
-
 	switch k {
 	case reflect.Struct:
-		return marshalStruct(rv, ignoreNullValue, insertTypeInfo)
-	case reflect.Slice:
-		return marshalSlice(rv, ignoreNullValue, insertTypeInfo)
-	case reflect.Array:
-		return marshalSlice(rv, ignoreNullValue, insertTypeInfo)
+		return m.marshalStruct(rv)
+	case reflect.Slice, reflect.Array:
+		return m.marshalSlice(rv)
 	case reflect.Map:
-		return marshalMap(rv, ignoreNullValue, insertTypeInfo)
-	default:
-		break
+		return m.marshalMap(rv)
 	}
 
 	if str, ok := marshalIString(v); ok {
 		return str
+	}
+	if m.strict {
+		m.err = ErrUnsupportedType
 	}
 	return nil
 }

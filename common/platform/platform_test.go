@@ -152,3 +152,64 @@ func TestResolveLuaFileSymlink(t *testing.T) {
 		})
 	}
 }
+
+func TestEnvLookupSource(t *testing.T) {
+	flag := NewEnvFlag("xray.test.lookup.source")
+	if got := flag.LookupSource(); got != EnvMissing {
+		t.Fatalf("unset source = %q", got)
+	}
+	if flag.GetValue(nil) != "" {
+		t.Fatal("unexpected value for an unset flag")
+	}
+
+	t.Setenv(flag.AltName, "alternate-secret")
+	if flag.LookupSource() != EnvAlternate || flag.GetValue(nil) != "alternate-secret" {
+		t.Fatal("alternate lookup failed")
+	}
+	t.Setenv(flag.Name, "primary-secret")
+	if flag.LookupSource() != EnvPrimary || flag.GetValue(nil) != "primary-secret" {
+		t.Fatal("primary lookup failed")
+	}
+	t.Setenv(flag.Name, "")
+	if flag.LookupSource() != EnvPrimary || flag.GetValue(func() string { return "default" }) != "" {
+		t.Fatal("explicitly empty value must take precedence")
+	}
+}
+
+func TestMalformedEnvNames(t *testing.T) {
+	const alt = "XRAY_TEST_VALID_ALT"
+	t.Setenv(alt, "alternate")
+	for _, name := range []string{"", " \t ", "bad=secret", "bad\x00key", alt + "\r\n"} {
+		flag := NewEnvFlag(name)
+		if flag.AltName != "" || flag.LookupSource() != EnvInvalid {
+			t.Fatal("malformed name accepted or exposed by diagnostics")
+		}
+		if flag.GetValue(func() string { return "fallback" }) != "fallback" || flag.GetValueAsInt(42) != 42 {
+			t.Fatal("malformed name bypassed defaults")
+		}
+		flag.AltName = alt
+		if flag.LookupSource() != EnvAlternate || flag.GetValue(nil) != "alternate" {
+			t.Fatal("valid explicit alternate was ignored")
+		}
+	}
+	flag := EnvFlag{Name: "xray.test.missing", AltName: "bad=secret"}
+	if flag.LookupSource() != EnvInvalid {
+		t.Fatal("invalid alternate accepted")
+	}
+}
+
+func TestEnvIntBoundaries(t *testing.T) {
+	flag := NewEnvFlag("xray.test.int.boundary")
+	for _, tc := range []struct {
+		value string
+		want  int
+	}{
+		{"-2147483648", -2147483648}, {"2147483647", 2147483647},
+		{"-2147483649", 42}, {"2147483648", 42}, {"", 42}, {"1.2", 42},
+	} {
+		t.Setenv(flag.Name, tc.value)
+		if got := flag.GetValueAsInt(42); got != tc.want {
+			t.Errorf("GetValueAsInt(%q) = %d, want %d", tc.value, got, tc.want)
+		}
+	}
+}

@@ -41,28 +41,54 @@ func NewEnvFlag(name string) EnvFlag {
 	}
 }
 
-func (f EnvFlag) GetValue(defaultValue func() string) string {
-	if v, found := os.LookupEnv(f.Name); found {
-		return v
+// EnvLookupSource reports which name matched without exposing names or values.
+type EnvLookupSource string
+
+const (
+	EnvInvalid   EnvLookupSource = "invalid"
+	EnvMissing   EnvLookupSource = "missing"
+	EnvPrimary   EnvLookupSource = "primary"
+	EnvAlternate EnvLookupSource = "alternate"
+)
+
+func validEnvName(name string) bool {
+	return strings.TrimSpace(name) != "" && !strings.ContainsAny(name, "=\x00\r\n")
+}
+
+func (f EnvFlag) lookup() (string, EnvLookupSource) {
+	source := EnvMissing
+	if !validEnvName(f.Name) {
+		source = EnvInvalid
+	} else if v, found := os.LookupEnv(f.Name); found {
+		return v, EnvPrimary
 	}
-	if len(f.AltName) > 0 {
-		if v, found := os.LookupEnv(f.AltName); found {
-			return v
+	if f.AltName != "" && f.AltName != f.Name {
+		if !validEnvName(f.AltName) {
+			source = EnvInvalid
+		} else if v, found := os.LookupEnv(f.AltName); found {
+			return v, EnvAlternate
 		}
 	}
+	return "", source
+}
 
+// LookupSource follows GetValue's precedence, including explicitly empty
+// values. It never invokes a default function or a reload handler.
+func (f EnvFlag) LookupSource() EnvLookupSource {
+	_, source := f.lookup()
+	return source
+}
+
+func (f EnvFlag) GetValue(defaultValue func() string) string {
+	v, source := f.lookup()
+	if source == EnvPrimary || source == EnvAlternate || defaultValue == nil {
+		return v
+	}
 	return defaultValue()
 }
 
 func (f EnvFlag) GetValueAsInt(defaultValue int) int {
-	useDefaultValue := false
-	s := f.GetValue(func() string {
-		useDefaultValue = true
-		return ""
-	})
-	if useDefaultValue {
-		return defaultValue
-	}
+	s, _ := f.lookup()
 	v, err := strconv.ParseInt(s, 10, 32)
 	if err != nil {
 		return defaultValue
@@ -71,6 +97,9 @@ func (f EnvFlag) GetValueAsInt(defaultValue int) int {
 }
 
 func NormalizeEnvName(name string) string {
+	if !validEnvName(name) {
+		return ""
+	}
 	return strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(name)), ".", "_")
 }
 

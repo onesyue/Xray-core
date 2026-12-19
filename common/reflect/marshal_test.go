@@ -3,12 +3,16 @@ package reflect_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"math"
 	"strings"
 	"testing"
 
+	cnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	. "github.com/xtls/xray-core/common/reflect"
 	cserial "github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/infra/conf"
 	iserial "github.com/xtls/xray-core/infra/conf/serial"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
 )
@@ -239,4 +243,90 @@ func getConfig() string {
     }
   ]
 }`
+}
+
+func TestMarshalArrayField(t *testing.T) {
+	value := struct {
+		Items [2]int `json:"items"`
+		Empty [2]int `json:"empty,omitempty"`
+	}{Items: [2]int{1, 2}}
+	got, ok := MarshalToJson(value, false)
+	if !ok || !strings.Contains(got, `"items"`) || strings.Contains(got, `"empty"`) {
+		t.Fatalf("array fields encoded as %q, ok = %v", got, ok)
+	}
+}
+
+func TestMarshalErrors(t *testing.T) {
+	for _, tc := range []struct {
+		input any
+		want  error
+	}{
+		{nil, ErrNilInput},
+		{(*cserial.TypedMessage)(nil), ErrNilInput},
+		{(*conf.PortList)(nil), ErrNilInput},
+		{&cserial.TypedMessage{}, ErrInvalidTypedMessage},
+		{&cserial.TypedMessage{Type: "unknown.Message"}, ErrInvalidTypedMessage},
+		{&cserial.TypedMessage{Type: "xray.common.serial.TypedMessage", Value: []byte{0xff}}, ErrInvalidTypedMessage},
+		{make(chan int), ErrUnsupportedType},
+		{complex(1, 2), ErrUnsupportedType},
+		{map[float64]int{math.NaN(): 1}, ErrInvalidValue},
+		{math.Inf(1), ErrInvalidValue},
+		{json.RawMessage("secret"), ErrJSONEncoding},
+		{&cnet.IPOrDomain{}, ErrInvalidValue},
+		{&cnet.IPOrDomain{Address: (*cnet.IPOrDomain_Domain)(nil)}, ErrInvalidValue},
+		{&cnet.IPOrDomain{Address: &cnet.IPOrDomain_Ip{Ip: []byte{1}}}, ErrInvalidValue},
+		{&cnet.PortList{Range: []*cnet.PortRange{nil}}, ErrInvalidValue},
+	} {
+		if got, err := MarshalToJsonWithError(tc.input, true); got != "" || !errors.Is(err, tc.want) {
+			t.Errorf("%T returned %q, %v, want %v", tc.input, got, err, tc.want)
+		}
+		if got, ok := MarshalToJson(tc.input, true); got != "" || ok {
+			t.Errorf("legacy marshal accepted %T", tc.input)
+		}
+	}
+}
+
+func TestMarshalNestedDiagnostics(t *testing.T) {
+	bad := []*cserial.TypedMessage{{Type: "unknown.Message"}}
+	if got, err := MarshalToJsonWithError(bad, false); got != "" || !errors.Is(err, ErrInvalidTypedMessage) {
+		t.Fatalf("nested message returned %q, %v", got, err)
+	}
+	if got, ok := MarshalToJson(bad, false); !ok || got != "[\n    null\n]\n" {
+		t.Fatalf("legacy fallback changed: %q, %v", got, ok)
+	}
+	if _, err := MarshalToJsonWithError(map[string]any{"fn": func() {}}, false); !errors.Is(err, ErrUnsupportedType) {
+		t.Fatalf("nested function returned %v", err)
+	}
+
+	msg := cserial.ToTypedMessage(&protocol.User{})
+	for _, insert := range []bool{false, true} {
+		want, ok := MarshalToJson(msg, insert)
+		got, err := MarshalToJsonWithError(msg, insert)
+		if !ok || err != nil || got != want || strings.Contains(got, "_TypedMessage_") != insert {
+			t.Fatalf("default message returned %q, %v", got, err)
+		}
+	}
+}
+
+func TestMarshalCyclesAndSharedValues(t *testing.T) {
+	type node struct{ Next *node }
+	ptr := &node{}
+	ptr.Next = ptr
+	m := map[string]any{}
+	m["self"] = m
+	s := make([]any, 1)
+	s[0] = s
+	for _, input := range []any{ptr, m, s} {
+		if _, err := MarshalToJsonWithError(input, false); !errors.Is(err, ErrCyclicValue) {
+			t.Errorf("cycle in %T returned %v", input, err)
+		}
+		if _, ok := MarshalToJson(input, false); ok {
+			t.Errorf("legacy marshal accepted a cycle in %T", input)
+		}
+	}
+	shared := &node{}
+	s[0] = s[:0]
+	if _, err := MarshalToJsonWithError([]any{shared, shared, s}, false); err != nil {
+		t.Errorf("shared non-cyclic input: %v", err)
+	}
 }
