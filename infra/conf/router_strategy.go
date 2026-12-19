@@ -7,6 +7,7 @@ import (
 
 	"github.com/xtls/xray-core/app/observatory/burst"
 	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/infra/conf/cfgcommon/duration"
 )
 
@@ -54,6 +55,12 @@ type HealthCheckSettings struct {
 }
 
 func (h HealthCheckSettings) Build() (proto.Message, error) {
+	if h.Timeout < 0 {
+		return nil, errors.New("健康检查超时时间不能为负数")
+	}
+	if h.Interval < 0 {
+		return nil, errors.New("健康检查间隔不能为负数")
+	}
 	var httpMethod string
 	if h.HttpMethod == "" {
 		httpMethod = "HEAD"
@@ -72,6 +79,11 @@ func (h HealthCheckSettings) Build() (proto.Message, error) {
 
 // Build implements Buildable.
 func (v *strategyLeastLoadConfig) Build() (proto.Message, error) {
+	for _, cost := range v.Costs {
+		if cost == nil {
+			return nil, errors.New("最小负载策略的权重项不能为空")
+		}
+	}
 	config := &router.StrategyLeastLoadConfig{}
 	config.Costs = v.Costs
 	config.Tolerance = float32(v.Tolerance)

@@ -238,6 +238,98 @@ func TestRouterConfig(t *testing.T) {
 	})
 }
 
+func TestRouterInvalidRules(t *testing.T) {
+	for _, tc := range []struct{ name, rule string }{
+		{"空内容", ""},
+		{"空白", " \t"},
+		{"空值", "null"},
+		{"错误类型", "[]"},
+		{"无效语法", `{"port":`},
+		{"缺少目标", `{"port":443}`},
+		{"空白目标", `{"outboundTag":"  ","port":443}`},
+		{"缺少条件", `{"outboundTag":"direct"}`},
+		{"空条件", `{"balancerTag":"b","domain":[],"network":[],"port":""}`},
+		{"空协议", `{"outboundTag":"direct","protocol":""}`},
+		{"未知网络", `{"outboundTag":"direct","network":"invalid"}`},
+		{"空入站项", `{"outboundTag":"direct","inboundTag":[null]}`},
+		{"端口越界", `{"outboundTag":"direct","network":"tcp","port":65537}`},
+		{"源端口倒序", `{"outboundTag":"direct","sourcePort":"90-80"}`},
+		{"无效属性正则", `{"outboundTag":"direct","attrs":{"path":"["}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := RouterConfig{RuleList: []json.RawMessage{
+				json.RawMessage(`{"outboundTag":"direct","port":80}`),
+				json.RawMessage(tc.rule),
+			}}
+			if got, err := c.Build(); err == nil || got != nil {
+				t.Fatal("无效规则应返回错误，不能返回部分配置")
+			}
+		})
+	}
+}
+
+func TestRouterRuleAliases(t *testing.T) {
+	c := RouterConfig{RuleList: []json.RawMessage{
+		json.RawMessage(`{"balancerTag":"b","source":"127.0.0.1"}`),
+		json.RawMessage(`{"outboundTag":"direct","domains":"example.com"}`),
+		json.RawMessage(`{"outboundTag":"direct","port":65535,"attrs":{"path":"^/"}}`),
+	}}
+	got, err := c.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Rule) != 3 || len(got.Rule[0].SourceIp) != 1 || got.Rule[0].GetBalancingTag() != "b" ||
+		len(got.Rule[1].Domain) != 1 || got.Rule[2].PortList.Range[0].To != 65535 {
+		t.Fatal("规则别名、负载均衡目标或端口上界未正确保留")
+	}
+}
+
+func TestRouterEmptyConfig(t *testing.T) {
+	if got, err := (*RouterConfig)(nil).Build(); err == nil || got != nil {
+		t.Fatal("路由配置为空指针时应返回错误")
+	}
+	got, err := new(RouterConfig).Build()
+	if err != nil || !proto.Equal(got, &router.Config{}) {
+		t.Fatal("空对象应保留默认路由配置")
+	}
+}
+
+func TestBalancerInvalidConfig(t *testing.T) {
+	for _, tc := range []struct{ name, input string }{
+		{"空项", `null`},
+		{"空对象", `{}`},
+		{"空选择器列表", `{"tag":"b","selector":[]}`},
+		{"无效策略", `{"tag":"b","selector":["a"],"strategy":{"type":"other"}}`},
+		{"空权重项", `{"tag":"b","selector":["a"],"strategy":{"type":"leastLoad","settings":{"costs":[null]}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var b *BalancingRule
+			if err := json.Unmarshal([]byte(tc.input), &b); err != nil {
+				t.Fatal(err)
+			}
+			c := RouterConfig{Balancers: []*BalancingRule{b}}
+			if got, err := c.Build(); err == nil || got != nil {
+				t.Fatal("无效负载均衡配置应返回错误")
+			}
+		})
+	}
+}
+
+func TestBalancerStrategyDefaults(t *testing.T) {
+	for _, tc := range []struct{ name, input, want string }{
+		{"默认策略", "", "random"},
+		{"混合大小写", "RoundRobin", "roundrobin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := BalancingRule{Tag: "b", Selectors: StringList{""}, Strategy: StrategyConfig{Type: tc.input}}
+			got, err := b.Build()
+			if err != nil || got.Strategy != tc.want || b.Strategy.Type != tc.input {
+				t.Fatal("策略应在构建结果中规范化，原配置应保持不变")
+			}
+		})
+	}
+}
+
 func TestRouterScriptConfig(t *testing.T) {
 	for _, test := range []struct {
 		name      string

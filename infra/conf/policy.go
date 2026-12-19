@@ -2,6 +2,7 @@ package conf
 
 import (
 	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/common/errors"
 )
 
 type Policy struct {
@@ -16,6 +17,9 @@ type Policy struct {
 }
 
 func (t *Policy) Build() (*policy.Policy, error) {
+	if t == nil {
+		return nil, errors.New("用户策略不能为空")
+	}
 	config := new(policy.Policy_Timeout)
 	if t.Handshake != nil {
 		config.Handshake = &policy.Second{Value: *t.Handshake}
@@ -60,6 +64,9 @@ type SystemPolicy struct {
 }
 
 func (p *SystemPolicy) Build() (*policy.SystemPolicy, error) {
+	if p == nil {
+		return nil, errors.New("系统策略不能为空")
+	}
 	return &policy.SystemPolicy{
 		Stats: &policy.SystemPolicy_Stats{
 			InboundUplink:    p.StatsInboundUplink,
@@ -76,6 +83,9 @@ type PolicyConfig struct {
 }
 
 func (c *PolicyConfig) Build() (*policy.Config, error) {
+	if c == nil {
+		return nil, errors.New("策略配置不能为空")
+	}
 	levels := make(map[uint32]*policy.Policy)
 	for l, p := range c.Levels {
 		if p != nil {

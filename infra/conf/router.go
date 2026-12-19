@@ -2,11 +2,14 @@ package conf
 
 import (
 	"encoding/json"
+	"math"
+	"regexp"
 	"strings"
 
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 
 	"google.golang.org/protobuf/proto"
@@ -27,29 +30,32 @@ type BalancingRule struct {
 
 // Build builds the balancing rule
 func (r *BalancingRule) Build() (*router.BalancingRule, error) {
-	if r.Tag == "" {
-		return nil, errors.New("empty balancer tag")
+	if r == nil {
+		return nil, errors.New("负载均衡配置不能为空")
+	}
+	if strings.TrimSpace(r.Tag) == "" {
+		return nil, errors.New("负载均衡标签不能为空")
 	}
 	if len(r.Selectors) == 0 {
-		return nil, errors.New("empty selector list")
+		return nil, errors.New("负载均衡选择器列表不能为空")
 	}
 
-	r.Strategy.Type = strings.ToLower(r.Strategy.Type)
-	switch r.Strategy.Type {
+	strategy := strings.ToLower(r.Strategy.Type)
+	switch strategy {
 	case "":
-		r.Strategy.Type = strategyRandom
+		strategy = strategyRandom
 	case strategyRandom, strategyLeastLoad, strategyLeastPing, strategyRoundRobin:
 	default:
-		return nil, errors.New("unknown balancing strategy: " + r.Strategy.Type)
+		return nil, errors.New("未知的负载均衡策略")
 	}
 
 	settings := []byte("{}")
 	if r.Strategy.Settings != nil {
 		settings = ([]byte)(*r.Strategy.Settings)
 	}
-	rawConfig, err := strategyConfigLoader.LoadWithID(settings, r.Strategy.Type)
+	rawConfig, err := strategyConfigLoader.LoadWithID(settings, strategy)
 	if err != nil {
-		return nil, errors.New("failed to parse to strategy config.").Base(err)
+		return nil, errors.New("无法解析负载均衡策略配置").Base(err)
 	}
 	var ts proto.Message
 	if builder, ok := rawConfig.(Buildable); ok {
@@ -60,7 +66,7 @@ func (r *BalancingRule) Build() (*router.BalancingRule, error) {
 	}
 
 	return &router.BalancingRule{
-		Strategy:         r.Strategy.Type,
+		Strategy:         strategy,
 		StrategySettings: serial.ToTypedMessage(ts),
 		FallbackTag:      r.FallbackTag,
 		OutboundSelector: r.Selectors,
@@ -92,6 +98,9 @@ func (c *RouterConfig) getDomainStrategy() router.Config_DomainStrategy {
 }
 
 func (c *RouterConfig) Build() (*router.Config, error) {
+	if c == nil {
+		return nil, errors.New("路由配置不能为空")
+	}
 	config := new(router.Config)
 
 	if c.Script != "" && (c.DomainStrategy != nil || len(c.RuleList) > 0) {
@@ -101,22 +110,18 @@ func (c *RouterConfig) Build() (*router.Config, error) {
 
 	config.DomainStrategy = c.getDomainStrategy()
 
-	var rawRuleList []json.RawMessage
-	if c != nil {
-		rawRuleList = c.RuleList
-	}
-	for _, rawRule := range rawRuleList {
+	for i, rawRule := range c.RuleList {
 		rule, err := parseRule(rawRule)
 		if err != nil {
-			return nil, err
+			return nil, errors.New("第 ", i+1, " 条路由规则无效").Base(err)
 		}
 		config.Rule = append(config.Rule, rule)
 	}
 
-	for _, rawBalancer := range c.Balancers {
+	for i, rawBalancer := range c.Balancers {
 		balancer, err := rawBalancer.Build()
 		if err != nil {
-			return nil, err
+			return nil, errors.New("第 ", i+1, " 个负载均衡配置无效").Base(err)
 		}
 		config.BalancingRule = append(config.BalancingRule, balancer)
 	}
@@ -136,47 +141,106 @@ type WebhookRuleConfig struct {
 	Headers       map[string]string `json:"headers"`
 }
 
-func parseFieldRule(msg json.RawMessage) (*router.RoutingRule, error) {
-	type RawFieldRule struct {
-		RouterRule
-		Domain     *StringList        `json:"domain"`
-		Domains    *StringList        `json:"domains"`
-		IP         *StringList        `json:"ip"`
-		Port       *PortList          `json:"port"`
-		Network    *NetworkList       `json:"network"`
-		SourceIP   *StringList        `json:"sourceIP"`
-		Source     *StringList        `json:"source"`
-		SourcePort *PortList          `json:"sourcePort"`
-		User       *StringList        `json:"user"`
-		VlessRoute *PortList          `json:"vlessRoute"`
-		InboundTag *StringList        `json:"inboundTag"`
-		Protocols  *StringList        `json:"protocol"`
-		Attributes map[string]string  `json:"attrs"`
-		LocalIP    *StringList        `json:"localIP"`
-		LocalPort  *PortList          `json:"localPort"`
-		Process    *StringList        `json:"process"`
-		LocalOS    *StringList        `json:"localOS"`
-		Webhook    *WebhookRuleConfig `json:"webhook"`
+type fieldRule struct {
+	RouterRule
+	Domain     *StringList        `json:"domain"`
+	Domains    *StringList        `json:"domains"`
+	IP         *StringList        `json:"ip"`
+	Port       *PortList          `json:"port"`
+	Network    *NetworkList       `json:"network"`
+	SourceIP   *StringList        `json:"sourceIP"`
+	Source     *StringList        `json:"source"`
+	SourcePort *PortList          `json:"sourcePort"`
+	User       *StringList        `json:"user"`
+	VlessRoute *PortList          `json:"vlessRoute"`
+	InboundTag *StringList        `json:"inboundTag"`
+	Protocols  *StringList        `json:"protocol"`
+	Attributes map[string]string  `json:"attrs"`
+	LocalIP    *StringList        `json:"localIP"`
+	LocalPort  *PortList          `json:"localPort"`
+	Process    *StringList        `json:"process"`
+	LocalOS    *StringList        `json:"localOS"`
+	Webhook    *WebhookRuleConfig `json:"webhook"`
+}
+
+// 检查匹配条件时遵循构建时的别名优先级，避免加载地理数据文件。
+func (r *fieldRule) validateConditions() error {
+	hasCondition := false
+	for _, pattern := range r.Attributes {
+		if _, err := regexp.Compile(pattern); err != nil {
+			return errors.New("路由规则的属性正则表达式无效")
+		}
+		hasCondition = true
 	}
-	rawFieldRule := new(RawFieldRule)
-	err := json.Unmarshal(msg, rawFieldRule)
+	for _, ports := range []*PortList{r.Port, r.SourcePort, r.LocalPort, r.VlessRoute} {
+		if ports == nil {
+			continue
+		}
+		for _, interval := range ports.Range {
+			if interval.From > interval.To || interval.To > math.MaxUint16 {
+				return errors.New("路由规则的端口范围无效")
+			}
+			hasCondition = true
+		}
+	}
+	if r.Network != nil {
+		for _, network := range *r.Network {
+			if network.Build() != net.Network_Unknown {
+				hasCondition = true
+			}
+		}
+	}
+	if hasCondition {
+		return nil
+	}
+	domains := r.Domain
+	if r.Domains != nil {
+		domains = r.Domains
+	}
+	for _, list := range []*StringList{domains, r.IP, r.SourceIP, r.LocalIP, r.User, r.InboundTag, r.Protocols, r.Process, r.LocalOS} {
+		if list != nil {
+			for _, value := range *list {
+				if strings.TrimSpace(value) != "" {
+					return nil
+				}
+			}
+		}
+	}
+	return errors.New("路由规则缺少匹配条件")
+}
+
+func decodeFieldRule(msg json.RawMessage) (*fieldRule, error) {
+	r := new(fieldRule)
+	if err := json.Unmarshal(msg, r); err != nil {
+		return nil, errors.New("无法解析路由规则").Base(err)
+	}
+	if strings.TrimSpace(r.OutboundTag) == "" && strings.TrimSpace(r.BalancerTag) == "" {
+		return nil, errors.New("路由规则缺少出站标签或负载均衡标签")
+	}
+	if r.SourceIP == nil {
+		r.SourceIP = r.Source
+	}
+	if err := r.validateConditions(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func parseRule(msg json.RawMessage) (*router.RoutingRule, error) {
+	rawFieldRule, err := decodeFieldRule(msg)
 	if err != nil {
 		return nil, err
 	}
-
 	rule := new(router.RoutingRule)
 	rule.RuleTag = rawFieldRule.RuleTag
-	switch {
-	case len(rawFieldRule.OutboundTag) > 0:
+	if strings.TrimSpace(rawFieldRule.OutboundTag) != "" {
 		rule.TargetTag = &router.RoutingRule_Tag{
 			Tag: rawFieldRule.OutboundTag,
 		}
-	case len(rawFieldRule.BalancerTag) > 0:
+	} else {
 		rule.TargetTag = &router.RoutingRule_BalancingTag{
 			BalancingTag: rawFieldRule.BalancerTag,
 		}
-	default:
-		return nil, errors.New("neither outboundTag nor balancerTag is specified in routing rule")
 	}
 
 	if rawFieldRule.Domain != nil {
@@ -209,10 +273,6 @@ func parseFieldRule(msg json.RawMessage) (*router.RoutingRule, error) {
 
 	if rawFieldRule.Network != nil {
 		rule.Networks = rawFieldRule.Network.Build()
-	}
-
-	if rawFieldRule.SourceIP == nil {
-		rawFieldRule.SourceIP = rawFieldRule.Source
 	}
 
 	if rawFieldRule.SourceIP != nil {
@@ -282,18 +342,4 @@ func parseFieldRule(msg json.RawMessage) (*router.RoutingRule, error) {
 	}
 
 	return rule, nil
-}
-
-func parseRule(msg json.RawMessage) (*router.RoutingRule, error) {
-	rawRule := new(RouterRule)
-	err := json.Unmarshal(msg, rawRule)
-	if err != nil {
-		return nil, errors.New("invalid router rule").Base(err)
-	}
-
-	fieldrule, err := parseFieldRule(msg)
-	if err != nil {
-		return nil, errors.New("invalid field rule").Base(err)
-	}
-	return fieldrule, nil
 }
