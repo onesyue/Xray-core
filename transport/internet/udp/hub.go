@@ -2,12 +2,16 @@ package udp
 
 import (
 	"context"
+	goerrors "errors"
+	stdnet "net"
+	"sync"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/udp"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/tcp/diagnostics"
 )
 
 type HubOption func(h *Hub)
@@ -25,6 +29,8 @@ func HubReceiveOriginalDestination(r bool) HubOption {
 }
 
 type Hub struct {
+	counters     *diagnostics.Counters
+	closeOnce    sync.Once
 	conn         net.PacketConn
 	udpConn      *net.UDPConn
 	cache        chan *udp.Packet
@@ -34,6 +40,7 @@ type Hub struct {
 
 func ListenUDP(ctx context.Context, address net.Address, port net.Port, streamSettings *internet.MemoryStreamConfig, options ...HubOption) (*Hub, error) {
 	hub := &Hub{
+		counters:     diagnostics.UDP(ctx),
 		capacity:     256,
 		recvOrigDest: false,
 	}
@@ -58,10 +65,10 @@ func ListenUDP(ctx context.Context, address net.Address, port net.Port, streamSe
 	}
 
 	var err error
-	if streamSettings.FinalMask != nil {
+	if streamSettings != nil && streamSettings.FinalMask != nil {
 		hub.conn, err = streamSettings.FinalMask.ListenPacket(ctx, &net.UDPAddr{IP: address.IP(), Port: int(port)})
 	} else {
-		hub.conn, err = internet.ListenSystemPacket(ctx, &net.UDPAddr{IP: address.IP(), Port: int(port)}, streamSettings.SocketSettings)
+		hub.conn, err = internet.ListenSystemPacket(ctx, &net.UDPAddr{IP: address.IP(), Port: int(port)}, sockopt)
 	}
 	if err != nil {
 		return nil, err
@@ -77,15 +84,19 @@ func ListenUDP(ctx context.Context, address net.Address, port net.Port, streamSe
 
 // Close implements net.Listener.
 func (h *Hub) Close() error {
-	h.conn.Close()
+	h.closeOnce.Do(func() {
+		h.counters.Close(h.conn.Close())
+	})
 	return nil
 }
 
 func (h *Hub) WriteTo(payload []byte, dest net.Destination) (int, error) {
-	return h.conn.WriteTo(payload, &net.UDPAddr{
+	n, err := h.conn.WriteTo(payload, &net.UDPAddr{
 		IP:   dest.Address.IP(),
 		Port: int(dest.Port),
 	})
+	h.counters.Error(err)
+	return n, err
 }
 
 func (h *Hub) start() {
@@ -108,18 +119,21 @@ func (h *Hub) start() {
 			var addr net.Addr
 			n, addr, err = h.conn.ReadFrom(rawBytes)
 			if err == nil {
-				udpAddr = addr.(*net.UDPAddr)
+				udpAddr, _ = addr.(*net.UDPAddr)
 			}
 		}
 
 		if err != nil {
+			if !goerrors.Is(err, stdnet.ErrClosed) {
+				h.counters.Accept(err)
+			}
 			errors.LogInfoInner(context.Background(), err, "failed to read UDP msg")
 			buffer.Release()
 			break
 		}
 		buffer.Resize(0, int32(n))
 
-		if buffer.IsEmpty() {
+		if buffer.IsEmpty() || udpAddr == nil {
 			buffer.Release()
 			continue
 		}
@@ -139,6 +153,7 @@ func (h *Hub) start() {
 
 		select {
 		case c <- payload:
+			h.counters.Accept(nil)
 		default:
 			buffer.Release()
 			payload.Payload = nil

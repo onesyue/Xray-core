@@ -4,7 +4,6 @@ import (
 	"context"
 	_ "embed"
 	"encoding/base64"
-	"io"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -14,51 +13,53 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/browser_dialer"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"github.com/xtls/xray-core/transport/internet/tcp/diagnostics"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
 // Dial dials a WebSocket connection to the given destination.
 func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
 	errors.LogInfo(ctx, "creating connection to ", dest)
-	var conn net.Conn
-	if streamSettings.ProtocolSettings.(*Config).Ed > 0 {
-		ctx, cancel := context.WithCancel(ctx)
-		conn = &delayDialConn{
-			dialed:         make(chan bool, 1),
-			cancel:         cancel,
-			ctx:            ctx,
-			dest:           dest,
-			streamSettings: streamSettings,
-		}
-	} else {
-		var err error
-		if conn, err = dialWebSocket(ctx, dest, streamSettings, nil); err != nil {
+	counters := diagnostics.WebSocket(ctx)
+	dial := func(ctx context.Context, ed []byte) (net.Conn, error) {
+		conn, err := dialWebSocket(ctx, dest, streamSettings, ed, counters)
+		if err != nil {
 			return nil, errors.New("failed to dial WebSocket").Base(err)
 		}
+		return conn, nil
 	}
-	return stat.Connection(conn), nil
+	if limit := streamSettings.ProtocolSettings.(*Config).Ed; limit > 0 {
+		return newDelayDialConn(ctx, limit, dial), nil
+	}
+	conn, err := dial(ctx, nil)
+	counters.Dial(err)
+	return conn, err
 }
 
 func init() {
 	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
 }
 
-func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig, ed []byte) (net.Conn, error) {
+func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig, ed []byte, counters *diagnostics.Counters) (net.Conn, error) {
 	wsSettings := streamSettings.ProtocolSettings.(*Config)
 
+	// The handshake timeout covers socket creation as well. Cancellation
+	// after connect must also wake a blocked HTTP upgrade.
+	var stop func() bool
 	dialer := &websocket.Dialer{
-		NetDial: func(network, addr string) (net.Conn, error) {
+		NetDialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
 			var conn net.Conn
 			var err error
 			if streamSettings.FinalMask != nil {
-				conn, err = streamSettings.FinalMask.DialTCP(ctx, dest)
+				conn, err = streamSettings.FinalMask.DialTCP(dialCtx, dest)
 			} else {
-				conn, err = internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
+				conn, err = internet.DialSystem(dialCtx, dest, streamSettings.SocketSettings)
 			}
 			if err != nil {
 				return nil, errors.New("failed to dial to dest").Base(err)
 			}
-			return conn, err
+			stop = context.AfterFunc(ctx, func() { conn.Close() })
+			return conn, nil
 		},
 		ReadBufferSize:   4 * 1024,
 		WriteBufferSize:  4 * 1024,
@@ -73,27 +74,22 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
 		dialer.TLSClientConfig = tlsConfig
 		if fingerprint := tls.GetFingerprint(tConfig.Fingerprint); fingerprint != nil {
-			dialer.NetDialTLSContext = func(_ context.Context, _, addr string) (net.Conn, error) {
-				// Like the NetDial in the dialer
-				var pconn net.Conn
-				var err error
-				if streamSettings.FinalMask != nil {
-					pconn, err = streamSettings.FinalMask.DialTCP(ctx, dest)
-				} else {
-					pconn, err = internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
-				}
+			dialer.NetDialTLSContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+				pconn, err := dialer.NetDialContext(dialCtx, network, addr)
 				if err != nil {
-					return nil, errors.New("failed to dial to dest").Base(err)
+					return nil, err
 				}
 
 				// TLS and apply the handshake
 				cn := tls.UClient(pconn, tlsConfig, fingerprint).(*tls.UConn)
-				if err := cn.WebsocketHandshakeContext(ctx); err != nil {
+				if err := cn.WebsocketHandshakeContext(dialCtx); err != nil {
+					pconn.Close()
 					errors.LogErrorInner(ctx, err, "failed to dial to "+addr)
 					return nil, err
 				}
 				if !tlsConfig.InsecureSkipVerify {
 					if err := cn.VerifyHostname(tlsConfig.ServerName); err != nil {
+						pconn.Close()
 						errors.LogErrorInner(ctx, err, "failed to dial to "+addr)
 						return nil, err
 					}
@@ -106,7 +102,7 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 	if browser_dialer.HasBrowserDialer() {
 		// For Browser Dialer's optimized IP and non-standard port
 		host := wsSettings.Host
-		if host == "" && tConfig.ServerName != "" {
+		if host == "" && tConfig != nil && tConfig.ServerName != "" {
 			host = tConfig.ServerName
 		}
 		if host == "" {
@@ -122,7 +118,7 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 			return nil, err
 		}
 
-		return NewConnection(conn, conn.RemoteAddr(), nil, wsSettings.HeartbeatPeriod), nil
+		return newConnection(conn, conn.RemoteAddr(), nil, wsSettings.HeartbeatPeriod, counters), nil
 	}
 
 	host := dest.Address.String()
@@ -146,6 +142,9 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 	}
 
 	conn, resp, err := dialer.DialContext(ctx, uri, header)
+	if stop != nil && !stop() {
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		var reason string
 		if resp != nil {
@@ -154,79 +153,5 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 		return nil, errors.New("failed to dial to (", uri, "): ", reason).Base(err)
 	}
 
-	return NewConnection(conn, conn.RemoteAddr(), nil, wsSettings.HeartbeatPeriod), nil
-}
-
-type delayDialConn struct {
-	net.Conn
-	closed         bool
-	dialed         chan bool
-	cancel         context.CancelFunc
-	ctx            context.Context
-	dest           net.Destination
-	streamSettings *internet.MemoryStreamConfig
-}
-
-// LocalAddr returns nil until the deferred WebSocket dial has completed.
-// Without this method, Go promotes LocalAddr from the embedded net.Conn; the
-// embedded interface is nil before the first Write, so the promoted call panics.
-func (d *delayDialConn) LocalAddr() net.Addr {
-	if d.Conn == nil {
-		return nil
-	}
-	return d.Conn.LocalAddr()
-}
-
-// RemoteAddr returns nil until the deferred WebSocket dial has completed.
-// See LocalAddr for why an explicit method is required here.
-func (d *delayDialConn) RemoteAddr() net.Addr {
-	if d.Conn == nil {
-		return nil
-	}
-	return d.Conn.RemoteAddr()
-}
-
-func (d *delayDialConn) Write(b []byte) (int, error) {
-	if d.closed {
-		return 0, io.ErrClosedPipe
-	}
-	if d.Conn == nil {
-		ed := b
-		if len(ed) > int(d.streamSettings.ProtocolSettings.(*Config).Ed) {
-			ed = nil
-		}
-		var err error
-		if d.Conn, err = dialWebSocket(d.ctx, d.dest, d.streamSettings, ed); err != nil {
-			d.Close()
-			return 0, errors.New("failed to dial WebSocket").Base(err)
-		}
-		d.dialed <- true
-		if ed != nil {
-			return len(ed), nil
-		}
-	}
-	return d.Conn.Write(b)
-}
-
-func (d *delayDialConn) Read(b []byte) (int, error) {
-	if d.closed {
-		return 0, io.ErrClosedPipe
-	}
-	if d.Conn == nil {
-		select {
-		case <-d.ctx.Done():
-			return 0, io.ErrUnexpectedEOF
-		case <-d.dialed:
-		}
-	}
-	return d.Conn.Read(b)
-}
-
-func (d *delayDialConn) Close() error {
-	d.closed = true
-	d.cancel()
-	if d.Conn == nil {
-		return nil
-	}
-	return d.Conn.Close()
+	return newConnection(conn, conn.RemoteAddr(), nil, wsSettings.HeartbeatPeriod, counters), nil
 }

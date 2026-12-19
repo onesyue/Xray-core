@@ -13,12 +13,25 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"github.com/xtls/xray-core/transport/internet/tcp/diagnostics"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
 // Dial dials a new TCP connection to the given destination.
 func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
 	errors.LogInfo(ctx, "dialing TCP to ", dest)
+	var auth internet.ConnectionAuthenticator
+	tcpSettings := streamSettings.ProtocolSettings.(*Config)
+	if tcpSettings.HeaderSettings != nil {
+		headerConfig, err := tcpSettings.HeaderSettings.GetInstance()
+		if err != nil {
+			return nil, errors.New("failed to get header settings").Base(err)
+		}
+		auth, err = internet.CreateConnectionAuthenticator(headerConfig)
+		if err != nil {
+			return nil, errors.New("failed to create header authenticator").Base(err)
+		}
+	}
 	var conn net.Conn
 	var err error
 	if streamSettings.FinalMask != nil {
@@ -26,10 +39,17 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 	} else {
 		conn, err = internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
 	}
+	counters := diagnostics.TCP(ctx)
+	counters.Dial(err)
 	if err != nil {
 		return nil, errors.New("failed to dial to dest").Base(err)
 	}
 
+	return configureClient(ctx, dest, streamSettings, counters.Track(conn), auth)
+}
+
+func configureClient(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig, conn net.Conn, auth internet.ConnectionAuthenticator) (stat.Connection, error) {
+	var err error
 	if config := tls.ConfigFromStreamSettings(streamSettings); config != nil {
 		mitmServerName := session.MitmServerNameFromContext(ctx)
 		mitmAlpn11 := session.MitmAlpn11FromContext(ctx)
@@ -82,6 +102,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 			err = conn.(*tls.Conn).HandshakeContext(ctx)
 		}
 		if err != nil {
+			conn.Close()
 			if isFromMitmVerify {
 				return nil, errors.New("MITM freedom RAW TLS: failed to verify Domain Fronting certificate from " + mitmServerName).Base(err)
 			}
@@ -98,16 +119,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		}
 	}
 
-	tcpSettings := streamSettings.ProtocolSettings.(*Config)
-	if tcpSettings.HeaderSettings != nil {
-		headerConfig, err := tcpSettings.HeaderSettings.GetInstance()
-		if err != nil {
-			return nil, errors.New("failed to get header settings").Base(err)
-		}
-		auth, err := internet.CreateConnectionAuthenticator(headerConfig)
-		if err != nil {
-			return nil, errors.New("failed to create header authenticator").Base(err)
-		}
+	if auth != nil {
 		conn = auth.Client(conn)
 	}
 	return stat.Connection(conn), nil

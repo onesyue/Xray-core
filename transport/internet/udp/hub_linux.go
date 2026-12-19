@@ -15,12 +15,22 @@ func RetrieveOriginalDest(oob []byte) net.Destination {
 	if err != nil {
 		return net.Destination{}
 	}
+	return retrieveOriginalDestFromControlMessages(msgs)
+}
+
+func retrieveOriginalDestFromControlMessages(msgs []syscall.SocketControlMessage) net.Destination {
 	for _, msg := range msgs {
 		if msg.Header.Level == syscall.SOL_IP && msg.Header.Type == syscall.IP_RECVORIGDSTADDR {
+			if len(msg.Data) < 8 {
+				return net.Destination{}
+			}
 			ip := net.IPAddress(msg.Data[4:8])
 			port := net.PortFromBytes(msg.Data[2:4])
 			return net.UDPDestination(ip, port)
 		} else if msg.Header.Level == syscall.SOL_IPV6 && msg.Header.Type == unix.IPV6_RECVORIGDSTADDR {
+			if len(msg.Data) < 24 {
+				return net.Destination{}
+			}
 			ip := net.IPAddress(msg.Data[8:24])
 			port := net.PortFromBytes(msg.Data[2:4])
 			return net.UDPDestination(ip, port)

@@ -5,6 +5,7 @@ import (
 	goerrors "errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -13,7 +14,6 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/udp"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 )
@@ -21,22 +21,22 @@ import (
 type ResponseCallback func(ctx context.Context, packet *udp.Packet)
 
 type connEntry struct {
-	link   *transport.Link
-	timer  *signal.ActivityTimer
-	cancel context.CancelFunc
-	closed bool
+	link      *transport.Link
+	timer     *signal.ActivityTimer
+	cancel    context.CancelFunc
+	closed    atomic.Bool
+	closeOnce sync.Once
 }
 
 func (c *connEntry) Close() error {
-	c.timer.SetTimeout(0)
+	c.closeOnce.Do(func() { c.timer.SetTimeout(0) })
 	return nil
 }
 
 func (c *connEntry) terminate() {
-	if c.closed {
-		panic("terminate called more than once")
+	if !c.closed.CompareAndSwap(false, true) {
+		return
 	}
-	c.closed = true
 	c.cancel()
 	common.Interrupt(c.link.Reader)
 	common.Interrupt(c.link.Writer)
@@ -60,11 +60,12 @@ func NewDispatcher(dispatcher routing.Dispatcher, callback ResponseCallback) *Di
 
 func (v *Dispatcher) RemoveRay() {
 	v.Lock()
-	defer v.Unlock()
 	v.closed = true
-	if v.conn != nil {
-		v.conn.Close()
-		v.conn = nil
+	conn := v.conn
+	v.conn = nil
+	v.Unlock()
+	if conn != nil {
+		conn.Close()
 	}
 }
 
@@ -72,12 +73,15 @@ func (v *Dispatcher) getInboundRay(ctx context.Context, dest net.Destination) (*
 	v.Lock()
 	defer v.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if v.closed {
 		return nil, errors.New("dispatcher is closed")
 	}
 
 	if v.conn != nil {
-		if v.conn.closed {
+		if v.conn.closed.Load() {
 			v.conn = nil
 		} else {
 			return v.conn, nil
@@ -100,6 +104,8 @@ func (v *Dispatcher) getInboundRay(ctx context.Context, dest net.Destination) (*
 	}
 
 	entry.timer = signal.CancelAfterInactivity(ctx, entry.terminate, time.Minute)
+	// A canceled parent must also wake a reader blocked inside ReadMultiBuffer.
+	context.AfterFunc(ctx, entry.terminate)
 	v.conn = entry
 	go handleInput(ctx, entry, dest, v.callback, v.callClose)
 	return entry, nil
@@ -111,16 +117,18 @@ func (v *Dispatcher) Dispatch(ctx context.Context, destination net.Destination, 
 
 	conn, err := v.getInboundRay(ctx, destination)
 	if err != nil {
+		payload.Release()
 		errors.LogInfoInner(ctx, err, "failed to get inbound")
 		return
 	}
 	outputStream := conn.link.Writer
-	if outputStream != nil {
-		if err := outputStream.WriteMultiBuffer(buf.MultiBuffer{payload}); err != nil {
-			errors.LogInfoInner(ctx, err, "failed to write first UDP payload")
-			conn.Close()
-			return
-		}
+	if outputStream == nil {
+		payload.Release()
+		return
+	}
+	if err := outputStream.WriteMultiBuffer(buf.MultiBuffer{payload}); err != nil {
+		errors.LogInfoInner(ctx, err, "failed to write first UDP payload")
+		conn.Close()
 	}
 }
 
@@ -143,12 +151,6 @@ func handleInput(ctx context.Context, conn *connEntry, dest net.Destination, cal
 		}
 
 		mb, err := input.ReadMultiBuffer()
-		if err != nil {
-			if !goerrors.Is(err, io.EOF) {
-				errors.LogInfoInner(ctx, err, "failed to handle UDP input")
-			}
-			return
-		}
 		timer.Update()
 		for _, b := range mb {
 			if b.UDP != nil {
@@ -159,21 +161,29 @@ func handleInput(ctx context.Context, conn *connEntry, dest net.Destination, cal
 				Source:  dest,
 			})
 		}
+		if err != nil {
+			if !goerrors.Is(err, io.EOF) {
+				errors.LogInfoInner(ctx, err, "failed to handle UDP input")
+			}
+			return
+		}
 	}
 }
 
 type dispatcherConn struct {
 	dispatcher *Dispatcher
 	cache      chan *udp.Packet
-	done       *done.Instance
+	mu         sync.Mutex
+	cancel     context.CancelFunc
 	ctx        context.Context
 }
 
 func DialDispatcher(ctx context.Context, dispatcher routing.Dispatcher) (net.PacketConn, error) {
+	ctx, cancel := context.WithCancel(ctx)
 	c := &dispatcherConn{
-		cache: make(chan *udp.Packet, 16),
-		done:  done.New(),
-		ctx:   ctx,
+		cache:  make(chan *udp.Packet, 16),
+		cancel: cancel,
+		ctx:    ctx,
 	}
 
 	d := &Dispatcher{
@@ -186,10 +196,13 @@ func DialDispatcher(ctx context.Context, dispatcher routing.Dispatcher) (net.Pac
 }
 
 func (c *dispatcherConn) callback(ctx context.Context, packet *udp.Packet) {
-	select {
-	case <-c.done.Wait():
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ctx.Err() != nil {
 		packet.Payload.Release()
 		return
+	}
+	select {
 	case c.cache <- packet:
 	default:
 		packet.Payload.Release()
@@ -201,7 +214,7 @@ func (c *dispatcherConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	var packet *udp.Packet
 s:
 	select {
-	case <-c.done.Wait():
+	case <-c.ctx.Done():
 		select {
 		case packet = <-c.cache:
 			break s
@@ -210,6 +223,7 @@ s:
 		}
 	case packet = <-c.cache:
 	}
+	defer packet.Payload.Release()
 	return copy(p, packet.Payload.Bytes()), &net.UDPAddr{
 		IP:   packet.Source.Address.IP(),
 		Port: int(packet.Source.Port),
@@ -217,6 +231,9 @@ s:
 }
 
 func (c *dispatcherConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.ctx.Err() != nil {
+		return 0, io.ErrClosedPipe
+	}
 	buffer := buf.New()
 	raw := buffer.Extend(buf.Size)
 	n := copy(raw, p)
@@ -229,7 +246,11 @@ func (c *dispatcherConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 }
 
 func (c *dispatcherConn) Close() error {
-	return c.done.Close()
+	c.mu.Lock()
+	c.cancel()
+	c.mu.Unlock()
+	c.dispatcher.RemoveRay()
+	return nil
 }
 
 func (c *dispatcherConn) LocalAddr() net.Addr {

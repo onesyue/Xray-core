@@ -17,7 +17,9 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	http_proto "github.com/xtls/xray-core/common/protocol/http"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/tcp/diagnostics"
 	v2tls "github.com/xtls/xray-core/transport/internet/tls"
+	"google.golang.org/protobuf/proto"
 )
 
 type requestHandler struct {
@@ -27,7 +29,21 @@ type requestHandler struct {
 	socketSettings *internet.SocketConfig
 }
 
-var replacer = strings.NewReplacer("+", "-", "/", "_", "=", "")
+var replacer = strings.NewReplacer("+", "-", "/", "_")
+
+// Accept both base64 alphabets, with or without trailing padding. Never
+// remove embedded padding or deliver a partial decode as stream data.
+func decodeEarlyData(value string) []byte {
+	encoding := base64.RawURLEncoding
+	if strings.HasSuffix(value, "=") {
+		encoding = base64.URLEncoding
+	}
+	ed, err := encoding.DecodeString(replacer.Replace(value))
+	if err != nil {
+		return nil
+	}
+	return ed
+}
 
 var upgrader = &websocket.Upgrader{
 	ReadBufferSize:   0,
@@ -53,7 +69,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 	var extraReader io.Reader
 	responseHeader := http.Header{}
 	if str := request.Header.Get("Sec-WebSocket-Protocol"); str != "" {
-		if ed, err := base64.RawURLEncoding.DecodeString(replacer.Replace(str)); err == nil && len(ed) > 0 {
+		if ed := decodeEarlyData(str); len(ed) > 0 {
 			extraReader = bytes.NewReader(ed)
 			responseHeader.Set("Sec-WebSocket-Protocol", str)
 		}
@@ -61,6 +77,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 
 	conn, err := upgrader.Upgrade(writer, request, responseHeader)
 	if err != nil {
+		h.ln.counters.Accept(err)
 		errors.LogInfoInner(context.Background(), err, "failed to convert to WebSocket connection")
 		return
 	}
@@ -72,28 +89,42 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 	}
 	remoteAddr = http_proto.ApplyTrustedXForwardedFor(request.Header, trustedXFF, remoteAddr)
 
-	h.ln.addConn(NewConnection(conn, remoteAddr, extraReader, h.ln.config.HeartbeatPeriod))
+	h.ln.counters.Accept(nil)
+	h.ln.addConn(newConnection(conn, remoteAddr, extraReader, h.ln.config.HeartbeatPeriod, h.ln.counters))
 }
 
 type Listener struct {
 	sync.Mutex
-	server   http.Server
-	listener net.Listener
-	config   *Config
-	addConn  internet.ConnHandler
+	counters  *diagnostics.Counters
+	closeOnce sync.Once
+	closeErr  error
+	server    http.Server
+	listener  net.Listener
+	config    *Config
+	addConn   internet.ConnHandler
 }
+
+// Serve closes its listener on return. Share the external Close guard.
+type serverListener struct{ *Listener }
+
+func (l serverListener) Accept() (net.Conn, error) { return l.listener.Accept() }
 
 func ListenWS(ctx context.Context, address net.Address, port net.Port, streamSettings *internet.MemoryStreamConfig, addConn internet.ConnHandler) (internet.Listener, error) {
 	l := &Listener{
-		addConn: addConn,
+		addConn:  addConn,
+		counters: diagnostics.WebSocket(ctx),
 	}
 	wsSettings := streamSettings.ProtocolSettings.(*Config)
 	l.config = wsSettings
+	socketSettings := streamSettings.SocketSettings
 	if l.config != nil {
-		if streamSettings.SocketSettings == nil {
-			streamSettings.SocketSettings = &internet.SocketConfig{}
+		if socketSettings == nil {
+			socketSettings = &internet.SocketConfig{}
 		}
-		streamSettings.SocketSettings.AcceptProxyProtocol = l.config.AcceptProxyProtocol || streamSettings.SocketSettings.AcceptProxyProtocol
+		if l.config.AcceptProxyProtocol && !socketSettings.AcceptProxyProtocol {
+			socketSettings = proto.Clone(socketSettings).(*internet.SocketConfig)
+			socketSettings.AcceptProxyProtocol = true
+		}
 	}
 	var listener net.Listener
 	var err error
@@ -106,14 +137,14 @@ func ListenWS(ctx context.Context, address net.Address, port net.Port, streamSet
 	if streamSettings.FinalMask != nil {
 		listener, err = streamSettings.FinalMask.Listen(ctx, addr)
 	} else {
-		listener, err = internet.ListenSystem(ctx, addr, streamSettings.SocketSettings)
+		listener, err = internet.ListenSystem(ctx, addr, socketSettings)
 	}
 	if err != nil {
 		return nil, errors.New("failed to listen ", addr.Network(), "(for WS) on ", address, ":", port).Base(err)
 	}
 	errors.LogInfo(ctx, "listening ", addr.Network(), "(for WS) on ", address, ":", port)
 
-	if streamSettings.SocketSettings != nil && streamSettings.SocketSettings.AcceptProxyProtocol {
+	if socketSettings != nil && socketSettings.AcceptProxyProtocol {
 		errors.LogWarning(ctx, "accepting PROXY protocol")
 	}
 
@@ -130,14 +161,14 @@ func ListenWS(ctx context.Context, address net.Address, port net.Port, streamSet
 			host:           wsSettings.Host,
 			path:           wsSettings.GetNormalizedPath(),
 			ln:             l,
-			socketSettings: streamSettings.SocketSettings,
+			socketSettings: socketSettings,
 		},
 		ReadHeaderTimeout: time.Second * 4,
 		MaxHeaderBytes:    8192,
 	}
 
 	go func() {
-		if err := l.server.Serve(l.listener); err != nil {
+		if err := l.server.Serve(serverListener{l}); err != nil {
 			errors.LogWarningInner(ctx, err, "failed to serve http for WebSocket")
 		}
 	}()
@@ -152,7 +183,11 @@ func (ln *Listener) Addr() net.Addr {
 
 // Close implements net.Listener.Close().
 func (ln *Listener) Close() error {
-	return ln.listener.Close()
+	ln.closeOnce.Do(func() {
+		ln.closeErr = ln.listener.Close()
+		ln.counters.Close(ln.closeErr)
+	})
+	return ln.closeErr
 }
 
 func init() {

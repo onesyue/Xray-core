@@ -4,7 +4,6 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -41,11 +40,15 @@ func (*TestDispatcher) Type() interface{} {
 }
 
 func TestSameDestinationDispatching(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	responses := make(chan struct{}, 6)
+	finished := make(chan struct{})
 	uplinkReader, uplinkWriter := pipe.New(pipe.WithSizeLimit(1024))
 	downlinkReader, downlinkWriter := pipe.New(pipe.WithSizeLimit(1024))
 
 	go func() {
+		defer close(finished)
 		for {
 			data, err := uplinkReader.ReadMultiBuffer()
 			if err != nil {
@@ -56,7 +59,7 @@ func TestSameDestinationDispatching(t *testing.T) {
 		}
 	}()
 
-	var count uint32
+	var count, msgCount uint32
 	td := &TestDispatcher{
 		OnDispatch: func(ctx context.Context, dest net.Destination) (*transport.Link, error) {
 			atomic.AddUint32(&count, 1)
@@ -65,21 +68,22 @@ func TestSameDestinationDispatching(t *testing.T) {
 	}
 	dest := net.UDPDestination(net.LocalHostIP, 53)
 
-	b := buf.New()
-	b.WriteString("abcd")
-
-	var msgCount uint32
 	dispatcher := NewDispatcher(td, func(ctx context.Context, packet *udp.Packet) {
+		packet.Payload.Release()
 		atomic.AddUint32(&msgCount, 1)
+		responses <- struct{}{}
 	})
-
-	dispatcher.Dispatch(ctx, dest, b)
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 6; i++ {
+		b := buf.New()
+		b.WriteString("abcd")
 		dispatcher.Dispatch(ctx, dest, b)
 	}
 
-	time.Sleep(time.Second)
+	for range 6 {
+		<-responses
+	}
 	cancel()
+	<-finished
 
 	if count != 1 {
 		t.Error("count: ", count)

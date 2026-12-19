@@ -4,6 +4,8 @@ import (
 	"context"
 	gotls "crypto/tls"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	goreality "github.com/xtls/reality"
@@ -13,7 +15,9 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"github.com/xtls/xray-core/transport/internet/tcp/diagnostics"
 	"github.com/xtls/xray-core/transport/internet/tls"
+	"google.golang.org/protobuf/proto"
 )
 
 // Listener is an internet.Listener that listens for TCP connections.
@@ -26,21 +30,42 @@ type Listener struct {
 	authConfig      internet.ConnectionAuthenticator
 	config          *Config
 	addConn         internet.ConnHandler
+	counters        *diagnostics.Counters
+	closed          atomic.Bool
+	closeOnce       sync.Once
+	closeErr        error
 }
 
 // ListenTCP creates a new Listener based on configurations.
 func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSettings *internet.MemoryStreamConfig, handler internet.ConnHandler) (internet.Listener, error) {
 	l := &Listener{
-		addConn: handler,
+		addConn:  handler,
+		counters: diagnostics.TCP(ctx),
 	}
 	tcpSettings := streamSettings.ProtocolSettings.(*Config)
 	l.config = tcpSettings
+	socketSettings := streamSettings.SocketSettings
 	if l.config != nil {
-		if streamSettings.SocketSettings == nil {
-			streamSettings.SocketSettings = &internet.SocketConfig{}
+		if socketSettings == nil {
+			socketSettings = &internet.SocketConfig{}
 		}
-		streamSettings.SocketSettings.AcceptProxyProtocol = l.config.AcceptProxyProtocol || streamSettings.SocketSettings.AcceptProxyProtocol
+		if l.config.AcceptProxyProtocol && !socketSettings.AcceptProxyProtocol {
+			socketSettings = proto.Clone(socketSettings).(*internet.SocketConfig)
+			socketSettings.AcceptProxyProtocol = true
+		}
 	}
+	if tcpSettings.HeaderSettings != nil {
+		headerConfig, err := tcpSettings.HeaderSettings.GetInstance()
+		if err != nil {
+			return nil, errors.New("invalid header settings").Base(err)
+		}
+		auth, err := internet.CreateConnectionAuthenticator(headerConfig)
+		if err != nil {
+			return nil, errors.New("invalid header settings.").Base(err)
+		}
+		l.authConfig = auth
+	}
+
 	var listener net.Listener
 	var err error
 	var addr net.Addr
@@ -52,14 +77,14 @@ func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSe
 	if streamSettings.FinalMask != nil {
 		listener, err = streamSettings.FinalMask.Listen(ctx, addr)
 	} else {
-		listener, err = internet.ListenSystem(ctx, addr, streamSettings.SocketSettings)
+		listener, err = internet.ListenSystem(ctx, addr, socketSettings)
 	}
 	if err != nil {
 		return nil, errors.New("failed to listen ", addr.Network(), " on ", address, ":", port).Base(err)
 	}
 	errors.LogInfo(ctx, "listening ", addr.Network(), " on ", address, ":", port)
 
-	if streamSettings.SocketSettings != nil && streamSettings.SocketSettings.AcceptProxyProtocol {
+	if socketSettings != nil && socketSettings.AcceptProxyProtocol {
 		errors.LogWarning(ctx, "accepting PROXY protocol")
 	}
 
@@ -71,18 +96,6 @@ func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSe
 	if config := reality.ConfigFromStreamSettings(streamSettings); config != nil {
 		l.realityConfig = config.GetREALITYConfig()
 		go goreality.DetectPostHandshakeRecordsLens(l.realityConfig)
-	}
-
-	if tcpSettings.HeaderSettings != nil {
-		headerConfig, err := tcpSettings.HeaderSettings.GetInstance()
-		if err != nil {
-			return nil, errors.New("invalid header settings").Base(err)
-		}
-		auth, err := internet.CreateConnectionAuthenticator(headerConfig)
-		if err != nil {
-			return nil, errors.New("invalid header settings.").Base(err)
-		}
-		l.authConfig = auth
 	}
 
 	// Default listeners keep their historical lifetime behavior. Only the new
@@ -97,11 +110,18 @@ func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSe
 func (v *Listener) keepAccepting() {
 	for {
 		conn, err := v.listener.Accept()
+		if v.closed.Load() {
+			if err == nil {
+				conn.Close()
+			}
+			return
+		}
 		if err != nil {
 			errStr := err.Error()
 			if strings.Contains(errStr, "closed") {
 				break
 			}
+			v.counters.Accept(err)
 			errors.LogWarningInner(context.Background(), err, "failed to accepted raw connections")
 			if strings.Contains(errStr, "too many") {
 				time.Sleep(time.Millisecond * 500)
@@ -109,6 +129,8 @@ func (v *Listener) keepAccepting() {
 			continue
 		}
 
+		v.counters.Accept(nil)
+		conn = v.counters.Track(conn)
 		go func() {
 			if v.tlsConfig != nil {
 				conn = tls.Server(conn, v.tlsConfig)
@@ -138,10 +160,15 @@ func (v *Listener) Addr() net.Addr {
 
 // Close implements internet.Listener.Close.
 func (v *Listener) Close() error {
-	if v.cancelFallback != nil {
-		v.cancelFallback()
-	}
-	return v.listener.Close()
+	v.closeOnce.Do(func() {
+		v.closed.Store(true)
+		if v.cancelFallback != nil {
+			v.cancelFallback()
+		}
+		v.closeErr = v.listener.Close()
+		v.counters.Close(v.closeErr)
+	})
+	return v.closeErr
 }
 
 func init() {
