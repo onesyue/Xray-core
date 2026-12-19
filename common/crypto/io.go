@@ -8,6 +8,7 @@ import (
 )
 
 type CryptionReader struct {
+	streamDiagnostics
 	stream cipher.Stream
 	reader io.Reader
 }
@@ -21,15 +22,19 @@ func NewCryptionReader(stream cipher.Stream, reader io.Reader) *CryptionReader {
 
 func (r *CryptionReader) Read(data []byte) (int, error) {
 	nBytes, err := r.reader.Read(data)
+	if nBytes < 0 || nBytes > len(data) {
+		return 0, r.report(readFailure, io.ErrShortBuffer)
+	}
 	if nBytes > 0 {
 		r.stream.XORKeyStream(data[:nBytes], data[:nBytes])
 	}
-	return nBytes, err
+	return nBytes, r.readError(err, false)
 }
 
 var _ buf.Writer = (*CryptionWriter)(nil)
 
 type CryptionWriter struct {
+	streamDiagnostics
 	stream    cipher.Stream
 	writer    io.Writer
 	bufWriter buf.Writer
@@ -46,12 +51,21 @@ func NewCryptionWriter(stream cipher.Stream, writer io.Writer) *CryptionWriter {
 
 // Write implements io.Writer.Write().
 func (w *CryptionWriter) Write(data []byte) (int, error) {
-	w.stream.XORKeyStream(data, data)
-
-	if err := buf.WriteAllBytes(w.writer, data, nil); err != nil {
-		return 0, err
+	// Unlike WriteMultiBuffer, io.Writer does not own its input.
+	encrypted := make([]byte, len(data))
+	w.stream.XORKeyStream(encrypted, data)
+	written := 0
+	for written < len(encrypted) {
+		n, err := w.writer.Write(encrypted[written:])
+		if n < 0 || n > len(encrypted)-written || (n == 0 && err == nil) {
+			return written, w.report(writeFailure, io.ErrShortWrite)
+		}
+		written += n
+		if err != nil {
+			return written, w.report(writeFailure, err)
+		}
 	}
-	return len(data), nil
+	return written, nil
 }
 
 // WriteMultiBuffer implements buf.Writer.
@@ -60,5 +74,5 @@ func (w *CryptionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		w.stream.XORKeyStream(b.Bytes(), b.Bytes())
 	}
 
-	return w.bufWriter.WriteMultiBuffer(mb)
+	return w.report(writeFailure, w.bufWriter.WriteMultiBuffer(mb))
 }

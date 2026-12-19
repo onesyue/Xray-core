@@ -88,6 +88,7 @@ func (v *AEADAuthenticator) Seal(dst, plainText []byte) ([]byte, error) {
 }
 
 type AuthenticationReader struct {
+	streamDiagnostics
 	auth         Authenticator
 	reader       *buf.BufferedReader
 	sizeParser   ChunkSizeDecoder
@@ -122,14 +123,14 @@ func (r *AuthenticationReader) readSize() (uint16, uint16, error) {
 		return r.size, r.paddingLen, nil
 	}
 	if _, err := io.ReadFull(r.reader, r.sizeBytes); err != nil {
-		return 0, 0, err
+		return 0, 0, r.readError(err, false)
 	}
 	var padding uint16
 	if r.padding != nil {
 		padding = r.padding.NextPaddingLen()
 	}
 	size, err := r.sizeParser.Decode(r.sizeBytes)
-	return size, padding, err
+	return size, padding, r.report(invalidFrame, err)
 }
 
 var errSoft = errors.New("waiting for more data")
@@ -138,13 +139,13 @@ func (r *AuthenticationReader) readBuffer(size int32, padding int32) (*buf.Buffe
 	b := buf.New()
 	if _, err := b.ReadFullFrom(r.reader, size); err != nil {
 		b.Release()
-		return nil, err
+		return nil, r.readError(err, true)
 	}
 	size -= padding
 	rb, err := r.auth.Open(b.BytesTo(0), b.BytesTo(size))
 	if err != nil {
 		b.Release()
-		return nil, err
+		return nil, r.report(openFailure, err)
 	}
 	b.Resize(0, int32(len(rb)))
 	return b, nil
@@ -164,7 +165,13 @@ func (r *AuthenticationReader) readInternal(soft bool, mb *buf.MultiBuffer) erro
 		return err
 	}
 
-	if size == uint16(r.auth.Overhead())+padding {
+	// Check before subtracting in either buffer path. Adding overhead and
+	// padding in uint16 could also turn an invalid length into an EOF marker.
+	overhead := r.auth.Overhead()
+	if size < padding || overhead < 0 || int(size-padding) < overhead {
+		return r.report(invalidFrame, errInvalidFrameSize)
+	}
+	if int(size-padding) == overhead {
 		r.done = true
 		return io.EOF
 	}
@@ -189,14 +196,14 @@ func (r *AuthenticationReader) readInternal(soft bool, mb *buf.MultiBuffer) erro
 	defer bytespool.Free(payload)
 
 	if _, err := io.ReadFull(r.reader, payload[:size]); err != nil {
-		return err
+		return r.readError(err, true)
 	}
 
 	size -= padding
 
 	rb, err := r.auth.Open(payload[:0], payload[:size])
 	if err != nil {
-		return err
+		return r.report(openFailure, err)
 	}
 
 	*mb = buf.MergeBytes(*mb, rb)
@@ -226,6 +233,7 @@ func (r *AuthenticationReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 }
 
 type AuthenticationWriter struct {
+	streamDiagnostics
 	auth         Authenticator
 	writer       buf.Writer
 	sizeParser   ChunkSizeEncoder
@@ -247,23 +255,30 @@ func NewAuthenticationWriter(auth Authenticator, sizeParser ChunkSizeEncoder, wr
 }
 
 func (w *AuthenticationWriter) seal(b []byte) (*buf.Buffer, error) {
-	encryptedSize := int32(len(b) + w.auth.Overhead())
+	overhead := w.auth.Overhead()
+	sizeBytes := w.sizeParser.SizeBytes()
+	if overhead < 0 || overhead > buf.Size || len(b) > buf.Size || sizeBytes < 0 || sizeBytes > buf.Size {
+		return nil, w.report(invalidFrame, errInvalidFrameSize)
+	}
+	encryptedSize := int32(len(b) + overhead)
 	var paddingSize int32
 	if w.padding != nil {
 		paddingSize = int32(w.padding.NextPaddingLen())
 	}
 
-	sizeBytes := w.sizeParser.SizeBytes()
 	totalSize := sizeBytes + encryptedSize + paddingSize
 	if totalSize > buf.Size {
-		return nil, errors.New("size too large: ", totalSize)
+		return nil, w.report(invalidFrame, errors.New("size too large: ", totalSize))
 	}
 
 	eb := buf.New()
-	w.sizeParser.Encode(uint16(encryptedSize+paddingSize), eb.Extend(sizeBytes))
+	if err := encodeChunkSize(w.sizeParser, uint16(encryptedSize+paddingSize), eb.Extend(sizeBytes)); err != nil {
+		eb.Release()
+		return nil, w.report(sealFailure, err)
+	}
 	if _, err := w.auth.Seal(eb.Extend(encryptedSize)[:0], b); err != nil {
 		eb.Release()
-		return nil, err
+		return nil, w.report(sealFailure, err)
 	}
 	if paddingSize > 0 {
 		// These paddings will send in clear text.
@@ -283,7 +298,14 @@ func (w *AuthenticationWriter) writeStream(mb buf.MultiBuffer) error {
 		maxPadding = int32(w.padding.MaxPaddingLen())
 	}
 
-	payloadSize := buf.Size - int32(w.auth.Overhead()) - w.sizeParser.SizeBytes() - maxPadding
+	overhead, sizeBytes := w.auth.Overhead(), w.sizeParser.SizeBytes()
+	if overhead < 0 || overhead > buf.Size || sizeBytes < 0 || sizeBytes > buf.Size {
+		return w.report(invalidFrame, errInvalidFrameSize)
+	}
+	payloadSize := buf.Size - int32(overhead) - sizeBytes - maxPadding
+	if payloadSize <= 0 {
+		return w.report(invalidFrame, errInvalidFrameSize)
+	}
 	mb2Write := make(buf.MultiBuffer, 0, len(mb)+10)
 
 	temp := buf.New()
@@ -306,7 +328,7 @@ func (w *AuthenticationWriter) writeStream(mb buf.MultiBuffer) error {
 		}
 	}
 
-	return w.writer.WriteMultiBuffer(mb2Write)
+	return w.report(writeFailure, w.writer.WriteMultiBuffer(mb2Write))
 }
 
 func (w *AuthenticationWriter) writePacket(mb buf.MultiBuffer) error {
@@ -331,15 +353,18 @@ func (w *AuthenticationWriter) writePacket(mb buf.MultiBuffer) error {
 		return nil
 	}
 
-	return w.writer.WriteMultiBuffer(mb2Write)
+	return w.report(writeFailure, w.writer.WriteMultiBuffer(mb2Write))
 }
 
 // WriteMultiBuffer implements buf.Writer.
 func (w *AuthenticationWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	if mb.IsEmpty() {
+		buf.ReleaseMulti(mb)
 		eb, err := w.seal([]byte{})
-		common.Must(err)
-		return w.writer.WriteMultiBuffer(buf.MultiBuffer{eb})
+		if err != nil {
+			return err
+		}
+		return w.report(writeFailure, w.writer.WriteMultiBuffer(buf.MultiBuffer{eb}))
 	}
 
 	if w.transferType == protocol.TransferTypeStream {

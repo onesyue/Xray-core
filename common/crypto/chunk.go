@@ -6,7 +6,10 @@ import (
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/errors"
 )
+
+var errInvalidFrameSize = errors.New("数据帧长度无效")
 
 // ChunkSizeDecoder is a utility class to decode size value from bytes.
 type ChunkSizeDecoder interface {
@@ -37,6 +40,9 @@ func (PlainChunkSizeParser) Encode(size uint16, b []byte) []byte {
 }
 
 func (PlainChunkSizeParser) Decode(b []byte) (uint16, error) {
+	if len(b) < 2 {
+		return 0, io.ErrUnexpectedEOF
+	}
 	return binary.BigEndian.Uint16(b), nil
 }
 
@@ -49,10 +55,25 @@ func (p *AEADChunkSizeParser) SizeBytes() int32 {
 }
 
 func (p *AEADChunkSizeParser) Encode(size uint16, b []byte) []byte {
-	binary.BigEndian.PutUint16(b, size-uint16(p.Auth.Overhead()))
-	b, err := p.Auth.Seal(b[:0], b[:2])
+	b, err := p.encode(size, b)
 	common.Must(err)
 	return b
+}
+
+func (p *AEADChunkSizeParser) encode(size uint16, b []byte) ([]byte, error) {
+	binary.BigEndian.PutUint16(b, size-uint16(p.Auth.Overhead()))
+	return p.Auth.Seal(b[:0], b[:2])
+}
+
+// The public encoder interface has no error result. Stream writers can
+// propagate authentication errors without changing that interface.
+func encodeChunkSize(encoder ChunkSizeEncoder, size uint16, dst []byte) error {
+	if p, ok := encoder.(*AEADChunkSizeParser); ok {
+		_, err := p.encode(size, dst)
+		return err
+	}
+	encoder.Encode(size, dst)
+	return nil
 }
 
 func (p *AEADChunkSizeParser) Decode(b []byte) (uint16, error) {
@@ -60,10 +81,16 @@ func (p *AEADChunkSizeParser) Decode(b []byte) (uint16, error) {
 	if err != nil {
 		return 0, err
 	}
+	if len(b) != 2 {
+		return 0, errInvalidFrameSize
+	}
+	// Undo Encode's uint16 subtraction even for short chunks and zero.
+	// AuthenticationReader validates the resulting size against the body.
 	return binary.BigEndian.Uint16(b) + uint16(p.Auth.Overhead()), nil
 }
 
 type ChunkStreamReader struct {
+	streamDiagnostics
 	sizeDecoder ChunkSizeDecoder
 	reader      *buf.BufferedReader
 
@@ -94,17 +121,20 @@ func NewChunkStreamReaderWithChunkCount(sizeDecoder ChunkSizeDecoder, reader io.
 
 func (r *ChunkStreamReader) readSize() (uint16, error) {
 	if _, err := io.ReadFull(r.reader, r.buffer); err != nil {
-		return 0, err
+		return 0, r.readError(err, false)
 	}
-	return r.sizeDecoder.Decode(r.buffer)
+	size, err := r.sizeDecoder.Decode(r.buffer)
+	return size, r.report(invalidFrame, err)
 }
 
 func (r *ChunkStreamReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	size := r.leftOverSize
 	if size == 0 {
-		r.numChunk++
-		if r.maxNumChunk > 0 && r.numChunk > r.maxNumChunk {
-			return nil, io.EOF
+		if r.maxNumChunk > 0 {
+			if r.numChunk >= r.maxNumChunk {
+				return nil, io.EOF
+			}
+			r.numChunk++
 		}
 		nextSize, err := r.readSize()
 		if err != nil {
@@ -122,10 +152,12 @@ func (r *ChunkStreamReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		r.leftOverSize -= mb.Len()
 		return mb, nil
 	}
-	return nil, err
+	buf.ReleaseMulti(mb)
+	return nil, r.readError(err, true)
 }
 
 type ChunkStreamWriter struct {
+	streamDiagnostics
 	sizeEncoder ChunkSizeEncoder
 	writer      buf.Writer
 }
@@ -139,6 +171,11 @@ func NewChunkStreamWriter(sizeEncoder ChunkSizeEncoder, writer io.Writer) *Chunk
 
 func (w *ChunkStreamWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	const sliceSize = 8192
+	sizeBytes := w.sizeEncoder.SizeBytes()
+	if sizeBytes < 0 || sizeBytes > buf.Size {
+		buf.ReleaseMulti(mb)
+		return w.report(invalidFrame, errInvalidFrameSize)
+	}
 	mbLen := mb.Len()
 	mb2Write := make(buf.MultiBuffer, 0, mbLen/buf.Size+mbLen/sliceSize+2)
 
@@ -147,14 +184,21 @@ func (w *ChunkStreamWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		mb = mb2
 
 		b := buf.New()
-		w.sizeEncoder.Encode(uint16(slice.Len()), b.Extend(w.sizeEncoder.SizeBytes()))
+		if err := encodeChunkSize(w.sizeEncoder, uint16(slice.Len()), b.Extend(sizeBytes)); err != nil {
+			b.Release()
+			buf.ReleaseMulti(mb2Write)
+			buf.ReleaseMulti(slice)
+			buf.ReleaseMulti(mb)
+			return w.report(sealFailure, err)
+		}
 		mb2Write = append(mb2Write, b)
 		mb2Write = append(mb2Write, slice...)
 
 		if mb.IsEmpty() {
+			buf.ReleaseMulti(mb)
 			break
 		}
 	}
 
-	return w.writer.WriteMultiBuffer(mb2Write)
+	return w.report(writeFailure, w.writer.WriteMultiBuffer(mb2Write))
 }
