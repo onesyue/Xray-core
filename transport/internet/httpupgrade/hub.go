@@ -54,23 +54,27 @@ func (s *server) upgrade(conn net.Conn) (stat.Connection, error) {
 
 	req, err := http.ReadRequest(connReader)
 	if err != nil {
+		counters.HandshakeError(err)
 		return nil, err
 	}
 
 	if s.config != nil {
 		host := req.Host
 		if len(s.config.Host) > 0 && !internet.IsValidHTTPHost(host, s.config.Host) {
+			counters.Rejected()
 			return nil, errors.New("bad host: ", host)
 		}
 		path := s.config.GetNormalizedPath()
 		if req.URL.Path != path {
+			counters.Rejected()
 			return nil, errors.New("bad path: ", req.URL.Path)
 		}
 	}
 
-	connection := strings.ToLower(req.Header.Get("Connection"))
+	connectionHeader := strings.ToLower(req.Header.Get("Connection"))
 	upgrade := strings.ToLower(req.Header.Get("Upgrade"))
-	if connection != "upgrade" || upgrade != "websocket" {
+	if connectionHeader != "upgrade" || upgrade != "websocket" {
+		counters.Rejected()
 		return nil, errors.New("unrecognized request")
 	}
 	resp := &http.Response{
@@ -90,6 +94,7 @@ func (s *server) upgrade(conn net.Conn) (stat.Connection, error) {
 	}
 	err = resp.Write(conn)
 	if err != nil {
+		counters.HandshakeError(err)
 		return nil, err
 	}
 
@@ -100,7 +105,7 @@ func (s *server) upgrade(conn net.Conn) (stat.Connection, error) {
 	}
 	remoteAddr = http_proto.ApplyTrustedXForwardedFor(req.Header, trustedXFF, remoteAddr)
 
-	return stat.Connection(newConnection(conn, remoteAddr)), nil
+	return &connection{Conn: conn, remoteAddr: remoteAddr, readState: readState{buffered: connReader}}, nil
 }
 
 func (s *server) keepAccepting() {

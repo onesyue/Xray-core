@@ -10,6 +10,7 @@ import (
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
+	"google.golang.org/protobuf/proto"
 )
 
 type XmuxConn interface {
@@ -42,16 +43,36 @@ func (c *XmuxClient) maybeClose() {
 }
 
 type XmuxManager struct {
-	xmuxConfig  XmuxConfig
-	concurrency int32
-	connections int32
-	newConnFunc func() XmuxConn
-	xmuxClients []*XmuxClient
+	maxReuse, maxRequests, maxLifetime *RangeConfig
+	concurrency                        int32
+	connections                        int32
+	newConnFunc                        func() XmuxConn
+	xmuxClients                        []*XmuxClient
 }
 
-func NewXmuxManager(xmuxConfig XmuxConfig, newConnFunc func() XmuxConn) *XmuxManager {
+// NewXmuxManager accepts the legacy XmuxConfig value or a *XmuxConfig.
+//
+// Deprecated: use NewXmuxManagerFromConfig to avoid copying protobuf state.
+func NewXmuxManager(config any, newConnFunc func() XmuxConn) *XmuxManager {
+	switch c := config.(type) {
+	case XmuxConfig:
+		return NewXmuxManagerFromConfig(&c, newConnFunc)
+	case *XmuxConfig:
+		return NewXmuxManagerFromConfig(c, newConnFunc)
+	default:
+		panic("需要 XmuxConfig 配置")
+	}
+}
+
+// NewXmuxManagerFromConfig snapshots only the ranges needed after setup.
+func NewXmuxManagerFromConfig(xmuxConfig *XmuxConfig, newConnFunc func() XmuxConn) *XmuxManager {
+	if xmuxConfig == nil {
+		xmuxConfig = &XmuxConfig{}
+	}
 	return &XmuxManager{
-		xmuxConfig:  xmuxConfig,
+		maxReuse:    proto.CloneOf(xmuxConfig.GetNormalizedCMaxReuseTimes()),
+		maxRequests: proto.CloneOf(xmuxConfig.GetNormalizedHMaxRequestTimes()),
+		maxLifetime: proto.CloneOf(xmuxConfig.GetNormalizedHMaxReusableSecs()),
 		concurrency: xmuxConfig.GetNormalizedMaxConcurrency().rand(),
 		connections: xmuxConfig.GetNormalizedMaxConnections().rand(),
 		newConnFunc: newConnFunc,
@@ -64,14 +85,14 @@ func (m *XmuxManager) newXmuxClient() *XmuxClient {
 		XmuxConn:  m.newConnFunc(),
 		leftUsage: -1,
 	}
-	if x := m.xmuxConfig.GetNormalizedCMaxReuseTimes().rand(); x > 0 {
+	if x := m.maxReuse.rand(); x > 0 {
 		xmuxClient.leftUsage = x - 1
 	}
 	xmuxClient.LeftRequests.Store(math.MaxInt32)
-	if x := m.xmuxConfig.GetNormalizedHMaxRequestTimes().rand(); x > 0 {
+	if x := m.maxRequests.rand(); x > 0 {
 		xmuxClient.LeftRequests.Store(x)
 	}
-	if x := m.xmuxConfig.GetNormalizedHMaxReusableSecs().rand(); x > 0 {
+	if x := m.maxLifetime.rand(); x > 0 {
 		xmuxClient.UnreusableAt = time.Now().Add(time.Duration(x) * time.Second)
 	}
 	m.xmuxClients = append(m.xmuxClients, xmuxClient)

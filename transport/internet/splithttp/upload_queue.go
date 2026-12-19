@@ -5,7 +5,9 @@ package splithttp
 
 import (
 	"container/heap"
+	"context"
 	"io"
+	"sync"
 	"sync/atomic"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -19,7 +21,9 @@ type Packet struct {
 }
 
 type uploadQueue struct {
-	reader        atomic.Pointer[httpServerConn]
+	readMu        sync.Mutex
+	reader        atomic.Pointer[httpServerConn] // reservation, also used by Close
+	activeReader  *httpServerConn                // published to readers only after dequeue
 	pushedPackets chan Packet
 	heap          uploadHeap
 	nextSeq       uint64
@@ -38,6 +42,13 @@ func NewUploadQueue(maxPackets int) *uploadQueue {
 }
 
 func (h *uploadQueue) Push(p Packet) error {
+	return h.push(context.Background(), p)
+}
+
+func (h *uploadQueue) push(ctx context.Context, p Packet) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if h.reader.Load() != nil || (p.Reader != nil && !h.reader.CompareAndSwap(nil, p.Reader)) {
 		return errors.New("h.reader already exists")
 	}
@@ -47,6 +58,11 @@ func (h *uploadQueue) Push(p Packet) error {
 			return errors.New("packet queue closed")
 		}
 		return nil
+	case <-ctx.Done():
+		if p.Reader != nil {
+			h.reader.CompareAndSwap(p.Reader, nil)
+		}
+		return ctx.Err()
 	case <-h.closed.Wait():
 		return errors.New("packet queue closed")
 	}
@@ -61,18 +77,20 @@ func (h *uploadQueue) Close() error {
 }
 
 func (h *uploadQueue) Read(b []byte) (int, error) {
-	if reader := h.reader.Load(); reader != nil {
-		return reader.Read(b)
-	}
-
+	h.readMu.Lock()
+	defer h.readMu.Unlock()
 	if h.closed.Done() {
 		return 0, io.EOF
+	}
+	if h.activeReader != nil {
+		return h.activeReader.Read(b)
 	}
 
 	if len(h.heap) == 0 {
 		select {
 		case p := <-h.pushedPackets:
 			if p.Reader != nil {
+				h.activeReader = p.Reader
 				return p.Reader.Read(b)
 			}
 			heap.Push(&h.heap, p)
@@ -111,6 +129,10 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
 			heap.Push(&h.heap, packet)
 			select {
 			case p := <-h.pushedPackets:
+				if p.Reader != nil {
+					h.activeReader = p.Reader
+					return p.Reader.Read(b)
+				}
 				heap.Push(&h.heap, p)
 			case <-h.closed.Wait():
 				return 0, io.EOF

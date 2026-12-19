@@ -13,6 +13,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/utils"
+	"github.com/xtls/xray-core/transport/internet/tls/diagnostics"
 )
 
 type Interface interface {
@@ -31,15 +32,51 @@ var (
 type Conn struct {
 	*tls.Conn
 	suppressCloseNotify atomic.Bool
+	failed              atomic.Bool
+	stream              diagnostics.Stream
 }
 
 const tlsCloseTimeout = 250 * time.Millisecond
+
+func (c *Conn) recordHandshake(err error) error {
+	if err != nil && counters.Enabled() && !c.failed.Swap(true) {
+		counters.HandshakeError(err)
+	}
+	return err
+}
+
+func (c *Conn) HandshakeContext(ctx context.Context) error {
+	return c.recordHandshake(c.Conn.HandshakeContext(ctx))
+}
+
+func (c *Conn) Handshake() error {
+	return c.recordHandshake(c.Conn.Handshake())
+}
+
+func (c *Conn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if err != nil && counters.Enabled() && !c.Conn.ConnectionState().HandshakeComplete {
+		c.recordHandshake(err)
+	} else {
+		c.stream.Read(&counters, err)
+	}
+	return n, err
+}
+
+func (c *Conn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if err != nil && counters.Enabled() && !c.Conn.ConnectionState().HandshakeComplete {
+		c.recordHandshake(err)
+	}
+	return n, err
+}
 
 func (c *Conn) SuppressCloseNotify() {
 	c.suppressCloseNotify.Store(true)
 }
 
 func (c *Conn) Close() error {
+	c.stream.Close(&counters)
 	if c.suppressCloseNotify.Load() {
 		return c.Conn.NetConn().Close()
 	}
@@ -84,15 +121,51 @@ func Server(c net.Conn, config *tls.Config) net.Conn {
 type UConn struct {
 	*utls.UConn
 	suppressCloseNotify atomic.Bool
+	failed              atomic.Bool
+	stream              diagnostics.Stream
 }
 
 var _ Interface = (*UConn)(nil)
+
+func (c *UConn) recordHandshake(err error) error {
+	if err != nil && counters.Enabled() && !c.failed.Swap(true) {
+		counters.HandshakeError(err)
+	}
+	return err
+}
+
+func (c *UConn) HandshakeContext(ctx context.Context) error {
+	return c.recordHandshake(c.UConn.HandshakeContext(ctx))
+}
+
+func (c *UConn) Handshake() error {
+	return c.recordHandshake(c.UConn.Handshake())
+}
+
+func (c *UConn) Read(b []byte) (int, error) {
+	n, err := c.UConn.Read(b)
+	if err != nil && counters.Enabled() && !c.UConn.ConnectionState().HandshakeComplete {
+		c.recordHandshake(err)
+	} else {
+		c.stream.Read(&counters, err)
+	}
+	return n, err
+}
+
+func (c *UConn) Write(b []byte) (int, error) {
+	n, err := c.UConn.Write(b)
+	if err != nil && counters.Enabled() && !c.UConn.ConnectionState().HandshakeComplete {
+		c.recordHandshake(err)
+	}
+	return n, err
+}
 
 func (c *UConn) SuppressCloseNotify() {
 	c.suppressCloseNotify.Store(true)
 }
 
 func (c *UConn) Close() error {
+	c.stream.Close(&counters)
 	if c.suppressCloseNotify.Load() {
 		return c.Conn.NetConn().Close()
 	}
@@ -122,7 +195,7 @@ func (c *UConn) WebsocketHandshakeContext(ctx context.Context) error {
 	// Build the handshake state. This will apply every variable of the TLS of the
 	// fingerprint in the UConn
 	if err := c.BuildHandshakeState(); err != nil {
-		return err
+		return c.recordHandshake(err)
 	}
 	// Do not modify outer ALPN if ECH is used
 	// Outer ALPN will be h2,http/1.1, and real http/1.1 in config will be hidden in ECH
@@ -144,7 +217,7 @@ func (c *UConn) WebsocketHandshakeContext(ctx context.Context) error {
 	}
 	// Rebuild the client hello and do the handshake
 	if err := c.BuildHandshakeState(); err != nil {
-		return err
+		return c.recordHandshake(err)
 	}
 	return c.HandshakeContext(ctx)
 }

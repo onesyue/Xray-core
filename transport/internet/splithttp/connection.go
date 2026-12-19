@@ -4,6 +4,8 @@ import (
 	"io"
 	"net"
 	"time"
+
+	"github.com/xtls/xray-core/transport/internet/tls/diagnostics"
 )
 
 type splitConn struct {
@@ -12,6 +14,8 @@ type splitConn struct {
 	remoteAddr net.Addr
 	localAddr  net.Addr
 	onClose    func()
+	upload     io.Closer
+	stream     diagnostics.Stream
 }
 
 func (c *splitConn) Write(b []byte) (int, error) {
@@ -19,25 +23,30 @@ func (c *splitConn) Write(b []byte) (int, error) {
 }
 
 func (c *splitConn) Read(b []byte) (int, error) {
-	return c.reader.Read(b)
+	n, err := c.reader.Read(b)
+	c.stream.Read(&counters, err)
+	return n, err
 }
 
 func (c *splitConn) Close() error {
+	c.stream.Close(&counters)
 	if c.onClose != nil {
 		c.onClose()
 	}
 
 	err := c.writer.Close()
-	err2 := c.reader.Close()
+	var readErr error
+	if c.reader != nil {
+		readErr = c.reader.Close()
+	}
+	if c.upload != nil {
+		c.upload.Close()
+	}
 	if err != nil {
 		return err
 	}
 
-	if err2 != nil {
-		return err
-	}
-
-	return nil
+	return readErr
 }
 
 func (c *splitConn) LocalAddr() net.Addr {

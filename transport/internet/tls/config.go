@@ -335,6 +335,7 @@ func selectCertificate(certs []*tls.Certificate, rejectUnknownSNI bool, serverNa
 	if rejectUnknownSNI {
 		return nil, errNoCertificates
 	}
+	counters.Fallback()
 	return certs[0], nil
 }
 
@@ -664,6 +665,7 @@ var systemCertPool = sync.OnceValue(func() *x509.CertPool {
 	pool, err := x509.SystemCertPool()
 	if err != nil {
 		// use bundle cert pool as fallback
+		counters.Fallback()
 		pool = bundleCertPool()
 	}
 	return pool

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
@@ -22,32 +23,58 @@ type ConnRF struct {
 	net.Conn
 	Req   *http.Request
 	First bool
+	readState
+	failed error
+}
+
+var errUnrecognizedReply = errors.New("unrecognized reply")
+
+func (c *ConnRF) receive(closeConn func()) error {
+	c.First = false
+	c.buffered = bufio.NewReader(c.Conn)
+	resp, err := http.ReadResponse(c.buffered, c.Req)
+	if err != nil {
+		closeConn()
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.Status != "101 Switching Protocols" ||
+		strings.ToLower(resp.Header.Get("Upgrade")) != "websocket" ||
+		strings.ToLower(resp.Header.Get("Connection")) != "upgrade" {
+		// Close before Body.Close can attempt to drain an untrusted reply.
+		closeConn()
+		return errUnrecognizedReply
+	}
+	return nil
+}
+
+func recordHandshake(err error) {
+	if err == errUnrecognizedReply {
+		counters.Rejected()
+	} else {
+		counters.HandshakeError(err)
+	}
 }
 
 func (c *ConnRF) Read(b []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.First {
-		c.First = false
-		// create reader capped to size of `b`, so it can be fully drained into
-		// `b` later with a single Read call
-		reader := bufio.NewReaderSize(c.Conn, len(b))
-		resp, err := http.ReadResponse(reader, c.Req) // nolint:bodyclose
-		if err != nil {
-			return 0, err
-		}
-		if resp.Status != "101 Switching Protocols" ||
-			strings.ToLower(resp.Header.Get("Upgrade")) != "websocket" ||
-			strings.ToLower(resp.Header.Get("Connection")) != "upgrade" {
-			return 0, errors.New("unrecognized reply")
-		}
-		// drain remaining bufreader
-		return reader.Read(b[:reader.Buffered()])
+		c.failed = c.receive(func() { c.Conn.Close() })
+		recordHandshake(c.failed)
 	}
-	return c.Conn.Read(b)
+	if c.failed != nil {
+		return 0, c.failed
+	}
+	return c.read(c.Conn, b)
+}
+
+func (c *ConnRF) Close() error {
+	c.stream.Close(&counters)
+	return c.Conn.Close()
 }
 
 func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (net.Conn, error) {
-	transportConfiguration := streamSettings.ProtocolSettings.(*Config)
-
 	var pconn net.Conn
 	var err error
 	if streamSettings.FinalMask != nil {
@@ -60,6 +87,23 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 		return nil, err
 	}
 
+	return handshake(ctx, pconn, dest, streamSettings)
+}
+
+func handshake(ctx context.Context, pconn net.Conn, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (result net.Conn, err error) {
+	// Dial cancellation owns the socket only until the connection is handed off.
+	closeRaw := sync.OnceFunc(func() { pconn.Close() })
+	stop := context.AfterFunc(ctx, closeRaw)
+	defer func() {
+		if !stop() || ctx.Err() != nil {
+			result, err = nil, ctx.Err()
+		}
+		if err != nil {
+			closeRaw()
+			recordHandshake(err)
+		}
+	}()
+	transportConfiguration := streamSettings.ProtocolSettings.(*Config)
 	var conn net.Conn
 	var requestURL url.URL
 	tConfig := tls.ConfigFromStreamSettings(streamSettings)
@@ -71,6 +115,7 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 				return nil, err
 			}
 		} else {
+			counters.Fallback()
 			conn = tls.Client(pconn, tlsConfig)
 		}
 		requestURL.Scheme = "https"
@@ -121,7 +166,7 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 	}
 
 	if transportConfiguration.Ed == 0 {
-		_, err = connRF.Read([]byte{})
+		err = connRF.receive(closeRaw)
 		if err != nil {
 			return nil, err
 		}

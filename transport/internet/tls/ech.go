@@ -219,10 +219,7 @@ func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]b
 					}
 
 					if !h2c {
-						conn = utls.UClient(conn, &utls.Config{ServerName: host}, utls.HelloChrome_Auto)
-						if err := conn.(*utls.UConn).HandshakeContext(ctx); err != nil {
-							return nil, err
-						}
+						return handshakeECH(ctx, conn, host)
 					}
 					return conn, nil
 				},
@@ -250,14 +247,17 @@ func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]b
 			return nil, 0, err
 		}
 		defer resp.Body.Close()
-		respBody, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return nil, 0, err
-		}
 		if resp.StatusCode != http.StatusOK {
 			return nil, 0, errors.New("query failed with response code:", resp.StatusCode)
 		}
-		dnsResolve = respBody
+		dnsResolve, err = io.ReadAll(io.LimitReader(resp.Body, dns.MaxMsgSize+1))
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(dnsResolve) > dns.MaxMsgSize {
+			counters.FramingError()
+			return nil, 0, ErrInvalidLen
+		}
 	} else if strings.HasPrefix(server, "udp://") { // for classic udp dns server
 		udpServerURL, err := url.Parse(server)
 		if err != nil {
@@ -288,18 +288,15 @@ func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]b
 		if err != nil {
 			return nil, 0, err
 		}
-		conn.Write(msg)
-		udpResponse := make([]byte, 512)
-		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		_, err = conn.Read(udpResponse)
+		dnsResolve, err = exchangeECHUDP(conn, msg)
 		if err != nil {
 			return nil, 0, err
 		}
-		dnsResolve = udpResponse
 	}
 	respMsg := new(dns.Msg)
 	err := respMsg.Unpack(dnsResolve)
 	if err != nil {
+		counters.FramingError()
 		return nil, 0, errors.New("failed to unpack dns response for ECH: ", err)
 	}
 	if len(respMsg.Answer) > 0 {
@@ -315,6 +312,26 @@ func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]b
 		}
 	}
 	return nil, 0, errors.New("no valid ECH config found in DNS response")
+}
+
+func handshakeECH(ctx context.Context, conn net.Conn, host string) (net.Conn, error) {
+	client := utls.UClient(conn, &utls.Config{ServerName: host}, utls.HelloChrome_Auto)
+	if err := client.HandshakeContext(ctx); err != nil {
+		counters.HandshakeError(err)
+		conn.Close()
+		return nil, err
+	}
+	return client, nil
+}
+
+func exchangeECHUDP(conn net.Conn, msg []byte) ([]byte, error) {
+	if _, err := conn.Write(msg); err != nil {
+		return nil, err
+	}
+	response := make([]byte, 512)
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	n, err := conn.Read(response)
+	return response[:n], err
 }
 
 var ErrInvalidLen = errors.New("goech: invalid length")

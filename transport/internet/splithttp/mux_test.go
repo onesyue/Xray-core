@@ -14,11 +14,11 @@ func (f *fakeRoundTripper) IsClosed() bool {
 }
 
 func TestMaxConnections(t *testing.T) {
-	xmuxConfig := XmuxConfig{
+	xmuxConfig := &XmuxConfig{
 		MaxConnections: &RangeConfig{From: 4, To: 4},
 	}
 
-	xmuxManager := NewXmuxManager(xmuxConfig, func() XmuxConn {
+	xmuxManager := NewXmuxManagerFromConfig(xmuxConfig, func() XmuxConn {
 		return &fakeRoundTripper{}
 	})
 
@@ -33,11 +33,11 @@ func TestMaxConnections(t *testing.T) {
 }
 
 func TestCMaxReuseTimes(t *testing.T) {
-	xmuxConfig := XmuxConfig{
+	xmuxConfig := &XmuxConfig{
 		CMaxReuseTimes: &RangeConfig{From: 2, To: 2},
 	}
 
-	xmuxManager := NewXmuxManager(xmuxConfig, func() XmuxConn {
+	xmuxManager := NewXmuxManagerFromConfig(xmuxConfig, func() XmuxConn {
 		return &fakeRoundTripper{}
 	})
 
@@ -52,11 +52,11 @@ func TestCMaxReuseTimes(t *testing.T) {
 }
 
 func TestMaxConcurrency(t *testing.T) {
-	xmuxConfig := XmuxConfig{
+	xmuxConfig := &XmuxConfig{
 		MaxConcurrency: &RangeConfig{From: 2, To: 2},
 	}
 
-	xmuxManager := NewXmuxManager(xmuxConfig, func() XmuxConn {
+	xmuxManager := NewXmuxManagerFromConfig(xmuxConfig, func() XmuxConn {
 		return &fakeRoundTripper{}
 	})
 
@@ -73,9 +73,9 @@ func TestMaxConcurrency(t *testing.T) {
 }
 
 func TestDefault(t *testing.T) {
-	xmuxConfig := XmuxConfig{}
+	xmuxConfig := &XmuxConfig{}
 
-	xmuxManager := NewXmuxManager(xmuxConfig, func() XmuxConn {
+	xmuxManager := NewXmuxManagerFromConfig(xmuxConfig, func() XmuxConn {
 		return &fakeRoundTripper{}
 	})
 
@@ -92,11 +92,11 @@ func TestDefault(t *testing.T) {
 }
 
 func TestGetExistingXmuxClient(t *testing.T) {
-	xmuxConfig := XmuxConfig{
+	xmuxConfig := &XmuxConfig{
 		MaxConnections: &RangeConfig{From: 2, To: 2},
 	}
 
-	xmuxManager := NewXmuxManager(xmuxConfig, func() XmuxConn {
+	xmuxManager := NewXmuxManagerFromConfig(xmuxConfig, func() XmuxConn {
 		return &fakeRoundTripper{}
 	})
 
@@ -108,5 +108,22 @@ func TestGetExistingXmuxClient(t *testing.T) {
 		if xmuxManager.GetExistingXmuxClient(context.Background()) != xmuxClient {
 			t.Error("did not reuse the existing client")
 		}
+	}
+}
+
+func TestXmuxConfigSnapshot(t *testing.T) {
+	newConn := func() XmuxConn { return &fakeRoundTripper{} }
+	requests := &RangeConfig{From: 3, To: 3}
+	pointer := NewXmuxManagerFromConfig(&XmuxConfig{HMaxRequestTimes: requests}, newConn)
+	legacy := NewXmuxManager(XmuxConfig{HMaxRequestTimes: requests}, newConn)
+	requests.From, requests.To = 9, 9
+	for _, manager := range []*XmuxManager{pointer, legacy} {
+		if manager.GetXmuxClient(context.Background()).LeftRequests.Load() != 3 {
+			t.Fatal("manager retained mutable config")
+		}
+	}
+	defaults := NewXmuxManagerFromConfig(nil, newConn)
+	if defaults.GetXmuxClient(context.Background()) != defaults.GetXmuxClient(context.Background()) {
+		t.Fatal("nil config changed defaults")
 	}
 }
