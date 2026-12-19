@@ -34,37 +34,44 @@ const (
 	EB
 )
 
-func (b ByteSize) String() string {
-	unit := ""
-	value := float64(0)
+// SizeParts describes the displayed value and whether it loses precision.
+type SizeParts struct {
+	Value   string
+	Unit    string
+	Rounded bool
+}
+
+// Parts splits the default display into its number and unit. Zero has no unit.
+func (b ByteSize) Parts() SizeParts {
+	unit, scale := "B", ByteSize(1)
 	switch {
 	case b == 0:
-		return "0"
-	case b < KB:
-		unit = "B"
-		value = float64(b)
-	case b < MB:
-		unit = "KB"
-		value = float64(b) / float64(KB)
-	case b < GB:
-		unit = "MB"
-		value = float64(b) / float64(MB)
-	case b < TB:
-		unit = "GB"
-		value = float64(b) / float64(GB)
-	case b < PB:
-		unit = "TB"
-		value = float64(b) / float64(TB)
-	case b < EB:
-		unit = "PB"
-		value = float64(b) / float64(PB)
-	default:
-		unit = "EB"
-		value = float64(b) / float64(EB)
+		return SizeParts{Value: "0"}
+	case b >= EB:
+		unit, scale = "EB", EB
+	case b >= PB:
+		unit, scale = "PB", PB
+	case b >= TB:
+		unit, scale = "TB", TB
+	case b >= GB:
+		unit, scale = "GB", GB
+	case b >= MB:
+		unit, scale = "MB", MB
+	case b >= KB:
+		unit, scale = "KB", KB
 	}
-	result := strconv.FormatFloat(value, 'f', 2, 64)
-	result = strings.TrimSuffix(result, ".0")
-	return result + unit
+	// For binary units, b/scale has at most two decimal places exactly
+	// when b is a multiple of scale/4 (100 = 4 * 25).
+	return SizeParts{
+		Value:   strconv.FormatFloat(float64(b)/float64(scale), 'f', 2, 64),
+		Unit:    unit,
+		Rounded: scale > 1 && b%(scale/4) != 0,
+	}
+}
+
+func (b ByteSize) String() string {
+	parts := b.Parts()
+	return parts.Value + parts.Unit
 }
 
 // Parse accepts a positive size and truncates fractional bytes. On error

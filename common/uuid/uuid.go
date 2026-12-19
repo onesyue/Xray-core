@@ -70,25 +70,62 @@ func ParseBytes(b []byte) (UUID, error) {
 	return uuid, nil
 }
 
-// ParseString converts a UUID in string form to object.
-func ParseString(str string) (UUID, error) {
-	var uuid UUID
+// StringFormat classifies a UUID input without retaining the supplied value.
+type StringFormat uint8
 
-	if len(str) > 0 && len(str) <= 30 {
-		h := sha1.New()
-		h.Write(uuid[:])
-		h.Write([]byte(str))
-		u := h.Sum(nil)[:16]
-		u[6] = (u[6] & 0x0f) | (5 << 4)
-		u[8] = (u[8]&(0xff>>2) | (0x02 << 6))
-		copy(uuid[:], u)
-		return uuid, nil
+const (
+	FormatInvalid   StringFormat = iota
+	FormatName                   // 1 to 30 bytes mapped to a version 5 UUID
+	FormatCompact                // 32 hexadecimal digits
+	FormatGrouped                // one to three separators at group boundaries
+	FormatCanonical              // 8-4-4-4-12 hexadecimal digits
+)
+
+func isName(s string) bool {
+	return len(s) > 0 && len(s) <= 30
+}
+
+// ValidateString reports the form accepted by ParseString. Callers that
+// require literal UUIDs can distinguish names without hashing them.
+func ValidateString(s string) (StringFormat, error) {
+	if isName(s) {
+		return FormatName, nil
 	}
+	if _, err := parseLiteral(s); err != nil {
+		return FormatInvalid, err
+	}
+	switch len(s) {
+	case 32:
+		return FormatCompact, nil
+	case 36:
+		return FormatCanonical, nil
+	default:
+		return FormatGrouped, nil
+	}
+}
 
+// ParseString parses a UUID literal or maps a 1 to 30 byte name to a UUID.
+func ParseString(str string) (UUID, error) {
+	if !isName(str) {
+		return parseLiteral(str)
+	}
+	var uuid UUID
+	h := sha1.New()
+	h.Write(uuid[:])
+	h.Write([]byte(str))
+	u := h.Sum(nil)[:16]
+	u[6] = (u[6] & 0x0f) | (5 << 4)
+	u[8] = (u[8]&(0xff>>2) | (0x02 << 6))
+	copy(uuid[:], u)
+	return uuid, nil
+}
+
+func parseLiteral(str string) (UUID, error) {
 	if len(str) < 32 || len(str) > 36 {
 		return UUID{}, ErrInvalidLength
 	}
 
+	var uuid UUID
 	text := []byte(str)
 	b := uuid.Bytes()
 	for i, byteGroup := range byteGroups {

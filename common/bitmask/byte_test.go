@@ -34,3 +34,20 @@ func TestBitmaskByte(t *testing.T) {
 		t.Fatal("expected ", b, " to not contain 2, but actually did")
 	}
 }
+
+func TestInspect(t *testing.T) {
+	t.Parallel()
+	for value := range 256 {
+		for request := range 256 {
+			b, mask := Byte(value), Byte(request)
+			got := b.Inspect(mask)
+			if got.Matched|got.Missing != mask || got.Matched|got.Extra != b ||
+				got.Missing&b != 0 || got.Extra&mask != 0 {
+				t.Fatalf("位掩码 %08b 与请求 %08b 的分解不一致", b, mask)
+			}
+			if b.Has(mask) != (got.Matched != 0) {
+				t.Fatalf("位掩码 %08b 与请求 %08b 的相交判断不一致", b, mask)
+			}
+		}
+	}
+}

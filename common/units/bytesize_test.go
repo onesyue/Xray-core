@@ -55,6 +55,29 @@ func TestByteSizes(t *testing.T) {
 	)
 }
 
+func TestByteSizeParts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size units.ByteSize
+		want units.SizeParts
+	}{
+		{"zero", 0, units.SizeParts{Value: "0"}},
+		{"bytes", 1023, units.SizeParts{Value: "1023.00", Unit: "B"}},
+		{"quarter", 1280, units.SizeParts{Value: "1.25", Unit: "KB"}},
+		{"rounded down", units.KB + 1, units.SizeParts{Value: "1.00", Unit: "KB", Rounded: true}},
+		{"rounded up", units.GB - 1, units.SizeParts{Value: "1024.00", Unit: "MB", Rounded: true}},
+		{"maximum", math.MaxUint64, units.SizeParts{Value: "16.00", Unit: "EB", Rounded: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := tc.size.Parts()
+			if got != tc.want || got.Value+got.Unit != tc.size.String() {
+				t.Fatalf("格式化结果为 %+v，期望 %+v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestParseByteSizeBoundaries(t *testing.T) {
 	for _, tc := range []struct {
 		name, input string

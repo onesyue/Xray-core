@@ -27,25 +27,56 @@ func TestParseBytes(t *testing.T) {
 
 func TestRejectMalformedUUID(t *testing.T) {
 	const compact = "2418d087648d499086e819dca1d006d3"
-	for _, tc := range []struct{ name, input string }{
-		{"empty", ""},
-		{"short", compact[:31]},
-		{"leading separator", "-" + compact},
-		{"trailing data", compact + "abcd"},
-		{"trailing separator", compact + "-"},
-		{"double separator", compact[:8] + "--" + compact[8:]},
-		{"truncated group", "2418d087-648d-4990-86e8-19dca1d006d"},
-		{"invalid last digit", compact[:31] + "!"},
-		{"too long", strings.Repeat("x", 37)},
+	for _, tc := range []struct {
+		name, input string
+		want        error
+	}{
+		{"empty", "", ErrInvalidLength},
+		{"short", compact[:31], ErrInvalidLength},
+		{"leading separator", "-" + compact, ErrInvalidFormat},
+		{"trailing data", compact + "abcd", ErrInvalidFormat},
+		{"trailing separator", compact + "-", ErrInvalidFormat},
+		{"double separator", compact[:8] + "--" + compact[8:], ErrInvalidFormat},
+		{"truncated group", "2418d087-648d-4990-86e8-19dca1d006d", ErrInvalidFormat},
+		{"invalid last digit", compact[:31] + "!", ErrInvalidHex},
+		{"too long", strings.Repeat("x", 37), ErrInvalidLength},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			id, err := ParseString(tc.input)
-			if err == nil || id != (UUID{}) {
+			if err != tc.want || id != (UUID{}) {
 				t.Fatal("畸形输入应返回错误和零值")
+			}
+			if format, diag := ValidateString(tc.input); format != FormatInvalid || diag != err {
+				t.Fatal("校验和解析应报告相同的错误")
 			}
 			if tc.input != "" && strings.Contains(err.Error(), tc.input) {
 				t.Fatal("错误信息包含原始输入")
+			}
+		})
+	}
+}
+
+func TestValidateString(t *testing.T) {
+	const canonical = "2418d087-648d-4990-86e8-19dca1d006d3"
+	for _, tc := range []struct {
+		name, input string
+		want        StringFormat
+	}{
+		{"short name", "a", FormatName},
+		{"30 byte name", strings.Repeat("名", 10), FormatName},
+		{"compact", strings.ReplaceAll(canonical, "-", ""), FormatCompact},
+		{"grouped", "2418d087-648d4990-86e819dca1d006d3", FormatGrouped},
+		{"canonical", strings.ToUpper(canonical), FormatCanonical},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if format, err := ValidateString(tc.input); err != nil || format != tc.want {
+				t.Fatal("UUID 格式识别错误")
+			}
+			id, err := ParseString(tc.input)
+			if err != nil || (tc.want != FormatName && id.String() != canonical) {
+				t.Fatal("解析结果与校验结果不一致")
 			}
 		})
 	}
