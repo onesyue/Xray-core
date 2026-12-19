@@ -20,10 +20,19 @@ type Loopback struct {
 }
 
 func (l *Loopback) Process(ctx context.Context, link *transport.Link, _ internet.Dialer) error {
+	if err := ctx.Err(); err != nil && !session.TimeoutOnlyFromContext(ctx) {
+		return err
+	}
 	outbounds := session.OutboundsFromContext(ctx)
-	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() {
+	if len(outbounds) == 0 {
 		return errors.New("target not specified.")
+	}
+	ob := outbounds[len(outbounds)-1]
+	if ob == nil || !ob.Target.IsValid() || ob.Target.Address == nil {
+		return errors.New("target not specified.")
+	}
+	if l.dispatcherInstance == nil {
+		return errors.New("missing loopback dispatcher")
 	}
 	ob.Name = "loopback"
 	destination := ob.Target
@@ -40,6 +49,7 @@ func (l *Loopback) Process(ctx context.Context, link *transport.Link, _ internet
 		// get a shallow copy to avoid modifying the inbound tag in upstream context
 		*inbound = *originInbound
 	}
+	// An empty configured tag intentionally clears the upstream tag on this copy.
 	inbound.Tag = l.inboundTag
 	ctx = session.ContextWithInbound(ctx, inbound)
 
@@ -51,15 +61,20 @@ func (l *Loopback) Process(ctx context.Context, link *transport.Link, _ internet
 }
 
 func (l *Loopback) init(config *Config, dispatcherInstance routing.Dispatcher) error {
-	l.dispatcherInstance = dispatcherInstance
-	l.inboundTag = config.InboundTag
+	if err := config.Validate(); err != nil {
+		return err
+	}
+	var request session.SniffingRequest
 	if config.Sniffing.GetEnabled() {
-		request, err := proxyman.BuildSniffingRequest(config.Sniffing)
+		var err error
+		request, err = proxyman.BuildSniffingRequest(config.Sniffing)
 		if err != nil {
 			return errors.New("failed to build loopback sniffing request").Base(err)
 		}
-		l.sniffingRequest = request
 	}
+	l.dispatcherInstance = dispatcherInstance
+	l.inboundTag = config.InboundTag
+	l.sniffingRequest = request
 	return nil
 }
 

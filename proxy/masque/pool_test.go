@@ -57,3 +57,10 @@ func TestAddressPoolRejects(t *testing.T) {
 		require.Error(t, err, s)
 	}
 }
+
+func TestInvalidAddressPool(t *testing.T) {
+	_, err := newAddressPool(netip.Prefix{})
+	require.Error(t, err)
+	_, ok := new(addressPool).allocate()
+	require.False(t, ok)
+}

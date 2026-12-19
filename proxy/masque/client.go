@@ -27,7 +27,6 @@ import (
 	"github.com/xtls/xray-core/transport/internet/masque"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
 const (
@@ -54,21 +53,29 @@ type Client struct {
 	tunnels   map[*tunnel]struct{}
 }
 
+func validServerAddress(address *net.IPOrDomain) bool {
+	switch a := address.GetAddress().(type) {
+	case *net.IPOrDomain_Ip:
+		return a != nil && (len(a.Ip) == 4 || len(a.Ip) == 16)
+	case *net.IPOrDomain_Domain:
+		return a != nil && a.Domain != ""
+	}
+	return false
+}
+
 func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
+	if config.GetServer() == nil {
+		return nil, errors.New("no target server found")
+	}
+	if !validServerAddress(config.Server.Address) {
+		return nil, errors.New("invalid target server address")
+	}
+	transportConfig, err := masqueTransportConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
 	v := core.MustFromContext(ctx)
 	p := v.GetFeature(policy.ManagerType()).(policy.Manager)
-
-	streamSettings := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
-	transportConfig, ok := streamSettings.ProtocolSettings.(*masque.Config)
-	if !ok {
-		return nil, errors.New("not masque transport")
-	}
-	if tls.ConfigFromStreamSettings(streamSettings) == nil {
-		return nil, errors.New(`MASQUE requires "security": "tls"`)
-	}
-	if config.Server == nil {
-		return nil, errors.New(`no target server found`)
-	}
 	server, err := protocol.NewServerSpecFromPB(config.Server)
 	if err != nil {
 		return nil, errors.New("failed to get server spec").Base(err)
@@ -104,8 +111,11 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 
 func (c *Client) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 {
+		return errors.New("target not specified")
+	}
 	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() {
+	if ob == nil || !ob.Target.IsValid() || ob.Target.Address == nil {
 		return errors.New("target not specified")
 	}
 	ob.Name = "masque"
@@ -219,6 +229,10 @@ func (c *Client) getTunnel(ctx context.Context, dialer internet.Dialer) (*splith
 	t := xmuxClient.XmuxConn.(*tunnel)
 	if c.ctx.Err() != nil {
 		return nil, nil, errors.New("closed")
+	}
+	// The shared dial may have outlived the flow that initiated it.
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
 	xmuxClient.AddRunning()
 	return xmuxClient, t, nil

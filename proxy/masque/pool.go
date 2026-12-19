@@ -19,7 +19,7 @@ type addressPool struct {
 
 func newAddressPool(address netip.Prefix) (*addressPool, error) {
 	server := address.Addr()
-	if server.Is4In6() || server.Zone() != "" {
+	if !address.IsValid() || server.Is4In6() || server.Zone() != "" {
 		return nil, errors.New("invalid address ", address)
 	}
 	prefix := address.Masked()
@@ -56,6 +56,9 @@ func lastAddr(prefix netip.Prefix) netip.Addr {
 func (p *addressPool) allocate() (netip.Addr, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.used == nil {
+		return netip.Addr{}, false
+	}
 	for addr := p.next; ; {
 		next := addr.Next()
 		if addr == p.last {

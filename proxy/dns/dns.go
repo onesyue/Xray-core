@@ -81,6 +81,12 @@ type Handler struct {
 }
 
 func (h *Handler) Init(config *Config, dnsClient dns.Client, policyManager policy.Manager) error {
+	if err := config.Validate(); err != nil {
+		return err
+	}
+	if dnsClient == nil || policyManager == nil {
+		return errors.New("missing DNS client or policy manager")
+	}
 	h.client = dnsClient
 	h.timeout = policyManager.ForLevel(config.UserLevel).Timeouts.ConnectionIdle
 
@@ -126,10 +132,19 @@ func parseQuery(b []byte) (id uint16, qType dnsmessage.Type, domain string, ok b
 		errors.LogInfoInner(context.Background(), err, "parser start")
 		return
 	}
+	if header.Response {
+		return
+	}
 	id = header.ID
 	q, err := parser.Question()
 	if err != nil {
 		errors.LogInfoInner(context.Background(), err, "question")
+		return
+	}
+	// Rules and local replies describe exactly one question. Check section
+	// boundaries without unpacking resource data (including EDNS options).
+	if parser.SkipQuestion() != dnsmessage.ErrSectionDone || parser.SkipAllAnswers() != nil ||
+		parser.SkipAllAuthorities() != nil || parser.SkipAllAdditionals() != nil {
 		return
 	}
 	qType = q.Type
@@ -154,8 +169,11 @@ func (h *Handler) applyRules(qType dnsmessage.Type, domain string) (RuleAction, 
 // Process implements proxy.Outbound.
 func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 {
+		return errors.New("invalid outbound")
+	}
 	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() {
+	if ob == nil || !ob.Target.IsValid() || ob.Target.Address == nil {
 		return errors.New("invalid outbound")
 	}
 	ob.Name = "dns"

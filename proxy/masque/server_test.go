@@ -131,6 +131,7 @@ func ipPacket(src, dst string) []byte {
 	if s.Is4() {
 		b := make([]byte, 20)
 		b[0] = 0x45
+		b[3] = byte(len(b))
 		b[8] = 64
 		copy(b[12:16], s.AsSlice())
 		copy(b[16:20], d.AsSlice())
@@ -312,6 +313,7 @@ func TestServerRemoveUserClosesTunnels(t *testing.T) {
 func TestPacketDestination(t *testing.T) {
 	v4 := make([]byte, 20)
 	v4[0] = 0x45
+	v4[3] = byte(len(v4))
 	copy(v4[16:20], []byte{192, 0, 2, 1})
 	addr, ok := packetDestination(v4)
 	require.True(t, ok)
@@ -382,4 +384,82 @@ func TestServerKeepsConnectionOpenWhenWriterCloses(t *testing.T) {
 	if got := conn.closed.Load(); got != 1 {
 		t.Fatalf("connection closed %d times, want 1", got)
 	}
+}
+
+func TestServerReleaseAfterReuse(t *testing.T) {
+	s, _ := newTestServer(t)
+	pool, err := newAddressPool(netip.MustParsePrefix("10.14.0.1/30"))
+	require.NoError(t, err)
+	s.pools = []*addressPool{pool}
+
+	old, _ := addTunnel(t, s)
+	s.release(old)
+	current, _ := addTunnel(t, s)
+	require.Equal(t, old.addrs, current.addrs)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() { s.release(old) })
+	}
+	wg.Wait()
+	require.Same(t, current, s.lookup(current.addrs[0]))
+	_, ok := pool.allocate()
+	require.False(t, ok, "stale release freed the new tunnel's lease")
+	require.False(t, s.register(old))
+	s.release(current)
+	addr, ok := pool.allocate()
+	require.True(t, ok)
+	require.Equal(t, current.addrs[0], addr)
+}
+
+func TestServerReleaseBeforeRegistration(t *testing.T) {
+	s, _ := newTestServer(t)
+	tunnel := newServerTunnel(newFakeTunnelConn(), &protocol.MemoryUser{})
+	for _, p := range s.pools {
+		addr, ok := p.allocate()
+		require.True(t, ok)
+		tunnel.addrs = append(tunnel.addrs, addr)
+	}
+	require.NoError(t, s.Close())
+	require.False(t, s.register(tunnel))
+	s.release(tunnel)
+	for _, p := range s.pools {
+		require.Empty(t, p.used)
+	}
+}
+
+func TestMasqueNilConfigs(t *testing.T) {
+	_, err := NewClient(t.Context(), nil)
+	require.Error(t, err)
+	_, err = NewServer(t.Context(), nil)
+	require.Error(t, err)
+}
+
+func TestPacketDestinationLengths(t *testing.T) {
+	v4 := ipPacket("192.0.2.1", "192.0.2.2")
+	v6 := ipPacket("2001:db8::1", "2001:db8::2")
+	for _, tc := range []struct {
+		name   string
+		packet []byte
+		index  int
+		value  byte
+	}{
+		{"short IPv4 header", v4, 0, 0x44},
+		{"missing IPv4 options", v4, 0, 0x46},
+		{"short IPv4 length", v4, 3, 19},
+		{"truncated IPv4 payload", v4, 3, 21},
+		{"truncated IPv6 payload", v6, 5, 1},
+		{"IPv6 length mismatch", append(v6, 1), 5, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			packet := bytes.Clone(tc.packet)
+			packet[tc.index] = tc.value
+			addr, ok := packetDestination(packet)
+			require.False(t, ok)
+			require.False(t, addr.IsValid())
+		})
+	}
+	withOptions := append(v4, 0, 0, 0, 0)
+	withOptions[0], withOptions[3] = 0x46, 24
+	_, ok := packetDestination(withOptions)
+	require.True(t, ok)
 }

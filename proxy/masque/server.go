@@ -2,6 +2,7 @@ package masque
 
 import (
 	"context"
+	"encoding/binary"
 	go_errors "errors"
 	"io"
 	stdnet "net"
@@ -56,12 +57,13 @@ type Server struct {
 }
 
 type serverTunnel struct {
-	conn   stat.Connection
-	ipConn *connectip.Conn
-	user   *protocol.MemoryUser
-	addrs  []netip.Addr
-	queue  chan *buf.Buffer
-	done   chan struct{}
+	conn     stat.Connection
+	ipConn   *connectip.Conn
+	user     *protocol.MemoryUser
+	addrs    []netip.Addr
+	released bool // guarded by Server.mu, including before registration
+	queue    chan *buf.Buffer
+	done     chan struct{}
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
@@ -120,16 +122,29 @@ func (t *serverTunnel) close() {
 	}
 }
 
-func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
-	v := core.MustFromContext(ctx)
-
-	streamSettings := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
-	if _, ok := streamSettings.ProtocolSettings.(*masque.Config); !ok {
+func masqueTransportConfig(ctx context.Context) (*masque.Config, error) {
+	streamSettings, _ := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
+	if streamSettings == nil {
+		return nil, errors.New("missing MASQUE stream settings")
+	}
+	config, _ := streamSettings.ProtocolSettings.(*masque.Config)
+	if config == nil {
 		return nil, errors.New("not masque transport")
 	}
 	if tls.ConfigFromStreamSettings(streamSettings) == nil {
 		return nil, errors.New(`MASQUE requires "security": "tls"`)
 	}
+	return config, nil
+}
+
+func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
+	if config == nil {
+		return nil, errors.New("missing MASQUE server config")
+	}
+	if _, err := masqueTransportConfig(ctx); err != nil {
+		return nil, err
+	}
+	v := core.MustFromContext(ctx)
 
 	users := newValidator()
 	for _, user := range config.Users {
@@ -373,7 +388,7 @@ func serveAddressRequests(t *serverTunnel) {
 func (s *Server) register(t *serverTunnel) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed || t.released {
 		return false
 	}
 	for _, addr := range t.addrs {
@@ -384,6 +399,13 @@ func (s *Server) register(t *serverTunnel) bool {
 
 func (s *Server) release(t *serverTunnel) {
 	s.mu.Lock()
+	// A failed Accept also owns leases. Release them once, even when there
+	// is no routing entry, so a late cleanup cannot free a reused address.
+	if t.released {
+		s.mu.Unlock()
+		return
+	}
+	t.released = true
 	for _, addr := range t.addrs {
 		if s.tunnels[addr] == t {
 			delete(s.tunnels, addr)
@@ -488,11 +510,12 @@ func packetDestination(packet []byte) (netip.Addr, bool) {
 	}
 	switch packet[0] >> 4 {
 	case 4:
-		if len(packet) >= 20 {
+		headerLen := int(packet[0]&0x0f) * 4
+		if headerLen >= 20 && headerLen <= len(packet) && int(binary.BigEndian.Uint16(packet[2:4])) == len(packet) {
 			return netip.AddrFrom4([4]byte(packet[16:20])), true
 		}
 	case 6:
-		if len(packet) >= 40 {
+		if len(packet) >= 40 && int(binary.BigEndian.Uint16(packet[4:6])) == len(packet)-40 {
 			return netip.AddrFrom16([16]byte(packet[24:40])), true
 		}
 	}

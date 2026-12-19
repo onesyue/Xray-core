@@ -6,8 +6,29 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 )
+
+func TestClientConfigAddress(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		addr *net.IPOrDomain
+	}{
+		{"nil address", nil},
+		{"unset address", &net.IPOrDomain{}},
+		{"typed nil", &net.IPOrDomain{Address: (*net.IPOrDomain_Domain)(nil)}},
+		{"short IP", &net.IPOrDomain{Address: &net.IPOrDomain_Ip{Ip: []byte{1}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := &ClientConfig{Server: &protocol.ServerEndpoint{Address: tc.addr}}
+			_, err := NewClient(t.Context(), config)
+			require.ErrorContains(t, err, "invalid target server address")
+		})
+	}
+}
 
 func newTestClient(newConn func(c *Client) splithttp.XmuxConn) *Client {
 	c := &Client{ctx: context.Background()}
@@ -50,5 +71,23 @@ func TestGetTunnelFailsWithoutTunnels(t *testing.T) {
 		if _, _, err := c.getTunnel(context.Background(), nil); err != refused {
 			t.Fatalf("flow %d: got %v instead of %v", i, err, refused)
 		}
+	}
+}
+
+func TestGetTunnelCanceledDuringDial(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	healthy := &tunnel{done: make(chan struct{})}
+	c := newTestClient(func(*Client) splithttp.XmuxConn {
+		cancel()
+		return healthy
+	})
+	client, got, err := c.getTunnel(ctx, nil)
+	if !errors.Is(err, context.Canceled) || client != nil || got != nil {
+		t.Fatalf("getTunnel = (%p, %p, %v), want (nil, nil, canceled)", client, got, err)
+	}
+	shared := c.xmux.GetExistingXmuxClient(t.Context())
+	if shared == nil || shared.XmuxConn != healthy || shared.Running.Load() != 0 {
+		t.Fatal("canceled flow should leave the shared tunnel idle and reusable")
 	}
 }
