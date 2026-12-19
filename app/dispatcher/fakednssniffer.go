@@ -16,7 +16,11 @@ import (
 func newFakeDNSSniffer(ctx context.Context) (protocolSnifferWithMetadata, error) {
 	var fakeDNSEngine dns.FakeDNSEngine
 	{
-		fakeDNSEngineFeat := core.MustFromContext(ctx).GetFeature((*dns.FakeDNSEngine)(nil))
+		instance := core.FromContext(ctx)
+		if instance == nil {
+			return protocolSnifferWithMetadata{}, common.ErrNoClue
+		}
+		fakeDNSEngineFeat := instance.GetFeature((*dns.FakeDNSEngine)(nil))
 		if fakeDNSEngineFeat != nil {
 			fakeDNSEngine = fakeDNSEngineFeat.(dns.FakeDNSEngine)
 		}
@@ -28,7 +32,13 @@ func newFakeDNSSniffer(ctx context.Context) (protocolSnifferWithMetadata, error)
 	}
 	return protocolSnifferWithMetadata{protocolSniffer: func(ctx context.Context, bytes []byte) (SniffResult, error) {
 		outbounds := session.OutboundsFromContext(ctx)
+		if len(outbounds) == 0 {
+			return nil, common.ErrNoClue
+		}
 		ob := outbounds[len(outbounds)-1]
+		if ob == nil || ob.Target.Address == nil {
+			return nil, common.ErrNoClue
+		}
 		if ob.Target.Network == net.Network_TCP || ob.Target.Network == net.Network_UDP {
 			domainFromFakeDNS := fakeDNSEngine.GetDomainFromFakeDNS(ob.Target.Address)
 			if domainFromFakeDNS != "" {

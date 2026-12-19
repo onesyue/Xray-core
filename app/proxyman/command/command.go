@@ -71,6 +71,9 @@ type handlerServer struct {
 }
 
 func (s *handlerServer) AddInbound(ctx context.Context, request *AddInboundRequest) (*AddInboundResponse, error) {
+	if request.GetInbound() == nil {
+		return nil, errors.New("缺少入站配置")
+	}
 	if err := core.AddInboundHandler(s.s, request.Inbound); err != nil {
 		return nil, err
 	}
@@ -83,6 +86,9 @@ func (s *handlerServer) RemoveInbound(ctx context.Context, request *RemoveInboun
 }
 
 func (s *handlerServer) AlterInbound(ctx context.Context, request *AlterInboundRequest) (*AlterInboundResponse, error) {
+	if request.GetOperation() == nil {
+		return nil, errors.New("缺少变更操作")
+	}
 	rawOperation, err := request.Operation.GetInstance()
 	if err != nil {
 		return nil, errors.New("unknown operation").Base(err)
@@ -163,6 +169,9 @@ func (s *handlerServer) GetInboundUsersCount(ctx context.Context, request *GetIn
 }
 
 func (s *handlerServer) AddOutbound(ctx context.Context, request *AddOutboundRequest) (*AddOutboundResponse, error) {
+	if request.GetOutbound() == nil {
+		return nil, errors.New("缺少出站配置")
+	}
 	if err := core.AddOutboundHandler(s.s, request.Outbound); err != nil {
 		return nil, err
 	}
@@ -174,6 +183,9 @@ func (s *handlerServer) RemoveOutbound(ctx context.Context, request *RemoveOutbo
 }
 
 func (s *handlerServer) AlterOutbound(ctx context.Context, request *AlterOutboundRequest) (*AlterOutboundResponse, error) {
+	if request.GetOperation() == nil {
+		return nil, errors.New("缺少变更操作")
+	}
 	rawOperation, err := request.Operation.GetInstance()
 	if err != nil {
 		return nil, errors.New("unknown operation").Base(err)
@@ -184,6 +196,9 @@ func (s *handlerServer) AlterOutbound(ctx context.Context, request *AlterOutboun
 	}
 
 	handler := s.ohm.GetHandler(request.Tag)
+	if handler == nil {
+		return nil, errors.New("未找到出站处理器")
+	}
 	return &AlterOutboundResponse{}, operation.ApplyOutbound(ctx, handler)
 }
 

@@ -16,6 +16,9 @@ import (
 
 // Manager manages all inbound handlers.
 type Manager struct {
+	// lifecycle serializes writers. Take access as well when publishing
+	// changes, but leave lookups available to handler callbacks.
+	lifecycle        sync.Mutex
 	access           sync.RWMutex
 	untaggedHandlers []inbound.Handler
 	taggedHandlers   map[string]inbound.Handler
@@ -39,8 +42,11 @@ func (*Manager) Type() interface{} {
 
 // AddHandler implements inbound.Manager.
 func (m *Manager) AddHandler(ctx context.Context, handler inbound.Handler) error {
-	m.access.Lock()
-	defer m.access.Unlock()
+	if handler == nil {
+		return errors.New("处理器不能为空")
+	}
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
 
 	tag := handler.Tag()
 	if len(tag) > 0 {
@@ -50,15 +56,23 @@ func (m *Manager) AddHandler(ctx context.Context, handler inbound.Handler) error
 		if _, found := m.retiredHandlers[tag]; found {
 			return errors.New("retired tag found: " + tag)
 		}
+	}
+	if m.running {
+		if err := handler.Start(); err != nil {
+			if closeErr := handler.Close(); closeErr != nil {
+				errors.LogWarningInner(ctx, closeErr, "清理启动失败的处理器时出错")
+			}
+			return err
+		}
+	}
+
+	m.access.Lock()
+	defer m.access.Unlock()
+	if tag != "" {
 		m.taggedHandlers[tag] = handler
 	} else {
 		m.untaggedHandlers = append(m.untaggedHandlers, handler)
 	}
-
-	if m.running {
-		return handler.Start()
-	}
-
 	return nil
 }
 
@@ -80,25 +94,25 @@ func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
 		return common.ErrNoClue
 	}
 
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
+
+	handler := m.taggedHandlers[tag]
+	if handler == nil {
+		handler = m.retiredHandlers[tag]
+	}
+	if handler == nil {
+		return common.ErrNoClue
+	}
 	m.access.Lock()
-	defer m.access.Unlock()
+	delete(m.taggedHandlers, tag)
+	delete(m.retiredHandlers, tag)
+	m.access.Unlock()
 
-	if handler, found := m.taggedHandlers[tag]; found {
-		if err := handler.Close(); err != nil {
-			errors.LogWarningInner(ctx, err, "failed to close handler ", tag)
-		}
-		delete(m.taggedHandlers, tag)
-		return nil
+	if err := handler.Close(); err != nil {
+		errors.LogWarningInner(ctx, err, "failed to close handler ", tag)
 	}
-	if handler, found := m.retiredHandlers[tag]; found {
-		if err := handler.Close(); err != nil {
-			errors.LogWarningInner(ctx, err, "failed to close retired handler ", tag)
-		}
-		delete(m.retiredHandlers, tag)
-		return nil
-	}
-
-	return common.ErrNoClue
+	return nil
 }
 
 // StopAccepting removes a tagged handler from lookup and closes only its
@@ -109,8 +123,8 @@ func (m *Manager) StopAccepting(ctx context.Context, tag string) error {
 		return common.ErrNoClue
 	}
 
-	m.access.Lock()
-	defer m.access.Unlock()
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
 	if _, found := m.retiredHandlers[tag]; found {
 		return nil
 	}
@@ -125,6 +139,8 @@ func (m *Manager) StopAccepting(ctx context.Context, tag string) error {
 	if err := draining.StopAccepting(); err != nil {
 		return errors.New("failed to stop accepting on handler ", tag).Base(err)
 	}
+	m.access.Lock()
+	defer m.access.Unlock()
 	delete(m.taggedHandlers, tag)
 	if m.retiredHandlers == nil {
 		m.retiredHandlers = make(map[string]inbound.Handler)
@@ -150,10 +166,8 @@ func (m *Manager) ListHandlers(ctx context.Context) []inbound.Handler {
 
 // Start implements common.Runnable.
 func (m *Manager) Start() error {
-	m.access.Lock()
-	defer m.access.Unlock()
-
-	m.running = true
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
 
 	for _, handler := range m.taggedHandlers {
 		if err := handler.Start(); err != nil {
@@ -166,28 +180,35 @@ func (m *Manager) Start() error {
 			return err
 		}
 	}
+	m.running = true
 	return nil
 }
 
 // Close implements common.Closable.
 func (m *Manager) Close() error {
-	m.access.Lock()
-	defer m.access.Unlock()
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
 
 	m.running = false
+	m.access.Lock()
+	tagged, retired, untagged := m.taggedHandlers, m.retiredHandlers, m.untaggedHandlers
+	m.taggedHandlers = make(map[string]inbound.Handler)
+	m.retiredHandlers = make(map[string]inbound.Handler)
+	m.untaggedHandlers = nil
+	m.access.Unlock()
 
 	var errs []interface{}
-	for _, handler := range m.taggedHandlers {
+	for _, handler := range tagged {
 		if err := handler.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	for _, handler := range m.untaggedHandlers {
+	for _, handler := range untagged {
 		if err := handler.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	for _, handler := range m.retiredHandlers {
+	for _, handler := range retired {
 		if err := handler.Close(); err != nil {
 			errs = append(errs, err)
 		}
@@ -202,6 +223,9 @@ func (m *Manager) Close() error {
 
 // NewHandler creates a new inbound.Handler based on the given config.
 func NewHandler(ctx context.Context, config *core.InboundHandlerConfig) (inbound.Handler, error) {
+	if config == nil || config.ReceiverSettings == nil || config.ProxySettings == nil {
+		return nil, errors.New("入站配置缺少接收或代理设置")
+	}
 	rawReceiverSettings, err := config.ReceiverSettings.GetInstance()
 	if err != nil {
 		return nil, err

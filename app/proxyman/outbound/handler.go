@@ -69,6 +69,9 @@ type Handler struct {
 
 // NewHandler creates a new Handler based on the given configuration.
 func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbound.Handler, error) {
+	if config.GetProxySettings() == nil {
+		return nil, errors.New("缺少出站代理设置")
+	}
 	v := core.MustFromContext(ctx)
 	uplinkCounter, downlinkCounter := getStatCounter(v, config.Tag)
 	h := &Handler{
@@ -84,6 +87,9 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 		}
 		switch s := senderSettings.(type) {
 		case *proxyman.SenderConfig:
+			if err := validateGateway(s); err != nil {
+				return nil, err
+			}
 			h.senderSettings = s
 			mss, err := internet.ToMemoryStreamConfig(s.StreamSettings)
 			if err != nil {
@@ -177,6 +183,12 @@ func (h *Handler) Tag() string {
 // Dispatch implements proxy.Outbound.Dispatch.
 func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 || outbounds[len(outbounds)-1] == nil || outbounds[len(outbounds)-1].Target.Address == nil {
+		session.SubmitOutboundErrorToOriginator(ctx, errors.New("缺少出站会话或目标地址"))
+		common.Interrupt(link.Writer)
+		common.Interrupt(link.Reader)
+		return
+	}
 	ob := outbounds[len(outbounds)-1]
 	content := session.ContentFromContext(ctx)
 	if h.senderSettings != nil && h.senderSettings.TargetStrategy.HasStrategy() && ob.Target.Address.Family().IsDomain() && (content == nil || !content.SkipDNSResolve) {
@@ -268,6 +280,9 @@ func (h *Handler) DestIpAddress() net.IP {
 func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
 	if h.senderSettings != nil && h.senderSettings.Via != nil {
 		outbounds := session.OutboundsFromContext(ctx)
+		if len(outbounds) == 0 || outbounds[len(outbounds)-1] == nil {
+			return nil, errors.New("缺少出站网关会话")
+		}
 		ob := outbounds[len(outbounds)-1]
 		h.SetOutboundGateway(ctx, ob)
 	}
@@ -288,14 +303,14 @@ func (h *Handler) SetOutboundGateway(ctx context.Context, ob *session.Outbound) 
 			ob.Gateway = ParseRandomIP(addr, h.senderSettings.ViaCidr)
 		case domain == "origin":
 			if inbound := session.InboundFromContext(ctx); inbound != nil {
-				if inbound.Local.IsValid() && inbound.Local.Address.Family().IsIP() {
+				if inbound.Local.IsValid() && inbound.Local.Address != nil && inbound.Local.Address.Family().IsIP() {
 					ob.Gateway = inbound.Local.Address
 					errors.LogDebug(ctx, "use inbound local ip as sendthrough: ", inbound.Local.Address.String())
 				}
 			}
 		case domain == "srcip":
 			if inbound := session.InboundFromContext(ctx); inbound != nil {
-				if inbound.Source.IsValid() && inbound.Source.Address.Family().IsIP() {
+				if inbound.Source.IsValid() && inbound.Source.Address != nil && inbound.Source.Address.Family().IsIP() {
 					ob.Gateway = inbound.Source.Address
 					errors.LogDebug(ctx, "use inbound source ip as sendthrough: ", inbound.Source.Address.String())
 				}
@@ -344,8 +359,35 @@ func (h *Handler) ProxySettings() *serial.TypedMessage {
 	return serial.ToTypedMessage(h.proxyConfig)
 }
 
+// Reject malformed gateways before publishing the handler. An invalid
+// prefix must never silently select the system default gateway.
+func validateGateway(s *proxyman.SenderConfig) error {
+	if s.Via == nil && s.ViaCidr == "" {
+		return nil
+	}
+	if s.Via.GetDomain() != "" && s.ViaCidr == "" {
+		return nil
+	}
+	ip := net.IP(s.Via.GetIp())
+	if ip.To16() == nil {
+		return errors.New("出站网关地址无效")
+	}
+	if s.ViaCidr != "" {
+		if _, _, err := net.ParseCIDR(ip.String() + "/" + s.ViaCidr); err != nil {
+			return errors.New("出站网关前缀无效")
+		}
+	}
+	return nil
+}
+
 func ParseRandomIP(addr net.Address, prefix string) net.Address {
-	_, ipnet, _ := net.ParseCIDR(addr.IP().String() + "/" + prefix)
+	if addr == nil || !addr.Family().IsIP() {
+		return nil
+	}
+	_, ipnet, err := net.ParseCIDR(addr.IP().String() + "/" + prefix)
+	if err != nil {
+		return nil
+	}
 
 	ones, bits := ipnet.Mask.Size()
 	subnetSize := new(big.Int).Lsh(big.NewInt(1), uint(bits-ones))

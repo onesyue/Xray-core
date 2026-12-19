@@ -50,7 +50,6 @@ func (p *Policy) overrideWith(another *Policy) {
 		p.Timeout.overrideWith(another.Timeout)
 	}
 	if another.Stats != nil && p.Stats == nil {
-		p.Stats = &Policy_Stats{}
 		p.Stats = another.Stats
 	}
 	if another.Buffer != nil {
@@ -83,12 +82,13 @@ func (p *Policy) ToCorePolicy() policy.Session {
 
 // ToCorePolicy converts this SystemPolicy to policy.System.
 func (p *SystemPolicy) ToCorePolicy() policy.System {
+	stats := p.GetStats()
 	return policy.System{
 		Stats: policy.SystemStats{
-			InboundUplink:    p.Stats.InboundUplink,
-			InboundDownlink:  p.Stats.InboundDownlink,
-			OutboundUplink:   p.Stats.OutboundUplink,
-			OutboundDownlink: p.Stats.OutboundDownlink,
+			InboundUplink:    stats.GetInboundUplink(),
+			InboundDownlink:  stats.GetInboundDownlink(),
+			OutboundUplink:   stats.GetOutboundUplink(),
+			OutboundDownlink: stats.GetOutboundDownlink(),
 		},
 	}
 }

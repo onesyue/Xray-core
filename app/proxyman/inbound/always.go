@@ -53,6 +53,17 @@ type AlwaysOnInboundHandler struct {
 }
 
 func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *proxyman.ReceiverConfig, proxyConfig interface{}) (*AlwaysOnInboundHandler, error) {
+	if receiverConfig == nil {
+		return nil, errors.New("缺少入站接收设置")
+	}
+	if listen := receiverConfig.Listen; listen != nil && listen.GetDomain() == "" && net.IP(listen.GetIp()).To16() == nil {
+		return nil, errors.New("入站监听地址无效")
+	}
+	for _, pr := range receiverConfig.PortList.GetRange() {
+		if pr == nil || pr.From > pr.To || pr.To > 65535 {
+			return nil, errors.New("入站端口范围无效")
+		}
+	}
 	sniffingRequest, err := proxyman.BuildSniffingRequest(receiverConfig.SniffingSettings)
 	if err != nil {
 		return nil, err
@@ -201,9 +212,11 @@ func (h *AlwaysOnInboundHandler) StopAccepting() error {
 
 // Close implements common.Closable.
 func (h *AlwaysOnInboundHandler) Close() error {
+	// Workers share one protocol instance. Stop every worker before
+	// closing the shared proxy exactly once, including startup rollback.
 	var errs []error
 	for _, worker := range h.workers {
-		errs = append(errs, worker.Close())
+		errs = append(errs, worker.closeWorker())
 	}
 	errs = append(errs, h.mux.Close())
 	errs = append(errs, common.Close(h.proxy))

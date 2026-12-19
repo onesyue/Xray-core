@@ -43,3 +43,62 @@ func TestPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotDetached(t *testing.T) {
+	cfg := &Config{
+		Level: map[uint32]*Policy{
+			1: nil,
+			2: {
+				Timeout: &Policy_Timeout{Handshake: &Second{}},
+				Stats:   &Policy_Stats{UserOnline: true},
+				Buffer:  &Policy_Buffer{Connection: -1},
+			},
+		},
+		System: &SystemPolicy{Stats: &SystemPolicy_Stats{OutboundDownlink: true}},
+	}
+	m, err := New(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := policy.SessionDefault()
+	want.Timeouts.Handshake = 0
+	want.Stats.UserOnline = true
+	want.Buffer.PerConnection = -1
+	cfg.Level[2].Stats.UserOnline = false
+	cfg.System.Stats.OutboundDownlink = false
+
+	s := m.Snapshot()
+	if s.Levels[2] != want || !s.System.Stats.OutboundDownlink {
+		t.Fatal("configuration mutations affected the effective policy")
+	}
+	if s.Default != m.ForLevel(3) || s.Levels[1] != s.Default || len(s.Levels) != 2 {
+		t.Fatal("unexpected fallback or configured levels")
+	}
+	delete(s.Levels, 2)
+	s.System.Stats.OutboundDownlink = false
+	if m.ForLevel(2) != want || !m.ForSystem().Stats.OutboundDownlink {
+		t.Fatal("snapshot mutations affected the manager")
+	}
+	for range 4 {
+		t.Run("concurrent", func(t *testing.T) {
+			t.Parallel()
+			view := m.Snapshot()
+			if view.Levels[2] != want || view.System != m.ForSystem() {
+				t.Fatal("inconsistent snapshot")
+			}
+			delete(view.Levels, 2)
+		})
+	}
+}
+
+func TestPolicyWithoutSystemStats(t *testing.T) {
+	for _, cfg := range []*Config{nil, {}, {System: &SystemPolicy{}}} {
+		m, err := New(context.Background(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.ForSystem() != (policy.System{}) || m.ForLevel(0) != policy.SessionDefault() {
+			t.Fatal("missing values must preserve defaults")
+		}
+	}
+}
