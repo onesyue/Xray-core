@@ -26,5 +26,7 @@ func (al *AverageLatency) Update(newValue uint64) {
 }
 
 func (al *AverageLatency) Value() uint64 {
+	al.access.Lock()
+	defer al.access.Unlock()
 	return al.value
 }

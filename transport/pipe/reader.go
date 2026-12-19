@@ -26,9 +26,19 @@ func (r *Reader) Interrupt() {
 	r.pipe.Interrupt()
 }
 
-// ReturnAnError makes ReadMultiBuffer return an error, only once.
+// ReturnAnError queues a one-shot read error. Shutdown unblocks a waiting sender.
 func (r *Reader) ReturnAnError(err error) {
-	r.pipe.errChan <- err
+	// Preserve Recover even after shutdown when the queue has space.
+	select {
+	case r.pipe.errChan <- err:
+		return
+	default:
+	}
+
+	select {
+	case r.pipe.errChan <- err:
+	case <-r.pipe.done.Wait():
+	}
 }
 
 // Recover catches an error set by ReturnAnError, if exists.
