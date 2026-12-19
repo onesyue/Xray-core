@@ -1,7 +1,9 @@
 package conf_test
 
 import (
+	"bytes"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,99 @@ import (
 
 	"google.golang.org/protobuf/proto"
 )
+
+func TestRouterDiagnostics(t *testing.T) {
+	for _, c := range []*Config{nil, {}, {RouterConfig: &RouterConfig{}, Policy: &PolicyConfig{}}} {
+		if !reflect.DeepEqual(c.RoutingDiagnostics(), RoutingDiagnostics{}) {
+			t.Fatal("空配置应返回空摘要")
+		}
+	}
+	var c Config
+	if err := json.Unmarshal([]byte(`{
+		"routing": {
+			"rules": [{"domain":["ext:missing.dat:example"],"balancerTag":"a"}],
+			"balancers": [{"tag":"a","selector":["node"],"strategy":{"type":"RoundRobin"}}]
+		},
+		"policy": {"levels":{"0":{},"7":{"connIdle":0}},"system":{}},
+		"observatory": {"subjectSelector":["node"]},
+		"burstObservatory": {"subjectSelector":["a","b"],"pingConfig":{}}
+	}`), &c); err != nil {
+		t.Fatal(err)
+	}
+	want := RoutingDiagnostics{
+		RuleCount: 1, BalancerCount: 1, PolicyLevelCount: 2, HasSystemPolicy: true,
+		ObservatoryCount: 2, ObservatorySelectorCount: 3,
+	}
+	before, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("并发读取", func(t *testing.T) {
+		for range 8 {
+			t.Run("只读摘要", func(t *testing.T) {
+				t.Parallel()
+				if !reflect.DeepEqual(c.RoutingDiagnostics(), want) {
+					t.Error("计数错误或有效配置产生了告警")
+				}
+			})
+		}
+	})
+	after, err := json.Marshal(c)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("诊断改写了输入配置")
+	}
+}
+
+func TestRouterDiagnosticsWarnings(t *testing.T) {
+	var c Config
+	if err := json.Unmarshal([]byte(`{
+		"routing": {
+			"script":"SENSITIVE-script",
+			"balancers":[null,{"tag":"b","selector":["SENSITIVE-selector"]},
+				{"tag":"b","selector":["a"]},
+				{"tag":"c","selector":["a"],"strategy":{"type":"SENSITIVE-strategy"}}],
+			"rules":[null,{"outboundTag":"d","domain":{"token":"SENSITIVE-invalid"}},
+				{"ruleTag":"SENSITIVE-rule","port":80,"balancerTag":"SENSITIVE-missing"},
+				{"ruleTag":"SENSITIVE-rule","user":["SENSITIVE-user"],"balancerTag":"b","outboundTag":"SENSITIVE-out",
+				 "webhook":{"url":"https://example.org/SENSITIVE-path","headers":{"Authorization":"Bearer SENSITIVE-token"}}}]
+		},
+		"policy":{"levels":{"0":null,"2":{},"5":null}},
+		"observatory":{"probeURL":"https://example.org/?key=SENSITIVE-probe","probeInterval":"-1s"},
+		"burstObservatory":{"pingConfig":{"destination":"SENSITIVE-dest","timeout":"-1ns","interval":"-1s"}}
+	}`), &c); err != nil {
+		t.Fatal(err)
+	}
+	got := c.RoutingDiagnostics()
+	if got.RuleCount != 4 || got.BalancerCount != 4 || got.PolicyLevelCount != 3 || got.ObservatoryCount != 2 {
+		t.Fatal("计数应包含所有声明的条目")
+	}
+	data, err := json.Marshal(got)
+	if err != nil || bytes.Contains(data, []byte("SENSITIVE")) {
+		t.Fatal("诊断摘要序列化失败或包含配置原文")
+	}
+	paths := []string{
+		"routing.script", "routing.balancers[0]", "routing.balancers[2].tag", "routing.balancers[3]",
+		"routing.rules[0]", "routing.rules[1]", "routing.rules[2].balancerTag",
+		"routing.rules[3].ruleTag", "routing.rules[3].balancerTag", "policy.levels",
+		"observatory.probeInterval", "burstObservatory.pingConfig.timeout", "burstObservatory.pingConfig.interval",
+	}
+	if len(got.Warnings) != len(paths) {
+		t.Fatalf("期望 %d 条告警，实际 %d 条", len(paths), len(got.Warnings))
+	}
+	for i, path := range paths {
+		if got.Warnings[i].Path != path || got.Warnings[i].Message == "" {
+			t.Errorf("第 %d 条告警路径或提示有误", i+1)
+		}
+	}
+	got.Warnings[0].Message = ""
+	if c.RoutingDiagnostics().Warnings[0].Message == "" {
+		t.Fatal("不同调用不应共享告警内容")
+	}
+	c = Config{BurstObservatory: &BurstObservatoryConfig{}}
+	if d := c.RoutingDiagnostics(); len(d.Warnings) != 1 || d.Warnings[0].Path != "burstObservatory.pingConfig" {
+		t.Fatal("缺少探测配置时应给出对应告警")
+	}
+}
 
 func TestRouterConfig(t *testing.T) {
 	createParser := func() func(string) (proto.Message, error) {

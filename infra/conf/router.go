@@ -2,6 +2,7 @@ package conf
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"regexp"
 	"strings"
@@ -81,6 +82,117 @@ type RouterConfig struct {
 	Script         string            `json:"script"`
 }
 
+// RoutingDiagnostics 统计声明的条目（包括无效项）。普通观测和突发观测各算一项。
+type RoutingDiagnostics struct {
+	RuleCount                int             `json:"ruleCount"`
+	BalancerCount            int             `json:"balancerCount"`
+	PolicyLevelCount         int             `json:"policyLevelCount"`
+	HasSystemPolicy          bool            `json:"hasSystemPolicy"`
+	ObservatoryCount         int             `json:"observatoryCount"`
+	ObservatorySelectorCount int             `json:"observatorySelectorCount"`
+	Warnings                 []ConfigWarning `json:"warnings,omitempty"`
+}
+
+// ConfigWarning 仅包含固定字段路径、数组下标和预设提示，不包含配置值或底层错误。
+type ConfigWarning struct {
+	Path    string `json:"path"`
+	Message string `json:"message"`
+}
+
+func (d *RoutingDiagnostics) warn(path, message string) {
+	d.Warnings = append(d.Warnings, ConfigWarning{Path: path, Message: message})
+}
+
+// RoutingDiagnostics 只读检查路由、策略和观测配置的结构。它不加载地理数据、
+// 不执行脚本或发起探测，完整的配置检查仍由 Build 完成。
+func (c *Config) RoutingDiagnostics() RoutingDiagnostics {
+	var d RoutingDiagnostics
+	if c == nil {
+		return d
+	}
+	if r := c.RouterConfig; r != nil {
+		d.checkRouting(r)
+	}
+	if p := c.Policy; p != nil {
+		d.PolicyLevelCount = len(p.Levels)
+		d.HasSystemPolicy = p.System != nil
+		for _, level := range p.Levels {
+			if level == nil {
+				d.warn("policy.levels", "配置中有空的策略等级，构建时会跳过")
+				break
+			}
+		}
+	}
+	if o := c.Observatory; o != nil {
+		d.ObservatoryCount++
+		d.ObservatorySelectorCount += len(o.SubjectSelector)
+		if o.ProbeInterval < 0 {
+			d.warn("observatory.probeInterval", "探测间隔不能为负数")
+		}
+	}
+	if b := c.BurstObservatory; b != nil {
+		d.ObservatoryCount++
+		d.ObservatorySelectorCount += len(b.SubjectSelector)
+		if h := b.HealthCheck; h == nil {
+			d.warn("burstObservatory.pingConfig", "缺少健康检查配置")
+		} else {
+			if h.Timeout < 0 {
+				d.warn("burstObservatory.pingConfig.timeout", "健康检查超时时间不能为负数")
+			}
+			if h.Interval < 0 {
+				d.warn("burstObservatory.pingConfig.interval", "健康检查间隔不能为负数")
+			}
+		}
+	}
+	return d
+}
+
+func (d *RoutingDiagnostics) checkRouting(r *RouterConfig) {
+	d.RuleCount = len(r.RuleList)
+	d.BalancerCount = len(r.Balancers)
+	if r.hasScriptConflict() {
+		d.warn("routing.script", "路由脚本不能与域名策略或路由规则同时使用")
+	}
+	balancers := make(map[string]bool, len(r.Balancers))
+	for i, b := range r.Balancers {
+		path := fmt.Sprintf("routing.balancers[%d]", i)
+		if _, err := b.Build(); err != nil {
+			d.warn(path, "负载均衡配置无效，请检查标签、选择器和策略")
+			continue
+		}
+		if balancers[b.Tag] {
+			d.warn(path+".tag", "负载均衡标签重复")
+		}
+		balancers[b.Tag] = true
+	}
+	tags := make(map[string]bool)
+	for i, raw := range r.RuleList {
+		path := fmt.Sprintf("routing.rules[%d]", i)
+		rule, err := decodeFieldRule(raw)
+		if err != nil {
+			d.warn(path, "路由规则无效，请检查格式、目标和匹配条件")
+			continue
+		}
+		if rule.RuleTag != "" {
+			if tags[rule.RuleTag] {
+				d.warn(path+".ruleTag", "路由规则标签重复")
+			}
+			tags[rule.RuleTag] = true
+		}
+		if rule.BalancerTag != "" {
+			if strings.TrimSpace(rule.OutboundTag) != "" {
+				d.warn(path+".balancerTag", "已指定出站标签，负载均衡标签不会生效")
+			} else if !balancers[rule.BalancerTag] {
+				d.warn(path+".balancerTag", "当前配置中找不到对应的有效负载均衡器")
+			}
+		}
+	}
+}
+
+func (c *RouterConfig) hasScriptConflict() bool {
+	return c.Script != "" && (c.DomainStrategy != nil || len(c.RuleList) > 0)
+}
+
 func (c *RouterConfig) getDomainStrategy() router.Config_DomainStrategy {
 	ds := ""
 	if c.DomainStrategy != nil {
@@ -103,7 +215,7 @@ func (c *RouterConfig) Build() (*router.Config, error) {
 	}
 	config := new(router.Config)
 
-	if c.Script != "" && (c.DomainStrategy != nil || len(c.RuleList) > 0) {
+	if c.hasScriptConflict() {
 		return nil, errors.New("routing script cannot be used with domainStrategy or rules")
 	}
 	config.Script = c.Script
