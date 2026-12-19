@@ -19,6 +19,14 @@ type ResolvableContext struct {
 	hasError  bool
 }
 
+// SnapshotContext reads the underlying context without consulting the DNS cache.
+func (ctx *ResolvableContext) SnapshotContext() routing.ContextSnapshot {
+	if ctx == nil {
+		return routing.ContextSnapshot{}
+	}
+	return routing.SnapshotContext(ctx.Context)
+}
+
 // GetTargetIPs overrides original routing.Context's implementation.
 func (ctx *ResolvableContext) GetTargetIPs() []net.IP {
 	if ctx == nil || ctx.Context == nil {

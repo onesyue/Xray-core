@@ -36,6 +36,10 @@ func TestConcurrentCounterRegistration(t *testing.T) {
 			for range increments {
 				c.Add(1)
 			}
+			d, ok := stats.SnapshotCounter(m, name)
+			if !ok || d.Value < increments || d.Value > workers*increments {
+				t.Errorf("invalid concurrent counter snapshot: %+v, %t", d, ok)
+			}
 		})
 	}
 	close(start)
