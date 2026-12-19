@@ -2,14 +2,17 @@ package units
 
 import (
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"unicode"
 )
 
 var (
-	errInvalidSize = errors.New("invalid size")
-	errInvalidUnit = errors.New("invalid or unsupported unit")
+	errInvalidSize = errors.New("字节数无效")
+	errInvalidUnit = errors.New("字节单位无效或不受支持")
+	// ErrSizeOverflow indicates a byte count that cannot fit in a ByteSize.
+	ErrSizeOverflow = errors.New("字节数超出范围")
 )
 
 // ByteSize is the size of bytes
@@ -64,7 +67,8 @@ func (b ByteSize) String() string {
 	return result + unit
 }
 
-// Parse parses ByteSize from string
+// Parse accepts a positive size and truncates fractional bytes. On error
+// the receiver is unchanged.
 func (b *ByteSize) Parse(s string) error {
 	s = strings.TrimSpace(s)
 	s = strings.ToUpper(s)
@@ -73,28 +77,53 @@ func (b *ByteSize) Parse(s string) error {
 		return errInvalidUnit
 	}
 
-	bytesString, multiple := s[:i], s[i:]
-	bytes, err := strconv.ParseFloat(bytesString, 64)
-	if err != nil || bytes <= 0 {
+	number, multiple := s[:i], s[i:]
+	// Keep the accepted syntax (including a leading + and digit separators).
+	// The rounded float is unsuitable for the actual byte calculation.
+	value, err := strconv.ParseFloat(number, 64)
+	if errors.Is(err, strconv.ErrRange) && value > 0 {
+		return ErrSizeOverflow
+	}
+	if err != nil || value <= 0 {
 		return errInvalidSize
 	}
+	var scale ByteSize
 	switch multiple {
 	case "B":
-		*b = ByteSize(bytes)
+		scale = 1
 	case "K", "KB", "KIB":
-		*b = ByteSize(bytes * float64(KB))
+		scale = KB
 	case "M", "MB", "MIB":
-		*b = ByteSize(bytes * float64(MB))
+		scale = MB
 	case "G", "GB", "GIB":
-		*b = ByteSize(bytes * float64(GB))
+		scale = GB
 	case "T", "TB", "TIB":
-		*b = ByteSize(bytes * float64(TB))
+		scale = TB
 	case "P", "PB", "PIB":
-		*b = ByteSize(bytes * float64(PB))
+		scale = PB
 	case "E", "EB", "EIB":
-		*b = ByteSize(bytes * float64(EB))
+		scale = EB
 	default:
 		return errInvalidUnit
 	}
+
+	number = strings.ReplaceAll(strings.TrimPrefix(number, "+"), "_", "")
+	whole, fraction, _ := strings.Cut(number, ".")
+	var n uint64
+	if whole != "" {
+		n, err = strconv.ParseUint(whole, 10, 64)
+		if err != nil || n > math.MaxUint64/uint64(scale) {
+			return ErrSizeOverflow
+		}
+	}
+
+	// Multiply the decimal fraction from right to left, keeping only the
+	// carry. It stays below scale, so even 10*EB fits in uint64.
+	var carry ByteSize
+	for i := len(fraction) - 1; i >= 0; i-- {
+		carry = (ByteSize(fraction[i]-'0')*scale + carry) / 10
+	}
+	// All scales divide 2^64, so the checked product has room for the carry.
+	*b = ByteSize(n)*scale + carry
 	return nil
 }

@@ -1,6 +1,8 @@
 package units_test
 
 import (
+	"math"
+	"strings"
 	"testing"
 
 	"github.com/xtls/xray-core/common/units"
@@ -51,6 +53,64 @@ func TestByteSizes(t *testing.T) {
 		assertSizeString(t, size, "1.00EB"),
 		size,
 	)
+}
+
+func TestParseByteSizeBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		want        units.ByteSize
+	}{
+		{"largest", "18446744073709551615B", math.MaxUint64},
+		{"above float precision", "9007199254740993B", 9007199254740993},
+		{"fractional maximum", "18014398509481983.9999KiB", math.MaxUint64},
+		{"near sixteen EB", "15.9999999999999999999EB", math.MaxUint64},
+		{"fractional EB", "0.1EB", 115292150460684697},
+		{"truncated fraction", "1.99999999999999999B", 1},
+		{"leading dot", ".5k", 512},
+		{"mixed case", " +1_024.5_0MiB ", 1024*units.MB + units.MB/2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var size units.ByteSize
+			if err := size.Parse(tc.input); err != nil || size != tc.want {
+				t.Fatalf("解析结果为 %d 字节，期望 %d 字节，错误为 %v", size, tc.want, err)
+			}
+		})
+	}
+}
+
+func TestParseByteSizeFailurePreservesValue(t *testing.T) {
+	for _, tc := range []struct{ name, input string }{
+		{"empty", ""}, {"no unit", "1"}, {"no number", "KB"},
+		{"zero", "0B"}, {"negative", "-1MB"}, {"invalid unit", "1Ki"},
+		{"invalid fraction", "1.2.3K"}, {"bad separator", "1__2B"},
+		{"space before unit", "1 MiB"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			size := units.ByteSize(42)
+			if err := size.Parse(tc.input); err == nil || size != 42 {
+				t.Fatal("无效输入应返回错误并保留原值")
+			}
+		})
+	}
+}
+
+func TestParseByteSizeOverflow(t *testing.T) {
+	for _, tc := range []struct{ name, input string }{
+		{"byte overflow", "18446744073709551616B"},
+		{"KB overflow", "18014398509481984KiB"},
+		{"EB overflow", "16EB"},
+		{"very large", strings.Repeat("9", 400) + "B"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			size := units.ByteSize(42)
+			if err := size.Parse(tc.input); err != units.ErrSizeOverflow || size != 42 {
+				t.Fatal("溢出时应返回范围错误并保留原值")
+			}
+		})
+	}
 }
 
 func assertSizeValue(t *testing.T, size string, expected units.ByteSize) {

@@ -1,6 +1,7 @@
 package uuid_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -21,6 +22,50 @@ func TestParseBytes(t *testing.T) {
 	_, err = ParseBytes([]byte{1, 3, 2, 4})
 	if err == nil {
 		t.Fatal("Expect error but nil")
+	}
+}
+
+func TestRejectMalformedUUID(t *testing.T) {
+	const compact = "2418d087648d499086e819dca1d006d3"
+	for _, tc := range []struct{ name, input string }{
+		{"empty", ""},
+		{"short", compact[:31]},
+		{"leading separator", "-" + compact},
+		{"trailing data", compact + "abcd"},
+		{"trailing separator", compact + "-"},
+		{"double separator", compact[:8] + "--" + compact[8:]},
+		{"truncated group", "2418d087-648d-4990-86e8-19dca1d006d"},
+		{"invalid last digit", compact[:31] + "!"},
+		{"too long", strings.Repeat("x", 37)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			id, err := ParseString(tc.input)
+			if err == nil || id != (UUID{}) {
+				t.Fatal("畸形输入应返回错误和零值")
+			}
+			if tc.input != "" && strings.Contains(err.Error(), tc.input) {
+				t.Fatal("错误信息包含原始输入")
+			}
+		})
+	}
+}
+
+func TestParseBytesLength(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"empty", 0}, {"short", 15}, {"long", 17},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			input := []byte(strings.Repeat("x", tc.size))
+			id, err := ParseBytes(input)
+			if err != ErrInvalidLength || id != (UUID{}) {
+				t.Fatal("无效长度应返回零值，错误信息不得包含输入字节")
+			}
+		})
 	}
 }
 

@@ -5,9 +5,16 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 
 	"github.com/xtls/xray-core/common"
-	"github.com/xtls/xray-core/common/errors"
+)
+
+// Parse errors never include the supplied identifier or name.
+var (
+	ErrInvalidLength = errors.New("UUID 长度无效")
+	ErrInvalidFormat = errors.New("UUID 分组格式无效")
+	ErrInvalidHex    = errors.New("UUID 包含非十六进制字符")
 )
 
 var byteGroups = []int{8, 4, 4, 4, 12}
@@ -56,8 +63,8 @@ func New() UUID {
 // ParseBytes converts a UUID in byte form to object.
 func ParseBytes(b []byte) (UUID, error) {
 	var uuid UUID
-	if len(b) != 16 {
-		return uuid, errors.New("invalid UUID: ", b)
+	if len(b) != len(uuid) {
+		return uuid, ErrInvalidLength
 	}
 	copy(uuid[:], b)
 	return uuid, nil
@@ -67,14 +74,10 @@ func ParseBytes(b []byte) (UUID, error) {
 func ParseString(str string) (UUID, error) {
 	var uuid UUID
 
-	text := []byte(str)
-	if l := len(text); l < 32 || l > 36 {
-		if l == 0 || l > 30 {
-			return uuid, errors.New("invalid UUID: ", str)
-		}
+	if len(str) > 0 && len(str) <= 30 {
 		h := sha1.New()
 		h.Write(uuid[:])
-		h.Write(text)
+		h.Write([]byte(str))
 		u := h.Sum(nil)[:16]
 		u[6] = (u[6] & 0x0f) | (5 << 4)
 		u[8] = (u[8]&(0xff>>2) | (0x02 << 6))
@@ -82,23 +85,34 @@ func ParseString(str string) (UUID, error) {
 		return uuid, nil
 	}
 
-	b := uuid.Bytes()
+	if len(str) < 32 || len(str) > 36 {
+		return UUID{}, ErrInvalidLength
+	}
 
-	for _, byteGroup := range byteGroups {
-		if len(text) > 0 && text[0] == '-' {
+	text := []byte(str)
+	b := uuid.Bytes()
+	for i, byteGroup := range byteGroups {
+		// Historically each separator between groups is optional.
+		if i > 0 && len(text) > 0 && text[0] == '-' {
 			text = text[1:]
 		}
 
 		if len(text) < byteGroup {
-			return uuid, errors.New("invalid UUID: ", str)
+			return UUID{}, ErrInvalidFormat
 		}
 
 		if _, err := hex.Decode(b[:byteGroup/2], text[:byteGroup]); err != nil {
-			return uuid, err
+			if err == hex.InvalidByteError('-') {
+				return UUID{}, ErrInvalidFormat
+			}
+			return UUID{}, ErrInvalidHex
 		}
 
 		text = text[byteGroup:]
 		b = b[byteGroup/2:]
+	}
+	if len(text) != 0 {
+		return UUID{}, ErrInvalidFormat
 	}
 
 	return uuid, nil
