@@ -14,8 +14,6 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	v2net "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/common/signal/done"
-	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/extension"
@@ -32,14 +30,19 @@ type Observer struct {
 	statusLock sync.Mutex
 	status     []*OutboundStatus
 
-	finished *done.Instance
+	lifecycle sync.Mutex
+	cancel    context.CancelFunc
+	worker    sync.WaitGroup
 
 	ohm        outbound.Manager
 	dispatcher routing.Dispatcher
 }
 
 func (o *Observer) GetObservation(ctx context.Context) (proto.Message, error) {
-	return &ObservationResult{Status: o.status}, nil
+	o.statusLock.Lock()
+	defer o.statusLock.Unlock()
+	// Keep the original order for balancers that break ties by position.
+	return proto.CloneOf(&ObservationResult{Status: o.status}), nil
 }
 
 func (o *Observer) Type() interface{} {
@@ -47,74 +50,82 @@ func (o *Observer) Type() interface{} {
 }
 
 func (o *Observer) Start() error {
-	if o.config != nil && len(o.config.SubjectSelector) != 0 {
-		o.finished = done.New()
-		go o.background()
+	o.lifecycle.Lock()
+	defer o.lifecycle.Unlock()
+	if o.cancel != nil || o.config == nil || len(o.config.SubjectSelector) == 0 {
+		return nil
 	}
+	ctx, cancel := context.WithCancel(o.ctx)
+	o.cancel = cancel
+	o.worker.Go(func() { o.background(ctx) })
 	return nil
 }
 
 func (o *Observer) Close() error {
-	if o.finished != nil {
-		return o.finished.Close()
+	o.lifecycle.Lock()
+	defer o.lifecycle.Unlock()
+	if o.cancel != nil {
+		o.cancel()
+		o.worker.Wait()
+		o.cancel = nil
 	}
 	return nil
 }
 
-func (o *Observer) background() {
-	for !o.finished.Done() {
-		hs, ok := o.ohm.(outbound.HandlerSelector)
-		if !ok {
-			errors.LogInfo(o.ctx, "outbound.Manager is not a HandlerSelector")
-			return
-		}
+func (o *Observer) background(ctx context.Context) {
+	hs, ok := o.ohm.(outbound.HandlerSelector)
+	if !ok {
+		errors.LogInfo(o.ctx, "outbound.Manager is not a HandlerSelector")
+		return
+	}
 
+	interval := time.Duration(o.config.ProbeInterval)
+	if interval == 0 {
+		interval = 10 * time.Second
+	}
+	wait := func() bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(interval):
+			return true
+		}
+	}
+	probe := func(tag string) {
+		result := o.probe(ctx, tag)
+		if ctx.Err() == nil {
+			o.updateStatusForResult(tag, &result)
+		}
+	}
+
+	for ctx.Err() == nil {
 		outbounds := hs.Select(o.config.SubjectSelector)
-
 		o.clearRemovedOutbounds(outbounds)
-
-		sleepTime := time.Second * 10
-		if o.config.ProbeInterval != 0 {
-			sleepTime = time.Duration(o.config.ProbeInterval)
-		}
 
 		if len(outbounds) == 0 {
 			errors.LogWarning(o.ctx, "no outbound matches subjectSelector ", o.config.SubjectSelector)
-			time.Sleep(sleepTime)
-			continue
-		}
-
-		if !o.config.EnableConcurrency {
+		} else if !o.config.EnableConcurrency {
 			sort.Strings(outbounds)
-			for _, v := range outbounds {
-				result := o.probe(v)
-				o.updateStatusForResult(v, &result)
-				if o.finished.Done() {
+			for _, tag := range outbounds {
+				if ctx.Err() != nil {
 					return
 				}
-				time.Sleep(sleepTime)
+				probe(tag)
+				if !wait() {
+					return
+				}
 			}
 			continue
-		}
-
-		ch := make(chan struct{}, len(outbounds))
-
-		for _, v := range outbounds {
-			go func(v string) {
-				result := o.probe(v)
-				o.updateStatusForResult(v, &result)
-				ch <- struct{}{}
-			}(v)
-		}
-
-		for range outbounds {
-			select {
-			case <-ch:
-			case <-o.finished.Wait():
-				return
+		} else {
+			var probes sync.WaitGroup
+			for _, tag := range outbounds {
+				probes.Go(func() { probe(tag) })
 			}
+			probes.Wait()
 		}
-		time.Sleep(sleepTime)
+		if !wait() {
+			return
+		}
 	}
 }
 
@@ -133,33 +144,22 @@ func (o *Observer) clearRemovedOutbounds(outbounds []string) {
 	o.status = pruned
 }
 
-func (o *Observer) probe(outbound string) ProbeResult {
+func (o *Observer) probe(ctx context.Context, outbound string) ProbeResult {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	errorCollectorForRequest := newErrorCollector()
 
 	httpTransport := http.Transport{
 		Proxy: func(*http.Request) (*url.URL, error) {
 			return nil, nil
 		},
-		DialContext: func(ctx context.Context, network string, addr string) (net.Conn, error) {
-			var connection net.Conn
-			taskErr := task.Run(ctx, func() error {
-				// MUST use Xray's built in context system
-				dest, err := v2net.ParseDestination(network + ":" + addr)
-				if err != nil {
-					return errors.New("cannot understand address").Base(err)
-				}
-				trackedCtx := session.TrackedConnectionError(o.ctx, errorCollectorForRequest)
-				conn, err := tagged.Dialer(trackedCtx, o.dispatcher, dest, outbound)
-				if err != nil {
-					return errors.New("cannot dial remote address ", dest).Base(err)
-				}
-				connection = conn
-				return nil
-			})
-			if taskErr != nil {
-				return nil, errors.New("cannot finish connection").Base(taskErr)
+		DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+			dest, err := v2net.ParseDestination(network + ":" + addr)
+			if err != nil {
+				return nil, errors.New("cannot understand address").Base(err)
 			}
-			return connection, nil
+			trackedCtx := session.TrackedConnectionError(ctx, errorCollectorForRequest)
+			return tagged.Dialer(trackedCtx, o.dispatcher, dest, outbound)
 		},
 		TLSHandshakeTimeout: time.Second * 5,
 	}
@@ -168,34 +168,26 @@ func (o *Observer) probe(outbound string) ProbeResult {
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-		Jar:     nil,
-		Timeout: time.Second * 5,
 	}
-	var GETTime time.Duration
-	err := task.Run(o.ctx, func() error {
-		startTime := time.Now()
-		probeURL := "https://www.google.com/generate_204"
-		if o.config.ProbeUrl != "" {
-			probeURL = o.config.ProbeUrl
-		}
-		req, _ := http.NewRequest(http.MethodGet, probeURL, nil)
-		utils.TryDefaultHeadersWith(req.Header, "nav")
-		response, err := httpClient.Do(req)
-		if err != nil {
-			return errors.New("outbound failed to relay connection").Base(err)
-		}
-		if response.Body != nil {
-			response.Body.Close()
-		}
-		endTime := time.Now()
-		GETTime = endTime.Sub(startTime)
-		return nil
-	})
+	defer httpTransport.CloseIdleConnections()
+	startTime := time.Now()
+	probeURL := "https://www.google.com/generate_204"
+	if o.config.ProbeUrl != "" {
+		probeURL = o.config.ProbeUrl
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		return ProbeResult{LastErrorReason: "探测地址无效"}
+	}
+	utils.TryDefaultHeadersWith(req.Header, "nav")
+	response, err := httpClient.Do(req)
 	if err != nil {
 		errorMessage := "the outbound " + outbound + " is dead: GET request failed:" + err.Error() + "with outbound handler report underlying connection failed"
 		errors.LogInfoInner(o.ctx, errorCollectorForRequest.UnderlyingError(), errorMessage)
 		return ProbeResult{Alive: false, LastErrorReason: errorMessage}
 	}
+	response.Body.Close()
+	GETTime := time.Since(startTime)
 	errors.LogInfo(o.ctx, "the outbound ", outbound, " is alive:", GETTime.Seconds())
 	return ProbeResult{Alive: true, Delay: GETTime.Milliseconds()}
 }

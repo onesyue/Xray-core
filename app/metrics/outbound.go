@@ -15,18 +15,24 @@ import (
 
 // OutboundListener is a net.Listener for listening metrics http connections.
 type OutboundListener struct {
+	access sync.Mutex
 	buffer chan net.Conn
 	done   *done.Instance
 }
 
 func (l *OutboundListener) add(conn net.Conn) {
-	select {
-	case l.buffer <- conn:
-	case <-l.done.Wait():
-		conn.Close()
-	default:
-		conn.Close()
+	// The metrics handler can close the listener independently of Outbound.
+	l.access.Lock()
+	if !l.done.Done() {
+		select {
+		case l.buffer <- conn:
+			l.access.Unlock()
+			return
+		default:
+		}
 	}
+	l.access.Unlock()
+	conn.Close()
 }
 
 // Accept implements net.Listener.
@@ -41,7 +47,9 @@ func (l *OutboundListener) Accept() (net.Conn, error) {
 
 // Close implement net.Listener.
 func (l *OutboundListener) Close() error {
+	l.access.Lock()
 	common.Must(l.done.Close())
+	l.access.Unlock()
 L:
 	for {
 		select {

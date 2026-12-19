@@ -49,6 +49,11 @@ func (v *ConditionChan) Len() int {
 type DomainMatcher struct{ geodata.DomainMatcher }
 
 func NewDomainMatcher(rules []*geodata.DomainRule) (*DomainMatcher, error) {
+	for _, rule := range rules {
+		if rule.GetCustom() == nil && rule.GetGeosite() == nil {
+			return nil, errors.New("域名匹配规则为空")
+		}
+	}
 	m, err := geodata.DomainReg.BuildDomainMatcher(rules)
 	if err != nil {
 		return nil, err
@@ -84,6 +89,16 @@ type IPMatcher struct {
 }
 
 func NewIPMatcher(rules []*geodata.IPRule, asType MatcherAsType) (*IPMatcher, error) {
+	for _, rule := range rules {
+		if rule.GetGeoip() != nil {
+			continue
+		}
+		cidr := rule.GetCustom().GetCidr()
+		size := len(cidr.GetIp())
+		if (size != 4 && size != 16) || cidr.GetPrefix() > uint32(size*8) {
+			return nil, errors.New("无效的地址或网络前缀")
+		}
+	}
 	m, err := geodata.IPReg.BuildIPMatcher(rules)
 	if err != nil {
 		return nil, err
@@ -145,14 +160,17 @@ type NetworkMatcher struct {
 func NewNetworkMatcher(network []net.Network) NetworkMatcher {
 	var matcher NetworkMatcher
 	for _, n := range network {
-		matcher.list[int(n)] = true
+		if uint(n) < uint(len(matcher.list)) {
+			matcher.list[n] = true
+		}
 	}
 	return matcher
 }
 
 // Apply implements Condition.
 func (v NetworkMatcher) Apply(ctx routing.Context) bool {
-	return v.list[int(ctx.GetNetwork())]
+	n := ctx.GetNetwork()
+	return uint(n) < uint(len(v.list)) && v.list[n]
 }
 
 type UserMatcher struct {

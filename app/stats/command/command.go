@@ -86,6 +86,7 @@ func (s *statsServer) GetAllOnlineUsers(ctx context.Context, request *GetAllOnli
 }
 
 func (s *statsServer) GetUsersStats(ctx context.Context, request *GetUsersStatsRequest) (*GetUsersStatsResponse, error) {
+	const prefixUser = "user>>>"
 	userMap := make(map[string]*UserStat)
 
 	s.stats.VisitOnlineMaps(func(name string, om feature_stats.OnlineMap) bool {
@@ -93,7 +94,10 @@ func (s *statsServer) GetUsersStats(ctx context.Context, request *GetUsersStatsR
 			return true
 		}
 
-		_, rest, _ := strings.Cut(name, ">>>")
+		rest, ok := strings.CutPrefix(name, prefixUser)
+		if !ok {
+			return true
+		}
 		email, _, _ := strings.Cut(rest, ">>>")
 
 		user := &UserStat{Email: email}
@@ -115,21 +119,20 @@ func (s *statsServer) GetUsersStats(ctx context.Context, request *GetUsersStatsR
 			u.Traffic = &TrafficUserStat{}
 		}
 		const (
-			prefixUser     = "user>>>"
 			suffixUplink   = ">>>traffic>>>uplink"
 			suffixDownlink = ">>>traffic>>>downlink"
 		)
 		s.stats.VisitCounters(func(name string, c feature_stats.Counter) bool {
-			var email string
-			var isUplink bool
-
-			if strings.HasSuffix(name, suffixUplink) {
-				email = name[len(prefixUser) : len(name)-len(suffixUplink)]
-				isUplink = true
-			} else if strings.HasSuffix(name, suffixDownlink) {
-				email = name[len(prefixUser) : len(name)-len(suffixDownlink)]
-			} else {
+			rest, ok := strings.CutPrefix(name, prefixUser)
+			if !ok {
 				return true
+			}
+			email, isUplink := strings.CutSuffix(rest, suffixUplink)
+			if !isUplink {
+				email, ok = strings.CutSuffix(rest, suffixDownlink)
+				if !ok {
+					return true
+				}
 			}
 
 			u, ok := userMap[email]

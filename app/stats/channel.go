@@ -2,9 +2,10 @@ package stats
 
 import (
 	"context"
+	"slices"
 	"sync"
+	"time"
 
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 )
 
@@ -13,9 +14,11 @@ type Channel struct {
 	channel     chan channelMessage
 	subscribers []chan interface{}
 
-	// Synchronization components
-	access sync.RWMutex
-	closed chan struct{}
+	access    sync.RWMutex // subscribers
+	lifecycle sync.RWMutex
+	running   bool
+	closed    chan struct{}
+	workers   sync.WaitGroup
 
 	// Channel options
 	blocking   bool // Set blocking state if channel buffer reaches limit
@@ -27,6 +30,7 @@ type Channel struct {
 func NewChannel(config *ChannelConfig) *Channel {
 	return &Channel{
 		channel:    make(chan channelMessage, config.BufferSize),
+		closed:     make(chan struct{}),
 		subsLimit:  int(config.SubscriberLimit),
 		bufferSize: int(config.BufferSize),
 		blocking:   config.Blocking,
@@ -37,7 +41,7 @@ func NewChannel(config *ChannelConfig) *Channel {
 func (c *Channel) Subscribers() []chan interface{} {
 	c.access.RLock()
 	defer c.access.RUnlock()
-	return c.subscribers
+	return slices.Clone(c.subscribers)
 }
 
 // Subscribe implements stats.Channel.
@@ -70,104 +74,144 @@ func (c *Channel) Unsubscribe(subscriber chan interface{}) error {
 
 // Publish implements stats.Channel.
 func (c *Channel) Publish(ctx context.Context, msg interface{}) {
-	select { // Early exit if channel closed
-	case <-c.closed:
+	c.publish(channelMessage{context: ctx, message: msg})
+}
+
+// PublishWithTimeout lets a queued message outlive its caller. Queueing and
+// delivery share a single deadline, including time spent waiting for Start.
+func (c *Channel) PublishWithTimeout(timeout time.Duration, msg any) {
+	c.publish(channelMessage{context: context.Background(), message: msg, deadline: time.Now().Add(timeout)})
+}
+
+func (c *Channel) publish(pub channelMessage) {
+	c.lifecycle.RLock()
+	queue, stop := c.channel, c.closed
+	if queue == nil {
+		c.lifecycle.RUnlock()
 		return
+	}
+	if c.blocking {
+		// Do not hold the lifecycle lock across a blocking send.
+		c.lifecycle.RUnlock()
+		pub.publish(queue, stop)
+		return
+	}
+	defer c.lifecycle.RUnlock()
+	select {
+	case queue <- pub:
 	default:
-		pub := channelMessage{context: ctx, message: msg}
-		if c.blocking {
-			pub.publish(c.channel)
-		} else {
-			pub.publishNonBlocking(c.channel)
-		}
+		c.workers.Go(func() { pub.publish(queue, stop) })
 	}
 }
 
 // Running returns whether the channel is running.
 func (c *Channel) Running() bool {
-	select {
-	case <-c.closed: // Channel closed
-	default: // Channel running or not initialized
-		if c.closed != nil { // Channel initialized
-			return true
-		}
-	}
-	return false
+	c.lifecycle.RLock()
+	defer c.lifecycle.RUnlock()
+	return c.running
 }
 
 // Start implements common.Runnable.
 func (c *Channel) Start() error {
-	c.access.Lock()
-	defer c.access.Unlock()
-	if !c.Running() {
-		c.closed = make(chan struct{}) // Reset close signal
-		go func() {
-			for {
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	if c.running {
+		return nil
+	}
+	// Preserve messages queued before the first Start, but never reuse
+	// a queue that publishers from a previous run can still reach.
+	if c.channel == nil {
+		c.channel = make(chan channelMessage, c.bufferSize)
+		c.closed = make(chan struct{})
+	}
+	c.running = true
+	c.workers.Go(c.run)
+	return nil
+}
+
+func (c *Channel) run() {
+	for {
+		select {
+		case <-c.closed:
+			return
+		case pub := <-c.channel:
+			// Unsubscribe copies the slice, so an in-flight delivery keeps
+			// its original audience without holding the lock during sends.
+			c.access.RLock()
+			subs := c.subscribers
+			c.access.RUnlock()
+			for _, sub := range subs {
+				if !pub.deadline.IsZero() && !time.Now().Before(pub.deadline) {
+					break
+				}
+				if c.blocking {
+					pub.broadcast(sub, c.closed)
+					continue
+				}
 				select {
-				case pub := <-c.channel: // Published message received
-					for _, sub := range c.Subscribers() { // Concurrency-safe subscribers retrievement
-						if c.blocking {
-							pub.broadcast(sub)
-						} else {
-							pub.broadcastNonBlocking(sub)
-						}
-					}
-				case <-c.closed: // Channel closed
-					for _, sub := range c.Subscribers() { // Remove all subscribers
-						common.Must(c.Unsubscribe(sub))
-						close(sub)
-					}
+				case sub <- pub.message:
+				case <-c.closed:
 					return
+				default:
+					c.workers.Go(func() { pub.broadcast(sub, c.closed) })
 				}
 			}
-		}()
+		}
 	}
-	return nil
 }
 
 // Close implements common.Closable.
 func (c *Channel) Close() error {
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	if c.channel == nil {
+		return nil
+	}
+	close(c.closed)
+	c.workers.Wait()
+	c.channel = nil
+	c.running = false
+
 	c.access.Lock()
 	defer c.access.Unlock()
-	if c.Running() {
-		close(c.closed) // Send closed signal
+	for _, sub := range c.subscribers {
+		close(sub)
 	}
+	c.subscribers = nil
 	return nil
 }
 
-// channelMessage is the published message with guaranteed delivery.
-// message is discarded only when the context is early cancelled.
+// A message is delivered until its context or the channel is closed.
 type channelMessage struct {
-	context context.Context
-	message interface{}
+	context  context.Context
+	message  interface{}
+	deadline time.Time
 }
 
-func (c channelMessage) publish(publisher chan channelMessage) {
+func (c channelMessage) timeout() <-chan time.Time {
+	if c.deadline.IsZero() {
+		return nil
+	}
+	return time.After(time.Until(c.deadline))
+}
+
+func (c channelMessage) publish(publisher chan<- channelMessage, stop <-chan struct{}) {
 	select {
 	case publisher <- c:
+	case <-c.timeout():
+	case <-stop:
 	case <-c.context.Done():
 	}
 }
 
-func (c channelMessage) publishNonBlocking(publisher chan channelMessage) {
-	select {
-	case publisher <- c:
-	default: // Create another goroutine to keep sending message
-		go c.publish(publisher)
+func (c channelMessage) broadcast(subscriber chan<- interface{}, stop <-chan struct{}) {
+	if !c.deadline.IsZero() && !time.Now().Before(c.deadline) {
+		return
 	}
-}
-
-func (c channelMessage) broadcast(subscriber chan interface{}) {
 	select {
 	case subscriber <- c.message:
+	case <-c.timeout():
+	case <-stop:
 	case <-c.context.Done():
-	}
-}
-
-func (c channelMessage) broadcastNonBlocking(subscriber chan interface{}) {
-	select {
-	case subscriber <- c.message:
-	default: // Create another goroutine to keep sending message
-		go c.broadcast(subscriber)
 	}
 }

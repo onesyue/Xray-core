@@ -98,8 +98,17 @@ func (s *routingServer) TestRoute(ctx context.Context, request *TestRouteRequest
 		return nil, err
 	}
 	if request.PublishResult && s.routingStats != nil {
-		ctx, _ := context.WithTimeout(context.Background(), 4*time.Second)
-		s.routingStats.Publish(ctx, route)
+		const timeout = 4 * time.Second
+		// The built-in channel may still be delivering after this RPC returns.
+		if timed, ok := s.routingStats.(interface{ PublishWithTimeout(time.Duration, any) }); ok {
+			timed.PublishWithTimeout(timeout, route)
+		} else {
+			// The original Channel interface has no delivery receipt. Even a
+			// forwarding wrapper can still have sends pending after Publish.
+			delivery, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(timeout, cancel)
+			s.routingStats.Publish(delivery, route)
+		}
 	}
 	return AsProtobufMessage(request.FieldSelectors)(route), nil
 }

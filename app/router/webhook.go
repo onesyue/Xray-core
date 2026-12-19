@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -40,11 +39,11 @@ type WebhookNotifier struct {
 	headers       map[string]string
 	deduplication uint32
 	client        *http.Client
-	seen          sync.Map
-	lastSweep     atomic.Int64
-	done          chan struct{}
+	mu            sync.Mutex
+	seen          map[string]time.Time
+	lastSweep     time.Time
+	closed        bool
 	wg            sync.WaitGroup
-	closeOnce     sync.Once
 }
 
 func NewWebhookNotifier(cfg *WebhookConfig) (*WebhookNotifier, error) {
@@ -59,7 +58,6 @@ func NewWebhookNotifier(cfg *WebhookConfig) (*WebhookNotifier, error) {
 		client: &http.Client{
 			Timeout: 5 * time.Second,
 		},
-		done: make(chan struct{}),
 	}
 
 	if socketPath != "" {
@@ -89,21 +87,14 @@ func (h *WebhookNotifier) Fire(ctx routing.Context, outboundTag string) {
 	if ev.Email != nil {
 		email = *ev.Email
 	}
-	if h.isDuplicate(email) {
+	// A route can retain this notifier across a reload. Serialize admission
+	// with Close so no new task can start once the drain begins.
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || h.isDuplicate(email) {
 		return
 	}
-
-	h.wg.Add(1)
-	select {
-	case <-h.done:
-		h.wg.Done()
-		return
-	default:
-	}
-	go func() {
-		defer h.wg.Done()
-		h.post(ev)
-	}()
+	h.wg.Go(func() { h.post(ev) })
 }
 
 func buildEvent(ctx routing.Context, outboundTag string) *event {
@@ -192,43 +183,36 @@ func (h *WebhookNotifier) post(ev *event) {
 	}
 }
 
+// isDuplicate runs with mu held so only one caller renews an expired entry.
 func (h *WebhookNotifier) isDuplicate(email string) bool {
 	if h.deduplication == 0 || email == "" {
 		return false
 	}
 	ttl := time.Duration(h.deduplication) * time.Second
 	now := time.Now()
-	h.maybeSweep(now, ttl)
-	if v, loaded := h.seen.LoadOrStore(email, now); loaded {
-		if now.Sub(v.(time.Time)) < ttl {
-			return true
+	if h.seen == nil {
+		h.seen = make(map[string]time.Time)
+	}
+	if now.Sub(h.lastSweep) >= ttl {
+		h.lastSweep = now
+		for key, last := range h.seen {
+			if now.Sub(last) >= ttl {
+				delete(h.seen, key)
+			}
 		}
-		h.seen.Store(email, now)
 	}
-	return false
-}
-
-func (h *WebhookNotifier) maybeSweep(now time.Time, ttl time.Duration) {
-	last := h.lastSweep.Load()
-	if now.UnixNano()-last < int64(ttl) {
-		return
-	}
-	if !h.lastSweep.CompareAndSwap(last, now.UnixNano()) {
-		return // another goroutine did the sweep
-	}
-	h.seen.Range(func(key, value any) bool {
-		if now.Sub(value.(time.Time)) >= ttl {
-			h.seen.Delete(key)
-		}
+	if last, ok := h.seen[email]; ok && now.Sub(last) < ttl {
 		return true
-	})
+	}
+	h.seen[email] = now
+	return false
 }
 
 // Only need to call if the Notifier is really used, otherwise GC can clean it
 func (h *WebhookNotifier) Close() error {
-	h.closeOnce.Do(func() {
-		close(h.done)
-	})
+	h.mu.Lock()
+	h.closed = true
+	h.mu.Unlock()
 	h.wg.Wait()
 	h.client.CloseIdleConnections()
 	return nil

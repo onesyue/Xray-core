@@ -89,3 +89,41 @@ func TestQueryStats(t *testing.T) {
 		t.Error(r)
 	}
 }
+
+func TestGetUsersStatsResetScope(t *testing.T) {
+	m, err := stats.NewManager(t.Context(), &stats.Config{})
+	common.Must(err)
+	online, err := m.RegisterOnlineMap("user>>>alpha>>>online")
+	common.Must(err)
+	online.AddIP("peer")
+	foreign, err := m.RegisterOnlineMap("fake>>>beta>>>online")
+	common.Must(err)
+	foreign.AddIP("other")
+	other := []string{"fake>>>alpha>>>traffic>>>uplink", ">>>traffic>>>uplink", ">>>traffic>>>downlink", "user>>>beta>>>traffic>>>uplink", "user>>>alpha>>>other"}
+	for _, name := range other {
+		c, err := m.RegisterCounter(name)
+		common.Must(err)
+		c.Set(27)
+	}
+	up, err := m.RegisterCounter("user>>>alpha>>>traffic>>>uplink")
+	common.Must(err)
+	down, err := m.RegisterCounter("user>>>alpha>>>traffic>>>downlink")
+	common.Must(err)
+	up.Set(7)
+	down.Set(11)
+	s := NewStatsServer(m)
+	for _, reset := range []bool{false, true} {
+		got, err := s.GetUsersStats(t.Context(), &GetUsersStatsRequest{IncludeTraffic: true, Reset_: reset})
+		if err != nil || len(got.Users) != 1 || got.Users[0].GetTraffic().GetUplink() != 7 || got.Users[0].GetTraffic().GetDownlink() != 11 {
+			t.Fatal("wrong traffic totals")
+		}
+	}
+	if up.Value() != 0 || down.Value() != 0 {
+		t.Fatal("user counters not reset")
+	}
+	for _, name := range other {
+		if m.GetCounter(name).Value() != 27 {
+			t.Fatal("unrelated counter reset")
+		}
+	}
+}

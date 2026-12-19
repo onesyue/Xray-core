@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
 )
@@ -42,6 +43,11 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
 	}
 
 	if len(rr.Networks) > 0 {
+		for _, n := range rr.Networks {
+			if _, ok := net.Network_name[int32(n)]; !ok {
+				return nil, errors.New("无效的网络类型")
+			}
+		}
 		conds.Add(NewNetworkMatcher(rr.Networks))
 	}
 
@@ -72,7 +78,11 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
 	if len(rr.Attributes) > 0 {
 		configuredKeys := make(map[string]*regexp.Regexp)
 		for key, value := range rr.Attributes {
-			configuredKeys[strings.ToLower(key)] = regexp.MustCompile(value)
+			pattern, err := regexp.Compile(value)
+			if err != nil {
+				return nil, errors.New("属性匹配正则表达式无效")
+			}
+			configuredKeys[strings.ToLower(key)] = pattern
 		}
 		conds.Add(&AttributeMatcher{configuredKeys})
 	}
@@ -139,6 +149,9 @@ func (br *BalancingRule) Build(ohm outbound.Manager, dispatcher routing.Dispatch
 			ohm:         ohm,
 		}, nil
 	case "leastload":
+		if br.StrategySettings == nil {
+			return nil, errors.New("缺少最小负载均衡策略设置")
+		}
 		i, err := br.StrategySettings.GetInstance()
 		if err != nil {
 			return nil, err
