@@ -5,9 +5,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/xtls/xray-core/common"
-	"github.com/xtls/xray-core/common/task"
 )
 
 type ActivityUpdater interface {
@@ -15,71 +12,74 @@ type ActivityUpdater interface {
 }
 
 type ActivityTimer struct {
-	mu        sync.RWMutex
-	updated   chan struct{}
-	checkTask *task.Periodic
+	updated   atomic.Bool
+	mu        sync.Mutex
+	timer     *time.Timer
+	timeout   time.Duration
 	onTimeout func()
-	consumed  atomic.Bool
-	once      sync.Once
+	finished  bool
 }
 
+// Update coalesces activity without waiting for a timer or callback.
 func (t *ActivityTimer) Update() {
-	select {
-	case t.updated <- struct{}{}:
-	default:
+	t.updated.Store(true)
+}
+
+// finishLocked commits the terminal state and releases mu before invoking
+// the callback, which may itself call SetTimeout.
+func (t *ActivityTimer) finishLocked() {
+	t.finished = true
+	t.timer = nil
+	cancel := t.onTimeout
+	t.onTimeout = nil
+	t.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
-func (t *ActivityTimer) check() error {
-	select {
-	case <-t.updated:
-	default:
-		t.finish()
-	}
-	return nil
-}
-
-func (t *ActivityTimer) finish() {
-	t.once.Do(func() {
-		t.consumed.Store(true)
-		t.mu.Lock()
-		defer t.mu.Unlock()
-
-		common.CloseIfExists(t.checkTask)
-		t.onTimeout()
-	})
-}
-
+// SetTimeout starts a fresh inactivity window. A non-positive timeout
+// finishes the timer immediately and at most once.
 func (t *ActivityTimer) SetTimeout(timeout time.Duration) {
-	if t.consumed.Load() {
+	t.mu.Lock()
+	if t.finished {
+		t.mu.Unlock()
 		return
 	}
-	if timeout == 0 {
-		t.finish()
+	if t.timer != nil {
+		t.timer.Stop()
+	}
+	t.timeout = timeout
+	if timeout <= 0 {
+		t.finishLocked()
 		return
 	}
 
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	// double check, just in case
-	if t.consumed.Load() {
-		return
-	}
-	newCheckTask := &task.Periodic{
-		Interval: timeout,
-		Execute:  t.check,
-	}
-	common.CloseIfExists(t.checkTask)
-	t.checkTask = newCheckTask
-	t.Update()
-	common.Must(newCheckTask.Start())
+	t.updated.Store(false)
+	var timer *time.Timer
+	timer = time.AfterFunc(timeout, func() {
+		t.mu.Lock()
+		// Stop cannot recall a callback already waiting for the lock.
+		if t.timer != timer {
+			t.mu.Unlock()
+			return
+		}
+		if t.updated.Swap(false) {
+			timer.Reset(t.timeout)
+			t.mu.Unlock()
+			return
+		}
+		t.finishLocked()
+	})
+	t.timer = timer
+	t.mu.Unlock()
 }
 
+// CancelAfterInactivity invokes cancel after a window without updates.
+// The callback may own cleanup beyond canceling ctx, so it must still run
+// when ctx is independently canceled.
 func CancelAfterInactivity(ctx context.Context, cancel context.CancelFunc, timeout time.Duration) *ActivityTimer {
-	timer := &ActivityTimer{
-		updated:   make(chan struct{}, 1),
-		onTimeout: cancel,
-	}
+	timer := &ActivityTimer{onTimeout: cancel}
 	timer.SetTimeout(timeout)
 	return timer
 }

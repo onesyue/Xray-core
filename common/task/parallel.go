@@ -20,6 +20,9 @@ func ParallelForN(n int, fn func(i int) error) error {
 	if n <= 0 {
 		return nil
 	}
+	if fn == nil {
+		return ErrNilCallback
+	}
 	workers := max(runtime.GOMAXPROCS(0), 1)
 	workers = min(workers, n)
 	chunk := (n + workers - 1) / workers

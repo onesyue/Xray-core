@@ -3,11 +3,74 @@ package retry_test
 import (
 	"context"
 	stderrors "errors"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/xtls/xray-core/common/errors"
 	. "github.com/xtls/xray-core/common/retry"
 )
+
+func TestRetryBoundaries(t *testing.T) {
+	for _, strategy := range []ContextStrategy{Timed(-1, 0), ExponentialBackoff(0, 0)} {
+		if err := strategy.On(nil); err != ErrNilMethod {
+			t.Fatalf("On(nil) = %v", err)
+		}
+		if err := strategy.OnContext(nil, nil, nil); err != ErrNilMethod {
+			t.Fatalf("OnContext(nil) = %v", err)
+		}
+		never := func() error { t.Fatal("unexpected attempt"); return nil }
+		if err := strategy.On(never); errors.Cause(err) != ErrRetryFailed {
+			t.Fatalf("On with no attempts = %v", err)
+		}
+		if err := strategy.OnContext(nil, nil, never); errors.Cause(err) != ErrRetryFailed {
+			t.Fatalf("OnContext with no attempts = %v", err)
+		}
+	}
+}
+
+func TestCancelInRetryPredicate(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := Timed(1, 0).OnContext(ctx, func(error) bool {
+		cancel()
+		return true
+	}, func() error { return errorTestOnly })
+	if err != context.Canceled {
+		t.Fatalf("last predicate canceled, got %v", err)
+	}
+}
+
+func TestSharedBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		strategy := ExponentialBackoff(3, 100)
+		var wg sync.WaitGroup
+		for i := range 16 {
+			wg.Go(func() {
+				calls := 0
+				fn := func() error {
+					calls++
+					if calls == 3 {
+						return nil
+					}
+					return errorTestOnly
+				}
+				start := time.Now()
+				var err error
+				if i%2 == 0 {
+					err = strategy.On(fn)
+				} else {
+					err = strategy.OnContext(t.Context(), nil, fn)
+				}
+				if elapsed := time.Since(start); err != nil || elapsed != 100*time.Millisecond {
+					t.Errorf("elapsed = %v, err = %v", elapsed, err)
+				}
+			})
+		}
+		wg.Wait()
+	})
+}
 
 func TestOnContextStopsImmediatelyWhenContextAlreadyCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

@@ -1,13 +1,74 @@
 package task_test
 
 import (
+	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/xtls/xray-core/common"
 	. "github.com/xtls/xray-core/common/task"
 )
+
+func TestPeriodicInvalidConfig(t *testing.T) {
+	p := &Periodic{Interval: time.Second}
+	if err := p.Start(); err != ErrNilCallback {
+		t.Fatalf("nil Execute = %v", err)
+	}
+	p.Execute = func() error { t.Fatal("invalid periodic task ran"); return nil }
+	for _, interval := range []time.Duration{0, -time.Second} {
+		p.Interval = interval
+		if err := p.Start(); err != ErrInvalidInterval {
+			t.Fatalf("interval %v = %v", interval, err)
+		}
+	}
+}
+
+func TestPeriodicRestartDuringExecution(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		err  error
+	}{
+		{"success", nil},
+		{"failure", errors.New("old run failed")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int32
+				release := make(chan struct{})
+				p := &Periodic{Interval: time.Second, Execute: func() error {
+					if calls.Add(1) == 1 {
+						<-release
+						return test.err
+					}
+					return nil
+				}}
+				first := make(chan error, 1)
+				go func() { first <- p.Start() }()
+				synctest.Wait()
+				var wg sync.WaitGroup
+				for range 8 {
+					wg.Go(func() { common.Must(p.Close()) })
+				}
+				wg.Wait()
+				common.Must(p.Start())
+				common.Must(p.Start())
+				close(release)
+				if err := <-first; err != test.err {
+					t.Fatalf("old run returned %v", err)
+				}
+				time.Sleep(2500 * time.Millisecond)
+				common.Must(p.Close())
+				time.Sleep(2 * time.Second)
+				if got := calls.Load(); got != 4 {
+					t.Fatalf("two starts and two ticks, got %d calls", got)
+				}
+			})
+		})
+	}
+}
 
 func TestPeriodicTaskStop(t *testing.T) {
 	var value atomic.Int32

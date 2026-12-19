@@ -6,16 +6,21 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common"
-	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/common/task"
 )
 
 type Subscriber struct {
+	mu     sync.Mutex
 	buffer chan interface{}
-	done   *done.Instance
+	closed bool
 }
 
 func (s *Subscriber) push(msg interface{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 	select {
 	case s.buffer <- msg:
 	default:
@@ -27,11 +32,17 @@ func (s *Subscriber) Wait() <-chan interface{} {
 }
 
 func (s *Subscriber) Close() error {
-	return s.done.Close()
+	// Serialize with push, leaving already buffered messages available.
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *Subscriber) IsClosed() bool {
-	return s.done.Done()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
 }
 
 type Service struct {
@@ -84,7 +95,6 @@ func (s *Service) Cleanup() error {
 func (s *Service) Subscribe(name string) *Subscriber {
 	sub := &Subscriber{
 		buffer: make(chan interface{}, 16),
-		done:   done.New(),
 	}
 	s.Lock()
 	s.subs[name] = append(s.subs[name], sub)
@@ -98,8 +108,6 @@ func (s *Service) Publish(name string, message interface{}) {
 	defer s.RUnlock()
 
 	for _, sub := range s.subs[name] {
-		if !sub.IsClosed() {
-			sub.push(message)
-		}
+		sub.push(message)
 	}
 }
