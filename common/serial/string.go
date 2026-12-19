@@ -15,6 +15,9 @@ func ToString(v interface{}) string {
 	case string:
 		return value
 	case *string:
+		if value == nil {
+			return ""
+		}
 		return *value
 	case fmt.Stringer:
 		return value.String()
