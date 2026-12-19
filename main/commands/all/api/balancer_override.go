@@ -1,6 +1,8 @@
 package api
 
 import (
+	"errors"
+
 	routerService "github.com/xtls/xray-core/app/router/command"
 	"github.com/xtls/xray-core/main/commands/base"
 )
@@ -38,6 +40,22 @@ Example:
 }
 
 func executeBalancerOverride(cmd *base.Command, args []string) {
+	setSharedFlags(cmd)
+	r, err := parseBalancerOverride(cmd, args)
+	if err != nil {
+		base.Fatalf("%s", err)
+	}
+
+	conn, ctx, close := dialAPIServer()
+	defer close()
+
+	client := routerService.NewRoutingServiceClient(conn)
+	if _, err := client.OverrideBalancerTarget(ctx, r); err != nil {
+		base.Fatalf("failed to override balancer: %s", err)
+	}
+}
+
+func parseBalancerOverride(cmd *base.Command, args []string) (*routerService.OverrideBalancerTargetRequest, error) {
 	var (
 		balancer string
 		remove   bool
@@ -46,28 +64,20 @@ func executeBalancerOverride(cmd *base.Command, args []string) {
 	cmd.Flag.StringVar(&balancer, "balancer", "", "")
 	cmd.Flag.BoolVar(&remove, "r", false, "")
 	cmd.Flag.BoolVar(&remove, "remove", false, "")
-	setSharedFlags(cmd)
-	cmd.Flag.Parse(args)
-
+	if err := cmd.Flag.Parse(args); err != nil {
+		return nil, err
+	}
 	if balancer == "" {
-		base.Fatalf("balancer tag not specified")
+		return nil, errors.New("balancer tag not specified")
 	}
-
-	conn, ctx, close := dialAPIServer()
-	defer close()
-
-	client := routerService.NewRoutingServiceClient(conn)
-	target := ""
-	if !remove {
-		target = cmd.Flag.Args()[0]
+	if remove && cmd.Flag.NArg() != 0 {
+		return nil, errors.New("remove does not accept an outbound tag")
 	}
-	r := &routerService.OverrideBalancerTargetRequest{
+	if !remove && (cmd.Flag.NArg() != 1 || cmd.Flag.Arg(0) == "") {
+		return nil, errors.New("expected exactly one non-empty outbound tag")
+	}
+	return &routerService.OverrideBalancerTargetRequest{
 		BalancerTag: balancer,
-		Target:      target,
-	}
-
-	_, err := client.OverrideBalancerTarget(ctx, r)
-	if err != nil {
-		base.Fatalf("failed to perform balancer health checks: %s", err)
-	}
+		Target:      cmd.Flag.Arg(0),
+	}, nil
 }

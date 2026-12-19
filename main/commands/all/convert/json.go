@@ -37,17 +37,25 @@ Examples:
 	Run: executeTypedMessageToJson,
 }
 
-func executeTypedMessageToJson(cmd *base.Command, args []string) {
+func parseJSONInput(cmd *base.Command, args []string) (string, bool, error) {
 	var injectTypeInfo bool
 	cmd.Flag.BoolVar(&injectTypeInfo, "t", false, "")
 	cmd.Flag.BoolVar(&injectTypeInfo, "type", false, "")
-	cmd.Flag.Parse(args)
-
-	if cmd.Flag.NArg() < 1 {
-		base.Fatalf("empty input list")
+	if err := cmd.Flag.Parse(args); err != nil {
+		return "", false, err
 	}
+	if cmd.Flag.NArg() != 1 || cmd.Flag.Arg(0) == "" {
+		return "", false, fmt.Errorf("expected exactly one non-empty typedMessage input")
+	}
+	return cmd.Flag.Arg(0), injectTypeInfo, nil
+}
 
-	reader, err := confloader.LoadConfig(cmd.Flag.Arg(0))
+func executeTypedMessageToJson(cmd *base.Command, args []string) {
+	input, injectTypeInfo, err := parseJSONInput(cmd, args)
+	if err != nil {
+		base.Fatalf("%s", err)
+	}
+	reader, err := confloader.LoadConfig(input)
 	if err != nil {
 		base.Fatalf("failed to load config: %s", err)
 	}
