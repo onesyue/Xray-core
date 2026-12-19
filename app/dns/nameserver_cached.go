@@ -8,40 +8,86 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/signal/pubsub"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/dns"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 type CachedNameserver interface {
 	getCacheController() *CacheController
 
-	sendQuery(ctx context.Context, noResponseErrCh chan<- error, fqdn string, option dns.IPOption)
+	sendQuery(ctx context.Context, responses chan<- dnsResponse, fqdn string, option dns.IPOption) error
 }
 
-// queryIP is called from dns.Server->queryIPTimeout
+// One completion per family, including transport errors. Never let a failed
+// AAAA request consume the slot for an outstanding A request, or vice versa.
+type dnsResponse struct {
+	qtype dnsmessage.Type
+	rec   *IPRecord
+	err   error
+}
+
+// Each stream has one request and owns its deadline and cancellation.
+func (c *CacheController) sendRequests(ctx context.Context, reqs []*dnsRequest, responses chan<- dnsResponse,
+	protocol string, exchange func(context.Context, *dnsRequest) ([]byte, error),
+) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(5 * time.Second)
+	}
+	for _, req := range reqs {
+		go func() {
+			dnsCtx := session.ContextWithContent(ctx, &session.Content{Protocol: protocol, SkipDNSResolve: true})
+			dnsCtx, cancel := context.WithDeadline(dnsCtx, deadline)
+			defer cancel()
+			payload, err := exchange(dnsCtx, req)
+			var rec *IPRecord
+			if err == nil {
+				rec, err = parseResponse(payload, req)
+			}
+			if err == nil {
+				c.updateRecord(req, rec)
+			}
+			responses <- dnsResponse{req.reqType, rec, err}
+		}()
+	}
+}
+
+// Results may be shared by both the cache and concurrent singleflight callers.
+func cloneIPs(ips []net.IP) []net.IP {
+	if ips == nil {
+		return nil
+	}
+	out := make([]net.IP, len(ips))
+	for i, ip := range ips {
+		out[i] = append(net.IP(nil), ip...)
+	}
+	return out
+}
+
 func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
 	fqdn := Fqdn(domain)
 
 	cache := s.getCacheController()
+	if !option.IPv4Enable && !option.IPv6Enable {
+		return nil, 0, dns.ErrEmptyResponse
+	}
 	if !cache.disableCache {
 		if rec := cache.findRecords(fqdn); rec != nil {
 			ips, ttl, err := merge(option, rec.A, rec.AAAA)
-			if !go_errors.Is(err, errRecordNotFound) {
+			now := time.Now()
+			if (!option.IPv4Enable || cache.usable(rec.A, now)) && (!option.IPv6Enable || cache.usable(rec.AAAA, now)) {
 				if ttl > 0 {
-					errors.LogDebugInner(ctx, err, cache.name, " cache HIT ", fqdn, " -> ", ips)
-					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheHit, Elapsed: 0, Error: err})
-					return ips, uint32(ttl), err
+					errors.LogDebugInner(ctx, err, cache.name, " cache HIT ", fqdn)
+					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheHit, Error: err})
+					return cloneIPs(ips), uint32(ttl), err
 				}
-				if cache.serveStale && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl) {
-					errors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn, " -> ", ips)
-					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheOptimiste, Elapsed: 0, Error: err})
-					go pull(ctx, s, fqdn, option)
-					return ips, 1, err
-				}
+				errors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn)
+				log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheOptimiste, Error: err})
+				go pull(ctx, s, fqdn, option)
+				return cloneIPs(ips), 1, err
 			}
 		}
-	} else {
-		errors.LogDebug(ctx, "DNS cache is disabled. Querying IP for ", fqdn, " at ", cache.name)
 	}
 
 	return fetch(ctx, s, fqdn, option)
@@ -65,12 +111,27 @@ func fetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOp
 		key = key + "6"
 	}
 
-	v, _, _ := s.getCacheController().requestGroup.Do(key, func() (any, error) {
-		return doFetch(ctx, s, fqdn, option), nil
-	})
-	ret := v.(result)
-
-	return ret.ips, ret.ttl, ret.error
+	for retry := false; ; retry = true {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		done := s.getCacheController().requestGroup.DoChan(key, func() (any, error) {
+			ret := doFetch(ctx, s, fqdn, option)
+			return ret, ctx.Err()
+		})
+		select {
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		case v := <-done:
+			ret := v.Val.(result)
+			// If the caller that started a shared lookup left, let a live
+			// waiter take ownership once, within its own deadline.
+			if !retry && v.Shared && v.Err != nil && ret.error != nil && ctx.Err() == nil {
+				continue
+			}
+			return cloneIPs(ret.ips), ret.ttl, ret.error
+		}
+	}
 }
 
 type result struct {
@@ -80,94 +141,87 @@ type result struct {
 }
 
 func doFetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) result {
-	sub4, sub6 := s.getCacheController().registerSubscribers(fqdn, option)
-	defer closeSubscribers(sub4, sub6)
+	start := time.Now()
+	cache := s.getCacheController()
+	// Both workers must be able to finish even if their caller cancels.
+	responses := make(chan dnsResponse, 2)
+	if err := s.sendQuery(ctx, responses, fqdn, option); err != nil {
+		return result{error: err}
+	}
 
-	noResponseErrCh := make(chan error, 2)
-	onEvent := func(sub *pubsub.Subscriber) (*IPRecord, error) {
-		if sub == nil {
-			return nil, nil
-		}
+	var rec4, rec6 *IPRecord
+	var failure error
+	pending := 1
+	if option.IPv4Enable && option.IPv6Enable {
+		pending++
+	}
+	for ; pending > 0; pending-- {
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
-		case err := <-noResponseErrCh:
-			return nil, err
-		case msg := <-sub.Wait():
-			sub.Close()
-			return msg.(*IPRecord), nil // should panic
+			return result{error: ctx.Err()}
+		case response := <-responses:
+			if response.err != nil {
+				failure = response.err
+				continue
+			}
+			if response.qtype == dnsmessage.TypeA {
+				rec4 = response.rec
+			} else {
+				rec6 = response.rec
+			}
 		}
 	}
 
-	start := time.Now()
-	s.sendQuery(ctx, noResponseErrCh, fqdn, option)
-
-	rec4, err4 := onEvent(sub4)
-	rec6, err6 := onEvent(sub6)
-
-	var errs []error
-	if err4 != nil {
-		errs = append(errs, err4)
+	// A missing family means a miss during cache lookup, but an actual
+	// transport failure must not hide a successful parallel reply.
+	option.IPv4Enable = rec4 != nil
+	option.IPv6Enable = rec6 != nil
+	ips, ttl, err := merge(option, rec4, rec6)
+	if len(ips) == 0 && failure != nil {
+		err = failure
 	}
-	if err6 != nil {
-		errs = append(errs, err6)
-	}
-
-	ips, ttl, err := merge(option, rec4, rec6, errs...)
 	var rTTL uint32
 	if ttl > 0 {
 		rTTL = uint32(ttl)
-	} else if ttl == 0 && go_errors.Is(err, errRecordNotFound) {
-		rTTL = 0
-	} else { // edge case: where a fast rep's ttl expires during the rtt of a slower, parallel query
+	} else if len(ips) > 0 {
+		// The first reply can expire while waiting for the other family.
 		rTTL = 1
 	}
-
-	log.Record(&log.DNSLog{Server: s.getCacheController().name, Domain: fqdn, Result: ips, Status: log.DNSQueried, Elapsed: time.Since(start), Error: err})
+	log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSQueried, Elapsed: time.Since(start), Error: err})
 	return result{ips, rTTL, err}
 }
 
-func merge(option dns.IPOption, rec4 *IPRecord, rec6 *IPRecord, errs ...error) ([]net.IP, int32, error) {
-	var allIPs []net.IP
-	var rTTL int32 = dns.DefaultTTL
-
-	mergeReq := option.IPv4Enable && option.IPv6Enable
-
-	if option.IPv4Enable {
-		ips, ttl, err := rec4.getIPs() // it's safe
-		if !mergeReq || go_errors.Is(err, errRecordNotFound) {
-			return ips, ttl, err
-		}
-		if ttl < rTTL {
-			rTTL = ttl
-		}
-		if len(ips) > 0 {
-			allIPs = append(allIPs, ips...)
-		} else {
-			errs = append(errs, err)
-		}
+func merge(option dns.IPOption, rec4, rec6 *IPRecord) ([]net.IP, int64, error) {
+	if !option.IPv6Enable {
+		return rec4.getIPs()
 	}
-
-	if option.IPv6Enable {
-		ips, ttl, err := rec6.getIPs() // it's safe
-		if !mergeReq || go_errors.Is(err, errRecordNotFound) {
-			return ips, ttl, err
-		}
-		if ttl < rTTL {
-			rTTL = ttl
-		}
-		if len(ips) > 0 {
-			allIPs = append(allIPs, ips...)
-		} else {
-			errs = append(errs, err)
-		}
+	if !option.IPv4Enable {
+		return rec6.getIPs()
 	}
-
-	if len(allIPs) > 0 {
-		return allIPs, rTTL, nil
+	if rec4 == nil || rec6 == nil {
+		return nil, 0, errRecordNotFound
 	}
-	if len(errs) == 2 && go_errors.Is(errs[0], errs[1]) {
-		return nil, rTTL, errs[0]
+	ips4, ttl4, err4 := rec4.getIPs()
+	ips6, ttl6, err6 := rec6.getIPs()
+	// An uncacheable negative answer or a transient error has no TTL
+	// to contribute to the other family's successful result.
+	if err4 != nil && rec4.Expire.IsZero() && err6 == nil {
+		ttl4 = ttl6
 	}
-	return nil, rTTL, errors.Combine(errs...)
+	if err6 != nil && rec6.Expire.IsZero() && err4 == nil {
+		ttl6 = ttl4
+	}
+	ttl := min(int64(dns.DefaultTTL), ttl4, ttl6)
+	if len(ips4)+len(ips6) > 0 {
+		ips := make([]net.IP, 0, len(ips4)+len(ips6))
+		ips = append(ips, ips4...)
+		return append(ips, ips6...), ttl, nil
+	}
+	if go_errors.Is(err4, err6) || go_errors.Is(err6, dns.ErrEmptyResponse) {
+		return nil, ttl, err4
+	}
+	if go_errors.Is(err4, dns.ErrEmptyResponse) {
+		return nil, ttl, err6
+	}
+	return nil, ttl, errors.Combine(err4, err6)
 }

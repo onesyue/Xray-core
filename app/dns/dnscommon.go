@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"encoding/binary"
+	"io"
 	"math"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol/dns"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	dns_feature "github.com/xtls/xray-core/features/dns"
@@ -41,13 +43,15 @@ type IPRecord struct {
 	RawHeader *dnsmessage.Header
 }
 
-func (r *IPRecord) getIPs() ([]net.IP, int32, error) {
+func (r *IPRecord) getIPs() ([]net.IP, int64, error) {
 	if r == nil {
 		return nil, 0, errRecordNotFound
 	}
 
-	untilExpire := time.Until(r.Expire).Seconds()
-	ttl := int32(math.Ceil(untilExpire))
+	var ttl int64
+	if !r.Expire.IsZero() {
+		ttl = int64(math.Ceil(time.Until(r.Expire).Seconds()))
+	}
 
 	if r.RCode != dnsmessage.RCodeSuccess {
 		return nil, ttl, dns_feature.RCodeError(r.RCode)
@@ -64,7 +68,6 @@ var errRecordNotFound = errors.New("record not found")
 type dnsRequest struct {
 	reqType dnsmessage.Type
 	domain  string
-	start   time.Time
 	expire  time.Time
 	msg     *dnsmessage.Message
 }
@@ -146,7 +149,6 @@ func buildReqMsgs(domain string, option dns_feature.IPOption, reqIDGen func() ui
 	}
 
 	var reqs []*dnsRequest
-	now := time.Now()
 
 	if option.IPv4Enable {
 		msg := new(dnsmessage.Message)
@@ -159,7 +161,6 @@ func buildReqMsgs(domain string, option dns_feature.IPOption, reqIDGen func() ui
 		reqs = append(reqs, &dnsRequest{
 			reqType: dnsmessage.TypeA,
 			domain:  domain,
-			start:   now,
 			msg:     msg,
 		})
 	}
@@ -175,7 +176,6 @@ func buildReqMsgs(domain string, option dns_feature.IPOption, reqIDGen func() ui
 		reqs = append(reqs, &dnsRequest{
 			reqType: dnsmessage.TypeAAAA,
 			domain:  domain,
-			start:   now,
 			msg:     msg,
 		})
 	}
@@ -183,77 +183,144 @@ func buildReqMsgs(domain string, option dns_feature.IPOption, reqIDGen func() ui
 	return reqs, nil
 }
 
-// parseResponse parses DNS answers from the returned payload
-func parseResponse(payload []byte) (*IPRecord, error) {
+func packDNSFrame(req *dnsRequest) ([]byte, error) {
+	b, err := dns.PackMessage(req.msg)
+	if err != nil {
+		return nil, err
+	}
+	defer b.Release()
+	frame := make([]byte, 2, 2+int(b.Len()))
+	binary.BigEndian.PutUint16(frame, uint16(b.Len()))
+	return append(frame, b.Bytes()...), nil
+}
+
+// TCP and DoQ frame messages with a two-byte unsigned length. A short
+// frame is invalid even when the bytes received form a complete answer.
+func readDNSFrame(r io.Reader) ([]byte, error) {
+	var header [2]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return nil, err
+	}
+	payload := make([]byte, binary.BigEndian.Uint16(header[:]))
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+var errTruncated = errors.New("DNS 响应已截断")
+
+// Only a matching, complete reply can satisfy a request. UDP may retry a
+// truncated message with EDNS, even when its answer section is incomplete.
+func parseResponse(payload []byte, req *dnsRequest) (*IPRecord, error) {
 	var parser dnsmessage.Parser
 	h, err := parser.Start(payload)
 	if err != nil {
-		return nil, errors.New("failed to parse DNS response").Base(err)
+		return nil, err
 	}
-	if err := parser.SkipAllQuestions(); err != nil {
-		return nil, errors.New("failed to skip questions in DNS response").Base(err)
+	q, err := parser.Question()
+	if err != nil {
+		return nil, err
+	}
+	if !h.Response || h.ID != req.msg.ID || h.OpCode != req.msg.OpCode ||
+		q.Type != req.reqType || q.Class != dnsmessage.ClassINET || !strings.EqualFold(q.Name.String(), req.domain) {
+		return nil, errors.New("DNS 响应与请求不匹配")
+	}
+	if _, err := parser.Question(); err != dnsmessage.ErrSectionDone {
+		return nil, errors.New("DNS 响应包含多余的问题")
+	}
+	if h.Truncated {
+		return nil, errTruncated
 	}
 
-	now := time.Now()
-	ipRecord := &IPRecord{
-		ReqID:     h.ID,
-		RCode:     h.RCode,
-		RawHeader: &h,
+	rec := &IPRecord{ReqID: h.ID, RCode: h.RCode, RawHeader: &h}
+	if h.RCode != dnsmessage.RCodeSuccess && h.RCode != dnsmessage.RCodeNameError {
+		return rec, nil // Transient failures have no cache lifetime.
 	}
-	defer func() {
-		// set to default TTL if no valid TTL is found
-		if ipRecord.Expire.IsZero() {
-			ipRecord.Expire = now.Add(time.Second * dns_feature.DefaultTTL)
-		}
-	}()
 
-L:
+	ttl := uint32(math.MaxInt32)
 	for {
 		ah, err := parser.AnswerHeader()
-		if err != nil {
-			if err != dnsmessage.ErrSectionDone {
-				errors.LogInfoInner(context.Background(), err, "failed to parse answer section for domain: ", ah.Name.String())
-			}
+		if err == dnsmessage.ErrSectionDone {
 			break
 		}
-
-		ttl := ah.TTL
-		if ttl == 0 {
-			ttl = 1
+		if err != nil {
+			return nil, err
 		}
-		expire := now.Add(time.Duration(ttl) * time.Second)
-		if ipRecord.Expire.IsZero() || ipRecord.Expire.After(expire) {
-			ipRecord.Expire = expire
-		}
-
-		switch ah.Type {
-		case dnsmessage.TypeA:
-			ans, err := parser.AResource()
-			if err != nil {
-				errors.LogInfoInner(context.Background(), err, "failed to parse A record for domain: ", ah.Name)
-				break L
-			}
-			ipRecord.IP = append(ipRecord.IP, net.IPAddress(ans.A[:]).IP())
-		case dnsmessage.TypeAAAA:
-			ans, err := parser.AAAAResource()
-			if err != nil {
-				errors.LogInfoInner(context.Background(), err, "failed to parse AAAA record for domain: ", ah.Name)
-				break L
-			}
-			newIP := net.IPAddress(ans.AAAA[:]).IP()
-			if len(newIP) == net.IPv6len {
-				ipRecord.IP = append(ipRecord.IP, newIP)
-			}
-		default:
+		ttl = min(ttl, recordTTL(ah.TTL))
+		if ah.Type != q.Type || ah.Class != q.Class || h.RCode != dnsmessage.RCodeSuccess {
 			if err := parser.SkipAnswer(); err != nil {
-				errors.LogInfoInner(context.Background(), err, "failed to skip answer")
-				break L
+				return nil, err
 			}
 			continue
 		}
+		switch ah.Type {
+		case dnsmessage.TypeA:
+			if ah.Length != net.IPv4len {
+				return nil, errors.New("DNS 地址长度无效")
+			}
+			ans, err := parser.AResource()
+			if err != nil {
+				return nil, err
+			}
+			rec.IP = append(rec.IP, net.IPAddress(ans.A[:]).IP())
+		case dnsmessage.TypeAAAA:
+			if ah.Length != net.IPv6len {
+				return nil, errors.New("DNS 地址长度无效")
+			}
+			ans, err := parser.AAAAResource()
+			if err != nil {
+				return nil, err
+			}
+			if ip := net.IPAddress(ans.AAAA[:]).IP(); len(ip) == net.IPv6len {
+				rec.IP = append(rec.IP, ip)
+			}
+		}
 	}
 
-	return ipRecord, nil
+	if len(rec.IP) == 0 {
+		negative, err := negativeTTL(&parser)
+		if err != nil {
+			return nil, err
+		}
+		ttl = min(ttl, negative)
+	}
+	if ttl != 0 {
+		rec.Expire = time.Now().Add(time.Duration(ttl) * time.Second)
+	}
+	return rec, nil
+}
+
+// RFC 2181 section 8 treats a TTL with the high bit set as zero.
+func recordTTL(ttl uint32) uint32 {
+	if ttl > math.MaxInt32 {
+		return 0
+	}
+	return ttl
+}
+
+// RFC 2308 sections 3 and 5 limit negative caching to the lesser of
+// the authority SOA TTL and MINIMUM. No SOA means no negative cache.
+func negativeTTL(parser *dnsmessage.Parser) (uint32, error) {
+	for {
+		h, err := parser.AuthorityHeader()
+		if err == dnsmessage.ErrSectionDone {
+			return 0, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		if h.Type == dnsmessage.TypeSOA && h.Class == dnsmessage.ClassINET {
+			soa, err := parser.SOAResource()
+			if err != nil {
+				return 0, err
+			}
+			return min(recordTTL(h.TTL), recordTTL(soa.MinTTL)), nil
+		}
+		if err := parser.SkipAuthority(); err != nil {
+			return 0, err
+		}
+	}
 }
 
 // toDnsContext create a new background context with parent inbound, session and dns log

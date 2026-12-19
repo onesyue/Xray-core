@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"encoding/binary"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,7 +34,9 @@ type ClassicNameServer struct {
 
 type udpDnsRequest struct {
 	dnsRequest
-	ctx context.Context
+	ctx       context.Context
+	responses chan<- dnsResponse
+	stop      func() bool
 }
 
 // NewClassicNameServer creates udp server object for remote resolving.
@@ -80,8 +83,10 @@ func (s *ClassicNameServer) RequestsCleanup() error {
 	}
 
 	for id, req := range s.requests {
-		if req.expire.Before(now) {
+		if !now.Before(req.expire) {
 			delete(s.requests, id)
+			req.stop()
+			req.responses <- dnsResponse{req.reqType, nil, context.DeadlineExceeded}
 		}
 	}
 
@@ -94,62 +99,97 @@ func (s *ClassicNameServer) RequestsCleanup() error {
 
 // HandleResponse handles udp response packet from remote DNS server.
 func (s *ClassicNameServer) HandleResponse(ctx context.Context, packet *udp_proto.Packet) {
-	payload := packet.Payload
-	ipRec, err := parseResponse(payload.Bytes())
-	payload.Release()
-	if err != nil {
-		errors.LogErrorInner(ctx, err, s.Name(), " fail to parse responded DNS udp")
+	defer packet.Payload.Release()
+	payload := packet.Payload.Bytes()
+	if len(payload) < 2 {
+		return
+	}
+	id := binary.BigEndian.Uint16(payload)
+	s.RLock()
+	req := s.requests[id]
+	s.RUnlock()
+	if req == nil {
 		return
 	}
 
+	rec, err := parseResponse(payload, &req.dnsRequest)
+	if err != nil && err != errTruncated {
+		// A mismatched or malformed datagram must not consume the request.
+		return
+	}
+	if !s.removePending(req) {
+		return
+	}
+	req.stop()
+	if req.ctx.Err() != nil {
+		return
+	}
+	if !time.Now().Before(req.expire) {
+		err = context.DeadlineExceeded
+	}
+	if err == errTruncated && len(req.msg.Additionals) == 0 {
+		opt := dnsmessage.Resource{Body: &dnsmessage.OPTResource{}}
+		common.Must(opt.Header.SetEDNS0(1350, 0xfe00, true))
+		retry := *req
+		msg := *req.msg
+		msg.Additionals = []dnsmessage.Resource{opt}
+		msg.ID = s.newReqID()
+		retry.msg = &msg
+		s.dispatch(&retry)
+		return
+	}
+	if err == nil {
+		s.cacheController.updateRecord(&req.dnsRequest, rec)
+	}
+	req.responses <- dnsResponse{req.reqType, rec, err}
+}
+
+// The ID may have been reused while the reply was being parsed.
+func (s *ClassicNameServer) removePending(req *udpDnsRequest) bool {
 	s.Lock()
-	id := ipRec.ReqID
-	req, ok := s.requests[id]
-	if ok {
-		// remove the pending request
-		delete(s.requests, id)
+	defer s.Unlock()
+	if s.requests[req.msg.ID] != req {
+		return false
 	}
-	s.Unlock()
-	if !ok {
-		errors.LogErrorInner(ctx, err, s.Name(), " cannot find the pending request")
-		return
-	}
-
-	// if truncated, retry with EDNS0 option(udp payload size: 1350)
-	if ipRec.RawHeader.Truncated {
-		// if already has EDNS0 option, no need to retry
-		if len(req.msg.Additionals) == 0 {
-			// copy necessary meta data from original request
-			// and add EDNS0 option
-			opt := new(dnsmessage.Resource)
-			common.Must(opt.Header.SetEDNS0(1350, 0xfe00, true))
-			opt.Body = &dnsmessage.OPTResource{}
-			newMsg := *req.msg
-			newReq := *req
-			newMsg.Additionals = append(newMsg.Additionals, *opt)
-			newMsg.ID = s.newReqID()
-			newReq.msg = &newMsg
-			s.addPendingRequest(&newReq)
-			b, _ := dns.PackMessage(newReq.msg)
-			s.udpServer.Dispatch(toDnsContext(newReq.ctx, s.address.String()), *s.address, b)
-			return
-		}
-	}
-
-	s.cacheController.updateRecord(&req.dnsRequest, ipRec)
+	delete(s.requests, req.msg.ID)
+	return true
 }
 
 func (s *ClassicNameServer) newReqID() uint16 {
 	return uint16(atomic.AddUint32(&s.reqID, 1))
 }
 
-func (s *ClassicNameServer) addPendingRequest(req *udpDnsRequest) {
+func (s *ClassicNameServer) addPendingRequest(req *udpDnsRequest) bool {
 	s.Lock()
 	id := req.msg.ID
+	if s.requests[id] != nil {
+		s.Unlock()
+		return false
+	}
 	req.expire = time.Now().Add(time.Second * 8)
 	s.requests[id] = req
+	req.stop = context.AfterFunc(req.ctx, func() { s.removePending(req) })
 	s.Unlock()
-	common.Must(s.requestsCleanup.Start())
+	// Cancellation may have emptied the map before the first sweep.
+	_ = s.requestsCleanup.Start()
+	return true
+}
+
+func (s *ClassicNameServer) dispatch(req *udpDnsRequest) {
+	if req.ctx.Err() != nil {
+		return
+	}
+	b, err := dns.PackMessage(req.msg)
+	if err != nil {
+		req.responses <- dnsResponse{req.reqType, nil, err}
+		return
+	}
+	if !s.addPendingRequest(req) {
+		b.Release()
+		req.responses <- dnsResponse{req.reqType, nil, errors.New("DNS 请求编号冲突")}
+		return
+	}
+	s.udpServer.Dispatch(toDnsContext(req.ctx, s.address.String()), *s.address, b)
 }
 
 // getCacheController implements CachedNameserver.
@@ -158,39 +198,19 @@ func (s *ClassicNameServer) getCacheController() *CacheController {
 }
 
 // sendQuery implements CachedNameserver.
-func (s *ClassicNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- error, fqdn string, option dns_feature.IPOption) {
+func (s *ClassicNameServer) sendQuery(ctx context.Context, responses chan<- dnsResponse, fqdn string, option dns_feature.IPOption) error {
 	errors.LogInfo(ctx, s.Name(), " querying DNS for: ", fqdn)
 
 	reqs, err := buildReqMsgs(fqdn, option, s.newReqID, genEDNS0Options(s.clientIP, 0))
 	if err != nil {
 		errors.LogErrorInner(ctx, err, "failed to build dns query for ", fqdn)
-		if noResponseErrCh != nil {
-			if option.IPv4Enable {
-				noResponseErrCh <- err
-			}
-			if option.IPv6Enable {
-				noResponseErrCh <- err
-			}
-		}
-		return
+		return err
 	}
 
 	for _, req := range reqs {
-		udpReq := &udpDnsRequest{
-			dnsRequest: *req,
-			ctx:        ctx,
-		}
-		s.addPendingRequest(udpReq)
-		b, err := dns.PackMessage(req.msg)
-		if err != nil {
-			errors.LogErrorInner(ctx, err, "failed to pack dns query")
-			if noResponseErrCh != nil {
-				noResponseErrCh <- err
-			}
-			return
-		}
-		s.udpServer.Dispatch(toDnsContext(ctx, s.address.String()), *s.address, b)
+		s.dispatch(&udpDnsRequest{dnsRequest: *req, ctx: ctx, responses: responses})
 	}
+	return nil
 }
 
 // QueryIP implements Server.

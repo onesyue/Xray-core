@@ -26,7 +26,7 @@ type staticHandler struct{}
 
 func (*staticHandler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	ans := new(dns.Msg)
-	ans.Id = r.Id
+	ans.SetReply(r)
 
 	var clientIP net.IP
 
@@ -107,6 +107,13 @@ func (*staticHandler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 			rr, _ := dns.NewRR("Mijia\\ Cloud. IN A 127.0.0.1")
 			ans.Answer = append(ans.Answer, rr)
 		}
+	}
+	// The cache test needs a cacheable negative response for the other family.
+	if len(ans.Answer) == 0 {
+		ans.Ns = []dns.RR{&dns.SOA{
+			Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 60},
+			Ns:  "ns.test.", Mbox: "hostmaster.test.", Minttl: 60,
+		}}
 	}
 	w.WriteMsg(ans)
 }
