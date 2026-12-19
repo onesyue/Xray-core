@@ -41,3 +41,42 @@ func TestPoolForCapacity(t *testing.T) {
 		}
 	}
 }
+
+func TestBucketSize(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		size int32
+		want int32
+	}{
+		{"negative", -1, 0},
+		{"zero", 0, 2048},
+		{"2 KiB", 2048, 2048},
+		{"above 2 KiB", 2049, 8192},
+		{"8 KiB", 8192, 8192},
+		{"above 8 KiB", 8193, 32768},
+		{"32 KiB", 32768, 32768},
+		{"above 32 KiB", 32769, 131072},
+		{"128 KiB", 131072, 131072},
+		{"oversized", 131073, 0},
+		{"max int32", math.MaxInt32, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := BucketSize(tt.size)
+			if got != tt.want || ok != (tt.want != 0) || ok != (GetPool(tt.size) != nil) {
+				t.Fatalf("BucketSize(%d) = (%d, %t), want capacity %d and agreement with GetPool", tt.size, got, ok, tt.want)
+			}
+			if !ok {
+				return
+			}
+			for range 16 {
+				b := Alloc(tt.size)
+				if len(b) != int(got) || cap(b) != int(got) {
+					t.Fatalf("Alloc(%d) len/cap = %d/%d, want %d/%d", tt.size, len(b), cap(b), got, got)
+				}
+				b[0] = 1
+				Free(b[:1])
+			}
+		})
+	}
+}

@@ -45,6 +45,15 @@ func bucketIndex(size int32) int {
 	return -1
 }
 
+// BucketSize reports the capacity of the smallest pool that fits size,
+// without acquiring a buffer. Negative and oversized requests return (0, false).
+func BucketSize(size int32) (int32, bool) {
+	if idx := bucketIndex(size); idx >= 0 {
+		return poolSize[idx], true
+	}
+	return 0, false
+}
+
 // GetPool returns the smallest pool that fits size, or nil for negative
 // sizes and sizes larger than the largest pool.
 //
