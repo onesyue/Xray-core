@@ -26,6 +26,10 @@ func TestConcurrentShutdown(t *testing.T) {
 		if n := w.Len(); n != 0 && n != 4 {
 			t.Errorf("buffered %d bytes, want 0 or 4", n)
 		}
+		mark := r.BufferWatermark()
+		if mark.LimitBytes != -1 || mark.Full || (mark.Interrupted && (!mark.Closed || mark.BufferedBytes != 0)) {
+			t.Errorf("inconsistent watermark during shutdown: %+v", mark)
+		}
 	})
 	wg.Go(func() {
 		<-start
