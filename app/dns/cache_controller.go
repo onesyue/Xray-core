@@ -4,6 +4,7 @@ import (
 	"context"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -20,6 +21,18 @@ const (
 	migrationBatchSize      = 4096
 )
 
+// CacheStats counts lookups on one resolver. Hits (including fresh negative
+// answers), misses and stale serves are disjoint. Bypasses and background
+// refreshes do not count as lookups. UpstreamErrors counts failed family
+// requests, including refreshes, independently of the number of waiters.
+type CacheStats struct {
+	Hits, Misses, StaleServes, UpstreamErrors uint64
+}
+
+type cacheCounters struct {
+	hits, misses, staleServes, upstreamErrors atomic.Uint64
+}
+
 type CacheController struct {
 	name            string
 	disableCache    bool
@@ -33,6 +46,17 @@ type CacheController struct {
 	cacheCleanup  *task.Periodic
 	highWatermark int
 	requestGroup  singleflight.Group
+	stats         cacheCounters
+}
+
+// Stats returns a read-only snapshot. Counters are sampled independently.
+func (c *CacheController) Stats() CacheStats {
+	return CacheStats{
+		Hits:           c.stats.hits.Load(),
+		Misses:         c.stats.misses.Load(),
+		StaleServes:    c.stats.staleServes.Load(),
+		UpstreamErrors: c.stats.upstreamErrors.Load(),
+	}
 }
 
 func NewCacheController(name string, disableCache bool, serveStale bool, serveExpiredTTL uint32) *CacheController {

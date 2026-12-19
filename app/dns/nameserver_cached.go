@@ -78,16 +78,19 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
 			now := time.Now()
 			if (!option.IPv4Enable || cache.usable(rec.A, now)) && (!option.IPv6Enable || cache.usable(rec.AAAA, now)) {
 				if ttl > 0 {
+					cache.stats.hits.Add(1)
 					errors.LogDebugInner(ctx, err, cache.name, " cache HIT ", fqdn)
 					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheHit, Error: err})
 					return cloneIPs(ips), uint32(ttl), err
 				}
+				cache.stats.staleServes.Add(1)
 				errors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn)
 				log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheOptimiste, Error: err})
 				go pull(ctx, s, fqdn, option)
 				return cloneIPs(ips), 1, err
 			}
 		}
+		cache.stats.misses.Add(1)
 	}
 
 	return fetch(ctx, s, fqdn, option)
@@ -158,11 +161,20 @@ func doFetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IP
 	for ; pending > 0; pending-- {
 		select {
 		case <-ctx.Done():
+			if ctx.Err() == context.DeadlineExceeded {
+				cache.stats.upstreamErrors.Add(uint64(pending))
+			}
 			return result{error: ctx.Err()}
 		case response := <-responses:
 			if response.err != nil {
+				if ctx.Err() != context.Canceled && !go_errors.Is(response.err, context.Canceled) {
+					cache.stats.upstreamErrors.Add(1)
+				}
 				failure = response.err
 				continue
+			}
+			if code := response.rec.RCode; code != dnsmessage.RCodeSuccess && code != dnsmessage.RCodeNameError {
+				cache.stats.upstreamErrors.Add(1)
 			}
 			if response.qtype == dnsmessage.TypeA {
 				rec4 = response.rec

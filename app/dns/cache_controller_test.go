@@ -225,6 +225,9 @@ func TestFetchCanceled(t *testing.T) {
 			if err := <-remaining; err != nil {
 				t.Fatal("unrelated cancellation propagated")
 			}
+			if c.Stats() != (CacheStats{Misses: 2}) {
+				t.Fatal("cancellation counted as a failure")
+			}
 		})
 	}
 }
@@ -275,6 +278,69 @@ func TestLegacyFakeDNSFamilies(t *testing.T) {
 				t.Fatal("wrong address family")
 			}
 		})
+	}
+}
+
+func TestCacheStats(t *testing.T) {
+	c := testCache(t, true, 90)
+	v4 := dns.IPOption{IPv4Enable: true}
+	initial := c.Stats()
+	negative := &IPRecord{RCode: dnsmessage.RCodeNameError, Expire: time.Now().Add(time.Hour)}
+	c.ips[testDomain] = &record{A: negative}
+	s := stubResolver{c, func(_ context.Context, out chan<- dnsResponse) error {
+		out <- dnsResponse{dnsmessage.TypeA, &IPRecord{RCode: dnsmessage.RCodeServerFailure}, nil}
+		return nil
+	}}
+	if _, _, err := queryIP(t.Context(), s, testDomain, v4); !errors.Is(err, dns.RCodeError(dnsmessage.RCodeNameError)) {
+		t.Fatal("fresh negative miss")
+	}
+	c.ips[testDomain] = &record{A: &IPRecord{Expire: time.Now().Add(-time.Second)}}
+	if _, _, err := queryIP(t.Context(), s, testDomain, v4); !errors.Is(err, dns.RCodeError(dnsmessage.RCodeServerFailure)) {
+		t.Fatal("served stale negative")
+	}
+	refresh := make(chan context.Context, 1)
+	s.send = func(ctx context.Context, out chan<- dnsResponse) error {
+		refresh <- ctx
+		out <- dnsResponse{dnsmessage.TypeA, nil, errors.New("transport")}
+		return nil
+	}
+	c.ips[testDomain] = &record{A: testAnswer(time.Now().Add(-time.Second))}
+	if ips, ttl, err := queryIP(t.Context(), s, testDomain, v4); err != nil || ttl != 1 || len(ips) != 1 {
+		t.Fatal("optimistic answer lost")
+	}
+	<-(<-refresh).Done()
+	if initial != (CacheStats{}) || c.Stats() != (CacheStats{Hits: 1, Misses: 1, StaleServes: 1, UpstreamErrors: 2}) {
+		t.Fatal("incorrect snapshot")
+	}
+}
+
+func TestCacheStatsBypass(t *testing.T) {
+	c := NewCacheController("test", true, false, 0)
+	s := stubResolver{c, func(_ context.Context, out chan<- dnsResponse) error {
+		out <- dnsResponse{dnsmessage.TypeA, &IPRecord{RCode: dnsmessage.RCodeNameError}, nil}
+		out <- dnsResponse{dnsmessage.TypeAAAA, &IPRecord{}, nil}
+		return nil
+	}}
+	_, _, _ = queryIP(t.Context(), s, testDomain, dns.IPOption{IPv4Enable: true, IPv6Enable: true})
+	if c.Stats() != (CacheStats{}) {
+		t.Fatal("bypass or negative answer counted as a miss or failure")
+	}
+}
+
+func TestCacheStatsConcurrent(t *testing.T) {
+	c := testCache(t, false, 0)
+	c.ips[testDomain] = &record{A: testAnswer(time.Now().Add(time.Hour))}
+	s := stubResolver{cache: c}
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			_, _, _ = queryIP(t.Context(), s, testDomain, dns.IPOption{IPv4Enable: true})
+			_ = c.Stats()
+		})
+	}
+	wg.Wait()
+	if c.Stats() != (CacheStats{Hits: 32}) {
+		t.Fatal("concurrent hits lost")
 	}
 }
 
