@@ -33,20 +33,31 @@ func init() {
 	}
 }
 
-// GetPool returns a sync.Pool that generates bytes array with at least the given size.
-// It may return nil if no such pool exists.
+func bucketIndex(size int32) int {
+	if size < 0 {
+		return -1
+	}
+	for idx, ps := range poolSize {
+		if size <= ps {
+			return idx
+		}
+	}
+	return -1
+}
+
+// GetPool returns the smallest pool that fits size, or nil for negative
+// sizes and sizes larger than the largest pool.
 //
 // xray:api:stable
 func GetPool(size int32) *sync.Pool {
-	for idx, ps := range poolSize {
-		if size <= ps {
-			return &pool[idx]
-		}
+	if idx := bucketIndex(size); idx >= 0 {
+		return &pool[idx]
 	}
 	return nil
 }
 
 // Alloc returns a byte slice with at least the given size. Minimum size of returned slice is 2048.
+// Negative sizes return nil. Sizes above the largest bucket are allocated directly.
 //
 // xray:api:stable
 func Alloc(size int32) []byte {
@@ -54,19 +65,26 @@ func Alloc(size int32) []byte {
 	if pool != nil {
 		return pool.Get().([]byte)
 	}
+	if size < 0 {
+		return nil
+	}
 	return make([]byte, size)
 }
 
-// Free puts a byte slice into the internal pool.
+func poolForCapacity(capacity int) *sync.Pool {
+	for i := numPools - 1; i >= 0; i-- {
+		if capacity == int(poolSize[i]) {
+			return &pool[i]
+		}
+	}
+	return nil
+}
+
+// Free returns a slice to its pool only if its capacity matches a bucket.
 //
 // xray:api:stable
 func Free(b []byte) {
-	size := int32(cap(b))
-	b = b[0:cap(b)]
-	for i := numPools - 1; i >= 0; i-- {
-		if size >= poolSize[i] {
-			pool[i].Put(b)
-			return
-		}
+	if p := poolForCapacity(cap(b)); p != nil {
+		p.Put(b[:cap(b)])
 	}
 }

@@ -3,6 +3,7 @@ package errors // import "github.com/xtls/xray-core/common/errors"
 
 import (
 	"context"
+	"reflect"
 	"runtime"
 	"strings"
 
@@ -51,9 +52,9 @@ func (err *Error) Error() string {
 	return builder.String()
 }
 
-// Unwrap implements hasInnerError.Unwrap()
+// Unwrap returns the underlying error, or nil for a nil receiver.
 func (err *Error) Unwrap() error {
-	if err.inner == nil {
+	if err == nil {
 		return nil
 	}
 	return err.inner
@@ -154,22 +155,31 @@ func doLog(ctx context.Context, inner error, severity log.Severity, msg ...inter
 	})
 }
 
-// Cause returns the root cause of this error.
+// Cause follows single-error wrappers to the root cause. A nil error
+// pointer has no cause, even when held in a non-nil error interface.
 func Cause(err error) error {
-	if err == nil {
-		return nil
-	}
-L:
 	for {
-		switch inner := err.(type) {
-		case hasInnerError:
-			if inner.Unwrap() == nil {
-				break L
+		var next error
+		if e, ok := err.(*Error); ok {
+			if e == nil {
+				return nil
 			}
-			err = inner.Unwrap()
-		default:
-			break L
+			next = e.inner
+		} else {
+			// Foreign wrappers may dereference their receiver in Unwrap.
+			v := reflect.ValueOf(err)
+			if v.Kind() == reflect.Pointer && v.IsNil() {
+				return nil
+			}
+			wrapper, ok := err.(hasInnerError)
+			if !ok {
+				return err
+			}
+			next = wrapper.Unwrap()
 		}
+		if next == nil {
+			return err
+		}
+		err = next
 	}
-	return err
 }

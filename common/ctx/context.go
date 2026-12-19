@@ -16,8 +16,11 @@ func ContextWithID(ctx context.Context, id ID) context.Context {
 	return context.WithValue(ctx, idSessionKey, id)
 }
 
-// IDFromContext returns ID in this context, or 0 if not contained.
+// IDFromContext returns the session ID, or 0 for a nil context or missing ID.
 func IDFromContext(ctx context.Context) ID {
+	if ctx == nil {
+		return 0
+	}
 	if id, ok := ctx.Value(idSessionKey).(ID); ok {
 		return id
 	}
