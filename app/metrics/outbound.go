@@ -15,18 +15,25 @@ import (
 
 // OutboundListener is a net.Listener for listening metrics http connections.
 type OutboundListener struct {
+	mu     sync.Mutex
 	buffer chan net.Conn
 	done   *done.Instance
 }
 
 func (l *OutboundListener) add(conn net.Conn) {
-	select {
-	case l.buffer <- conn:
-	case <-l.done.Wait():
-		conn.Close()
-	default:
-		conn.Close()
+	// Serialize admission with shutdown. A select on both a writable
+	// buffer and a closed done channel can otherwise enqueue after draining.
+	l.mu.Lock()
+	if !l.done.Done() {
+		select {
+		case l.buffer <- conn:
+			l.mu.Unlock()
+			return
+		default:
+		}
 	}
+	l.mu.Unlock()
+	conn.Close()
 }
 
 // Accept implements net.Listener.
@@ -41,7 +48,9 @@ func (l *OutboundListener) Accept() (net.Conn, error) {
 
 // Close implement net.Listener.
 func (l *OutboundListener) Close() error {
+	l.mu.Lock()
 	common.Must(l.done.Close())
+	l.mu.Unlock()
 L:
 	for {
 		select {
@@ -74,7 +83,7 @@ type Outbound struct {
 func (co *Outbound) Dispatch(ctx context.Context, link *transport.Link) {
 	co.access.RLock()
 
-	if co.closed {
+	if co.closed || ctx.Err() != nil {
 		common.Interrupt(link.Reader)
 		common.Interrupt(link.Writer)
 		co.access.RUnlock()
@@ -85,7 +94,13 @@ func (co *Outbound) Dispatch(ctx context.Context, link *transport.Link) {
 	c := cnc.NewConnection(cnc.ConnectionInputMulti(link.Writer), cnc.ConnectionOutputMulti(link.Reader), cnc.ConnectionOnClose(closeSignal))
 	co.listener.add(c)
 	co.access.RUnlock()
-	<-closeSignal.Wait()
+	select {
+	case <-closeSignal.Wait():
+	case <-ctx.Done():
+		c.Close()
+	case <-co.listener.done.Wait():
+		c.Close()
+	}
 }
 
 // Tag implements outbound.Handler.
