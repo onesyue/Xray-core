@@ -18,6 +18,9 @@ func TestActivityTimerConcurrentFinish(t *testing.T) {
 		var timer *ActivityTimer
 		timer = CancelAfterInactivity(t.Context(), func() {
 			calls.Add(1)
+			if got := timer.Snapshot(); !got.Finished || got.Timeout != -time.Second || got.UpdatePending {
+				t.Errorf("during cancellation = %+v", got)
+			}
 			timer.SetTimeout(0)
 		}, time.Hour)
 		var wg sync.WaitGroup
@@ -25,6 +28,7 @@ func TestActivityTimerConcurrentFinish(t *testing.T) {
 			wg.Go(func() {
 				timer.Update()
 				timer.SetTimeout(time.Second)
+				_ = timer.Snapshot()
 				timer.SetTimeout(-time.Second)
 			})
 		}
@@ -42,8 +46,8 @@ func TestActivityTimerConcurrentFinish(t *testing.T) {
 
 func TestActivityTimerWindow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		CancelAfterInactivity(nil, nil, 0)
-		CancelAfterInactivity(nil, nil, time.Second)
+		CancelAfterInactivity(t.Context(), nil, 0)
+		CancelAfterInactivity(t.Context(), nil, time.Second)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		timer := CancelAfterInactivity(ctx, cancel, time.Second)
@@ -108,4 +112,25 @@ func TestActivityTimerZeroTimeout(t *testing.T) {
 		t.Error("context not done")
 	}
 	runtime.KeepAlive(timer)
+}
+
+func TestActivitySnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		timer := CancelAfterInactivity(t.Context(), nil, time.Second)
+		timer.Update()
+		want := ActivitySnapshot{Timeout: time.Second, UpdatePending: true}
+		if got := timer.Snapshot(); got != want {
+			t.Fatalf("before tick = %+v", got)
+		}
+		time.Sleep(1500 * time.Millisecond)
+		want.UpdatePending = false
+		if got := timer.Snapshot(); got != want {
+			t.Fatalf("snapshot consumed the update: %+v", got)
+		}
+		time.Sleep(time.Second)
+		want.Finished = true
+		if got := timer.Snapshot(); got != want {
+			t.Fatalf("expired = %+v", got)
+		}
+	})
 }

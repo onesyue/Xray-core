@@ -17,14 +17,14 @@ func TestRetryBoundaries(t *testing.T) {
 		if err := strategy.On(nil); err != ErrNilMethod {
 			t.Fatalf("On(nil) = %v", err)
 		}
-		if err := strategy.OnContext(nil, nil, nil); err != ErrNilMethod {
+		if err := strategy.OnContext(t.Context(), nil, nil); err != ErrNilMethod {
 			t.Fatalf("OnContext(nil) = %v", err)
 		}
 		never := func() error { t.Fatal("unexpected attempt"); return nil }
 		if err := strategy.On(never); errors.Cause(err) != ErrRetryFailed {
 			t.Fatalf("On with no attempts = %v", err)
 		}
-		if err := strategy.OnContext(nil, nil, never); errors.Cause(err) != ErrRetryFailed {
+		if err := strategy.OnContext(t.Context(), nil, never); errors.Cause(err) != ErrRetryFailed {
 			t.Fatalf("OnContext with no attempts = %v", err)
 		}
 	}

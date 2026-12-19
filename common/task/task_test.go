@@ -22,10 +22,11 @@ func TestTaskNilCallbacks(t *testing.T) {
 		t.Fatal("ParallelForN accepted nil callback")
 	}
 	var called atomic.Bool
-	if err := Run(nil, func() error { called.Store(true); return nil }, nil); err != ErrNilCallback || called.Load() {
+	if err := Run(t.Context(), func() error { called.Store(true); return nil }, nil); err != ErrNilCallback || called.Load() {
 		t.Fatalf("invalid group started or returned %v", err)
 	}
-	if err := Run(nil, ok); err != nil {
+	var nilContext context.Context
+	if err := Run(nilContext, ok); err != nil {
 		t.Fatalf("nil context = %v", err)
 	}
 }

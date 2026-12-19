@@ -38,12 +38,10 @@ func TestPeriodicRestartDuringExecution(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var calls atomic.Int32
 				release := make(chan struct{})
-				p := &Periodic{Interval: time.Second, Execute: func() error {
-					if calls.Add(1) == 1 {
-						<-release
-						return test.err
-					}
-					return nil
+				p := &Periodic{Interval: time.Hour, Execute: func() error {
+					calls.Add(1)
+					<-release
+					return test.err
 				}}
 				first := make(chan error, 1)
 				go func() { first <- p.Start() }()
@@ -53,6 +51,11 @@ func TestPeriodicRestartDuringExecution(t *testing.T) {
 					wg.Go(func() { common.Must(p.Close()) })
 				}
 				wg.Wait()
+				p.Interval = time.Second
+				p.Execute = func() error {
+					calls.Add(1)
+					return nil
+				}
 				common.Must(p.Start())
 				common.Must(p.Start())
 				close(release)

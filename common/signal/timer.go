@@ -83,3 +83,23 @@ func CancelAfterInactivity(ctx context.Context, cancel context.CancelFunc, timeo
 	timer.SetTimeout(timeout)
 	return timer
 }
+
+// ActivitySnapshot describes the current inactivity window. A finished timer
+// with a non-positive Timeout was stopped explicitly. A positive Timeout means
+// it expired without activity. Finished does not wait for the callback to return.
+type ActivitySnapshot struct {
+	Timeout       time.Duration
+	UpdatePending bool
+	Finished      bool
+}
+
+// Snapshot reads existing state without consuming an update or resetting the timer.
+func (t *ActivityTimer) Snapshot() ActivitySnapshot {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return ActivitySnapshot{
+		Timeout:       t.timeout,
+		UpdatePending: !t.finished && t.updated.Load(),
+		Finished:      t.finished,
+	}
+}
