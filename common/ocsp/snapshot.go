@@ -5,7 +5,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/xtls/xray-core/common/platform/filesystem"
 	"golang.org/x/crypto/ocsp"
 )
 
@@ -34,7 +33,7 @@ type CacheSnapshot struct {
 // SnapshotCache inspects a single cached response at now without refreshing it.
 // It checks encoding and freshness only, without an issuer or a trust decision.
 func SnapshotCache(path string, now time.Time) CacheSnapshot {
-	data, err := filesystem.ReadFile(path)
+	data, err := readCacheFile(path)
 	if os.IsNotExist(err) {
 		return CacheSnapshot{State: CacheMissing}
 	}
@@ -47,7 +46,7 @@ func SnapshotCache(path string, now time.Time) CacheSnapshot {
 func inspectResponse(data []byte, leaf, issuer *x509.Certificate, now time.Time) CacheSnapshot {
 	s := CacheSnapshot{SizeBytes: len(data), State: CacheMalformed}
 	resp, err := ocsp.ParseResponseForCert(data, leaf, issuer)
-	if err != nil || resp.ThisUpdate.IsZero() ||
+	if err != nil || len(resp.Signature) == 0 || resp.ThisUpdate.IsZero() ||
 		(!resp.NextUpdate.IsZero() && !resp.NextUpdate.After(resp.ThisUpdate)) {
 		return s
 	}

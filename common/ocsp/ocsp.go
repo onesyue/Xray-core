@@ -2,19 +2,52 @@ package ocsp
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
+	"sync"
+	"time"
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/platform/filesystem"
 	"golang.org/x/crypto/ocsp"
 )
 
-func GetOCSPForFile(path string) ([]byte, error) {
+// Keep file handles closed during replacement on platforms where an open
+// reader prevents a rename. Never hold this lock across an OCSP request.
+var cacheFiles sync.RWMutex
+
+func readCacheFile(path string) ([]byte, error) {
+	cacheFiles.RLock()
+	defer cacheFiles.RUnlock()
 	return filesystem.ReadFile(path)
+}
+
+// GetOCSPForFile checks a single response's encoding and time window without
+// authenticating it against an issuer.
+func GetOCSPForFile(path string) ([]byte, error) {
+	return readCache(path, nil, nil)
+}
+
+func readCache(path string, leaf, issuer *x509.Certificate) ([]byte, error) {
+	data, err := readCacheFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return validateResponse(data, leaf, issuer)
+}
+
+func validateResponse(data []byte, leaf, issuer *x509.Certificate) ([]byte, error) {
+	state := inspectResponse(data, leaf, issuer, time.Now()).State
+	// nextUpdate is optional. Preserve responses without an explicit expiry.
+	if state != CacheFresh && state != CacheNoNextUpdate {
+		return nil, errors.New("OCSP 响应校验失败，", string(state))
+	}
+	return data, nil
 }
 
 func CheckOCSPFileIsNotExist(path string) bool {
@@ -25,70 +58,109 @@ func CheckOCSPFileIsNotExist(path string) bool {
 	return false
 }
 
+// GetOCSPStapling keeps cache hits offline. A leaf selects the matching serial.
+// Supplying its issuer also enables signature verification on cache hits.
 func GetOCSPStapling(cert [][]byte, path string) ([]byte, error) {
-	ocspData, err := GetOCSPForFile(path)
-	if err != nil {
-		ocspData, err = GetOCSPForCert(cert)
-		if err != nil {
-			return nil, err
-		}
-		if !CheckOCSPFileIsNotExist(path) {
-			err = os.Remove(path)
-			if err != nil {
-				return nil, err
-			}
-		}
-		newFile, err := os.Create(path)
-		if err != nil {
-			return nil, err
-		}
-		newFile.Write(ocspData)
-		defer newFile.Close()
+	if len(cert) == 0 {
+		return GetOCSPForFile(path)
 	}
-	return ocspData, nil
+	leaf, issuer, err := parseChain(cert)
+	if err != nil {
+		return nil, err
+	}
+	if data, err := readCache(path, leaf, issuer); err == nil {
+		return data, nil
+	}
+	data, err := fetchResponse(leaf, issuer)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeCache(path, data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// Publish only complete responses. Readers can keep using the previous file
+// while a refresh is in progress, even if the write or rename fails.
+func writeCache(path string, data []byte) error {
+	// Match os.Create for new files and respect tighter existing permissions.
+	mode := os.FileMode(0666)
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+		mode = info.Mode().Perm()
+	}
+	tmp := filepath.Join(filepath.Dir(path), ".ocsp-"+rand.Text())
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	cacheFiles.Lock()
+	defer cacheFiles.Unlock()
+	return os.Rename(tmp, path)
 }
 
 func GetOCSPForCert(cert [][]byte) ([]byte, error) {
+	leaf, issuer, err := parseChain(cert)
+	if err != nil {
+		return nil, err
+	}
+	return fetchResponse(leaf, issuer)
+}
+
+func parseChain(cert [][]byte) (leaf, issuer *x509.Certificate, err error) {
 	bundle := new(bytes.Buffer)
 	for _, derBytes := range cert {
 		err := pem.Encode(bundle, &pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	pemBundle := bundle.Bytes()
-
-	certificates, err := parsePEMBundle(pemBundle)
+	certificates, err := parsePEMBundle(bundle.Bytes())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	issuedCert := certificates[0]
+	if len(certificates) > 1 {
+		issuer = certificates[1]
+	}
+	return certificates[0], issuer, nil
+}
+
+func fetchResponse(issuedCert, issuerCert *x509.Certificate) ([]byte, error) {
 	if len(issuedCert.OCSPServer) == 0 {
-		return nil, errors.New("no OCSP server specified in cert")
+		return nil, errors.New("证书未指定 OCSP 服务器")
 	}
-	if len(certificates) == 1 {
+	if issuerCert == nil {
 		if len(issuedCert.IssuingCertificateURL) == 0 {
-			return nil, errors.New("no issuing certificate URL")
+			return nil, errors.New("证书未指定颁发者证书地址")
 		}
 		resp, errC := http.Get(issuedCert.IssuingCertificateURL[0])
 		if errC != nil {
-			return nil, errors.New("no issuing certificate URL")
+			return nil, errors.New("获取颁发者证书失败")
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, errors.New("获取颁发者证书失败，状态码为 ", resp.StatusCode)
+		}
 
 		issuerBytes, errC := io.ReadAll(resp.Body)
 		if errC != nil {
 			return nil, errors.New(errC)
 		}
 
-		issuerCert, errC := x509.ParseCertificate(issuerBytes)
+		issuerCert, errC = x509.ParseCertificate(issuerBytes)
 		if errC != nil {
 			return nil, errors.New(errC)
 		}
-
-		certificates = append(certificates, issuerCert)
 	}
-	issuerCert := certificates[1]
 
 	ocspReq, err := ocsp.CreateRequest(issuedCert, issuerCert, nil)
 	if err != nil {
@@ -97,14 +169,17 @@ func GetOCSPForCert(cert [][]byte) ([]byte, error) {
 	reader := bytes.NewReader(ocspReq)
 	req, err := http.Post(issuedCert.OCSPServer[0], "application/ocsp-request", reader)
 	if err != nil {
-		return nil, errors.New(err)
+		return nil, errors.New("请求 OCSP 响应失败")
 	}
 	defer req.Body.Close()
+	if req.StatusCode != http.StatusOK {
+		return nil, errors.New("请求 OCSP 响应失败，状态码为 ", req.StatusCode)
+	}
 	ocspResBytes, err := io.ReadAll(req.Body)
 	if err != nil {
 		return nil, errors.New(err)
 	}
-	return ocspResBytes, nil
+	return validateResponse(ocspResBytes, issuedCert, issuerCert)
 }
 
 // parsePEMBundle parses a certificate bundle from top to bottom and returns
@@ -129,7 +204,7 @@ func parsePEMBundle(bundle []byte) ([]*x509.Certificate, error) {
 	}
 
 	if len(certificates) == 0 {
-		return nil, errors.New("no certificates were found while parsing the bundle")
+		return nil, errors.New("证书链中没有证书")
 	}
 
 	return certificates, nil
