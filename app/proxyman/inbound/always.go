@@ -53,6 +53,9 @@ type AlwaysOnInboundHandler struct {
 }
 
 func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *proxyman.ReceiverConfig, proxyConfig interface{}) (*AlwaysOnInboundHandler, error) {
+	if receiverConfig == nil || proxyConfig == nil {
+		return nil, errors.New("入站处理器配置不完整")
+	}
 	sniffingRequest, err := proxyman.BuildSniffingRequest(receiverConfig.SniffingSettings)
 	if err != nil {
 		return nil, err
@@ -203,9 +206,12 @@ func (h *AlwaysOnInboundHandler) StopAccepting() error {
 func (h *AlwaysOnInboundHandler) Close() error {
 	var errs []error
 	for _, worker := range h.workers {
-		errs = append(errs, worker.Close())
+		errs = append(errs, worker.closeWorker())
 	}
-	errs = append(errs, h.mux.Close())
+	if h.mux != nil {
+		errs = append(errs, h.mux.Close())
+	}
+	// All listeners share this proxy. Only its owner closes it.
 	errs = append(errs, common.Close(h.proxy))
 	if err := errors.Combine(errs...); err != nil {
 		return errors.New("failed to close all resources").Base(err)
