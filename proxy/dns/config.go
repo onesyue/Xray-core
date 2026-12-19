@@ -71,3 +71,23 @@ func validRewriteAddress(address *net.IPOrDomain) bool {
 	}
 	return false
 }
+
+// DiagnosticSummary describes the configured policy without disclosing addresses or rules.
+func (c *Config) DiagnosticSummary() string {
+	if c == nil {
+		return "dns outbound config=nil"
+	}
+	s := c.RewriteServer
+	return fmt.Sprintf("dns outbound rules=%d level=%d rewrite_network=%s rewrite_address=%t rewrite_port=%d",
+		len(c.Rule), c.UserLevel, s.GetNetwork(), s.GetAddress() != nil, s.GetPort())
+}
+
+// DiagnosticSummary reports the initialized handler's policy without doing a lookup.
+func (h *Handler) DiagnosticSummary() string {
+	if h == nil {
+		return "dns handler=nil"
+	}
+	s := h.rewriteServer
+	return fmt.Sprintf("dns handler rules=%d rewrite_network=%s rewrite_address=%t rewrite_port=%d idle=%s own_link_verifier=%t",
+		len(h.rules), s.Network, s.Address != nil, s.Port, h.timeout, h.ownLinkVerifier != nil)
+}

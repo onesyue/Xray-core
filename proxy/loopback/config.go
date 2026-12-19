@@ -47,3 +47,23 @@ func (c *Config) Validate() error {
 	}
 	return nil
 }
+
+// DiagnosticSummary describes routing flags without disclosing tags or exclusions.
+func (c *Config) DiagnosticSummary() string {
+	if c == nil {
+		return "loopback outbound config=nil"
+	}
+	s := c.Sniffing
+	return fmt.Sprintf("loopback outbound tagged=%t sniffing=%t overrides=%d route_only=%t",
+		c.InboundTag != "", s.GetEnabled(), len(s.GetDestinationOverride()), s.GetRouteOnly())
+}
+
+// DiagnosticSummary describes effective routing without reading the caller's context.
+func (l *Loopback) DiagnosticSummary() string {
+	if l == nil {
+		return "loopback handler=nil"
+	}
+	s := l.sniffingRequest
+	return fmt.Sprintf("loopback handler tagged=%t sniffing=%t overrides=%d route_only=%t",
+		l.inboundTag != "", s.Enabled, len(s.OverrideDestinationForProtocol), s.RouteOnly)
+}

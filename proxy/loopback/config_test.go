@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common/geodata"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestInvalidSniffingConfig(t *testing.T) {
@@ -28,4 +29,27 @@ func TestInvalidSniffingConfig(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestDiagnosticSummary(t *testing.T) {
+	require.Equal(t, "loopback outbound config=nil", (*Config)(nil).DiagnosticSummary())
+	require.Equal(t, "loopback handler=nil", (*Loopback)(nil).DiagnosticSummary())
+	require.Equal(t, "loopback outbound tagged=false sniffing=false overrides=0 route_only=false", new(Config).DiagnosticSummary())
+
+	c := &Config{
+		InboundTag: "secret\nroute",
+		Sniffing: &proxyman.SniffingConfig{
+			Enabled: true, RouteOnly: true, DestinationOverride: []string{"http", "tls"},
+		},
+	}
+	before := proto.Clone(c)
+	require.Equal(t, "loopback outbound tagged=true sniffing=true overrides=2 route_only=true", c.DiagnosticSummary())
+	require.True(t, proto.Equal(before, c))
+
+	l := new(Loopback)
+	require.NoError(t, l.init(c, &recordingDispatcher{}))
+	require.Equal(t, "loopback handler tagged=true sniffing=true overrides=2 route_only=true", l.DiagnosticSummary())
+	require.Equal(t, c.InboundTag, l.inboundTag)
+	require.NoError(t, l.init(&Config{}, &recordingDispatcher{}))
+	require.Equal(t, "loopback handler tagged=false sniffing=false overrides=0 route_only=false", l.DiagnosticSummary())
 }
