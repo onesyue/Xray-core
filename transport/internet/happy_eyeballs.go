@@ -2,6 +2,7 @@ package internet
 
 import (
 	"context"
+	"math"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -14,17 +15,22 @@ type result struct {
 	index int
 }
 
-func TcpRaceDial(ctx context.Context, src net.Address, ips []net.IP, port net.Port, sockopt *SocketConfig, domain string) (net.Conn, error) {
+func TcpRaceDial(ctx context.Context, src net.Address, ips []net.IP, port net.Port, sockopt *SocketConfig, _ string) (net.Conn, error) {
+	cfg := sockopt.GetHappyEyeballs()
+	if cfg.GetMaxConcurrentTry() == 0 {
+		return nil, errors.New("竞速拨号的最大并发数必须大于零")
+	}
+	if cfg.TryDelayMs > math.MaxInt64/uint64(time.Millisecond) {
+		return nil, errors.New("竞速拨号的尝试间隔超出范围")
+	}
+	ips = sortIPs(ips, cfg.PrioritizeIpv6, cfg.Interleave)
 	if len(ips) < 2 {
-		panic("at least 2 ips is required to race dial")
+		return nil, errors.New("竞速拨号至少需要两个有效地址")
 	}
 
-	prioritizeIPv6 := sockopt.HappyEyeballs.PrioritizeIpv6
-	interleave := sockopt.HappyEyeballs.Interleave
-	tryDelayMs := time.Duration(sockopt.HappyEyeballs.TryDelayMs) * time.Millisecond
-	maxConcurrentTry := sockopt.HappyEyeballs.MaxConcurrentTry
+	tryDelayMs := time.Duration(cfg.TryDelayMs) * time.Millisecond
+	maxConcurrentTry := cfg.MaxConcurrentTry
 
-	ips = sortIPs(ips, prioritizeIPv6, interleave)
 	newCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	resultCh := make(chan *result, len(ips))
@@ -32,7 +38,7 @@ func TcpRaceDial(ctx context.Context, src net.Address, ips []net.IP, port net.Po
 	activeNum := uint32(0)
 	timer := time.NewTimer(0)
 	var winConn net.Conn
-	errors.LogDebug(ctx, "happy eyeballs racing dial for ", domain, " with IPs ", ips)
+	errors.LogDebug(ctx, "开始竞速拨号，候选数为 ", len(ips))
 	for {
 		select {
 		case r := <-resultCh:
@@ -57,7 +63,7 @@ func TcpRaceDial(ctx context.Context, src net.Address, ips []net.IP, port net.Po
 					timer.Stop()
 					if winConn == nil {
 						winConn = r.conn
-						errors.LogDebug(ctx, "happy eyeballs established connection for ", domain, " with IP ", ips[r.index])
+						errors.LogDebug(ctx, "竞速拨号已建立连接，候选序号为 ", r.index+1)
 					} else {
 						r.conn.Close()
 					}
@@ -73,7 +79,7 @@ func TcpRaceDial(ctx context.Context, src net.Address, ips []net.IP, port net.Po
 					continue
 				}
 				if activeNum == 0 {
-					errors.LogDebugInner(ctx, r.err, "happy eyeballs no connection established for ", domain)
+					errors.LogDebug(ctx, "竞速拨号未建立连接")
 					return nil, r.err
 				}
 				timer.Stop()
@@ -97,63 +103,50 @@ func TcpRaceDial(ctx context.Context, src net.Address, ips []net.IP, port net.Po
 	}
 }
 
-// sortIPs sort IPs according to rfc 8305.
-func sortIPs(ips []net.IP, prioritizeIPv6 bool, interleave uint32) []net.IP {
-	if len(ips) == 0 {
-		return ips
-	}
-	ip4 := make([]net.IP, 0, len(ips))
-	ip6 := make([]net.IP, 0, len(ips))
-	for _, ip := range ips {
-		parsedIp := net.IPAddress(ip).IP()
-		if len(parsedIp) == net.IPv4len {
-			ip4 = append(ip4, parsedIp)
-		} else {
-			ip6 = append(ip6, parsedIp)
+// HappyEyeballsAttempt identifies a candidate by its zero-based input index
+// and address family, without retaining the address.
+type HappyEyeballsAttempt struct {
+	Index  int
+	Family net.AddressFamily
+}
+
+// DiagnoseHappyEyeballs returns the dial order without dialing or modifying ips.
+// Invalid addresses are omitted. A zero interleave exhausts the preferred family first.
+func DiagnoseHappyEyeballs(ips []net.IP, prioritizeIPv6 bool, interleave uint32) []HappyEyeballsAttempt {
+	var v4, v6 []HappyEyeballsAttempt
+	for i, ip := range ips {
+		switch {
+		case ip.To4() != nil:
+			v4 = append(v4, HappyEyeballsAttempt{i, net.AddressFamilyIPv4})
+		case len(ip) == net.IPv6len:
+			v6 = append(v6, HappyEyeballsAttempt{i, net.AddressFamilyIPv6})
 		}
 	}
 
-	if len(ip4) == 0 || len(ip6) == 0 {
-		return ips
-	}
-
-	newIPs := make([]net.IP, 0, len(ips))
-	consumeIP4 := 0
-	consumeIP6 := 0
-	consumeTurn := uint32(0)
-	ip4turn := true
+	first, second := v4, v6
 	if prioritizeIPv6 {
-		ip4turn = false
+		first, second = second, first
 	}
-	for {
-		if ip4turn {
-			newIPs = append(newIPs, ip4[consumeIP4])
-			consumeIP4++
-			if consumeIP4 == len(ip4) {
-				newIPs = append(newIPs, ip6[consumeIP6:]...)
-				break
-			}
-			consumeTurn++
-			if consumeTurn == interleave {
-				ip4turn = false
-				consumeTurn = uint32(0)
-			}
-		} else {
-			newIPs = append(newIPs, ip6[consumeIP6])
-			consumeIP6++
-			if consumeIP6 == len(ip6) {
-				newIPs = append(newIPs, ip4[consumeIP4:]...)
-				break
-			}
-			consumeTurn++
-			if consumeTurn == interleave {
-				ip4turn = true
-				consumeTurn = uint32(0)
-			}
-		}
+	if interleave == 0 || len(first) == 0 || len(second) == 0 {
+		return append(first, second...)
 	}
+	plan := make([]HappyEyeballsAttempt, 0, len(first)+len(second))
+	for len(first) != 0 && len(second) != 0 {
+		n := min(uint64(interleave), uint64(len(first)))
+		plan = append(plan, first[:n]...)
+		first, second = second, first[n:]
+	}
+	plan = append(plan, first...)
+	return append(plan, second...)
+}
 
-	return newIPs
+func sortIPs(ips []net.IP, prioritizeIPv6 bool, interleave uint32) []net.IP {
+	plan := DiagnoseHappyEyeballs(ips, prioritizeIPv6, interleave)
+	sorted := make([]net.IP, len(plan))
+	for i, attempt := range plan {
+		sorted[i] = ips[attempt.Index]
+	}
+	return sorted
 }
 
 func tcpTryDial(ctx context.Context, src net.Address, sockopt *SocketConfig, ip net.IP, port net.Port, index int, resultCh chan<- *result) {

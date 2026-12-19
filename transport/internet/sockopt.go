@@ -19,14 +19,11 @@ func isUDPSocket(network string) bool {
 }
 
 func (v *SocketConfig) ParseTFOValue() int {
-	if v.Tfo == 0 {
+	tfo := v.GetTfo()
+	if tfo == 0 {
 		return -1
 	}
-	tfo := int(v.Tfo)
-	if tfo < 0 {
-		tfo = 0
-	}
-	return tfo
+	return max(0, int(tfo))
 }
 
 // Dial should fail on bind errors, return this to indicate such errors.
@@ -35,10 +32,16 @@ type BindError struct {
 }
 
 func (e *BindError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
 	return e.err
 }
 
 func (e *BindError) Error() string {
+	if e.Unwrap() == nil {
+		return "绑定网络接口失败"
+	}
 	return "failed to bind to interface: " + e.err.Error()
 }
 
