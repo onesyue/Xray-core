@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"math"
 	"runtime"
 	"sync/atomic"
 	"time"
@@ -63,6 +64,17 @@ type Session struct {
 	Buffer   Buffer
 }
 
+// Bounded returns a copy with nonnegative timeouts and the canonical
+// unlimited buffer size (-1). Explicit zero limits are preserved.
+func (s Session) Bounded() Session {
+	s.Timeouts.Handshake = max(s.Timeouts.Handshake, 0)
+	s.Timeouts.ConnectionIdle = max(s.Timeouts.ConnectionIdle, 0)
+	s.Timeouts.UplinkOnly = max(s.Timeouts.UplinkOnly, 0)
+	s.Timeouts.DownlinkOnly = max(s.Timeouts.DownlinkOnly, 0)
+	s.Buffer.PerConnection = max(s.Buffer.PerConnection, -1)
+	return s
+}
+
 // Manager is a feature that provides Policy for the given user by its id or level.
 //
 // xray:api:stable
@@ -92,12 +104,12 @@ func reloadEnvSettings() error {
 
 func readDefaultBufferSize() int32 {
 	const defaultValue = -17
+	const mib = 1 << 20
 	size := platform.NewEnvFlag(platform.BufferSize).GetValueAsInt(defaultValue)
 
-	switch size {
-	case 0:
-		return -1 // For pipe to use unlimited size
-	case defaultValue: // Env flag not defined. Use default values per CPU-arch.
+	// Use the architecture default if the byte count would overflow.
+	switch {
+	case size == defaultValue || size > math.MaxInt32/mib:
 		switch runtime.GOARCH {
 		case "arm", "mips", "mipsle":
 			return 0
@@ -106,8 +118,10 @@ func readDefaultBufferSize() int32 {
 		default:
 			return 512 * 1024
 		}
+	case size <= 0:
+		return -1 // For pipe to use unlimited size
 	default:
-		return int32(size) * 1024 * 1024
+		return int32(size) * mib
 	}
 }
 
@@ -148,13 +162,18 @@ const (
 )
 
 func ContextWithBufferPolicy(ctx context.Context, p Buffer) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.PerConnection = max(p.PerConnection, -1)
 	return context.WithValue(ctx, bufferPolicyKey, p)
 }
 
 func BufferPolicyFromContext(ctx context.Context) Buffer {
-	pPolicy := ctx.Value(bufferPolicyKey)
-	if pPolicy == nil {
-		return defaultBufferPolicy()
+	if ctx != nil {
+		if p, ok := ctx.Value(bufferPolicyKey).(Buffer); ok {
+			return p
+		}
 	}
-	return pPolicy.(Buffer)
+	return defaultBufferPolicy()
 }
