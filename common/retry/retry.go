@@ -22,15 +22,28 @@ type ContextStrategy interface {
 	OnContext(ctx context.Context, shouldRetry func(error) bool, method func() error) error
 }
 
+// BackoffEvent describes a failed attempt before the next retry. Attempt is
+// one-based and Delay may be zero for an immediate retry.
+type BackoffEvent struct {
+	Attempt int
+	Delay   time.Duration
+	Err     error
+}
+
 type retryer struct {
 	totalAttempt int
 	initialDelay uint32
 	delayStep    uint32
+	report       func(BackoffEvent)
 }
 
 // Derive the delay from the call-local attempt so a strategy can be reused.
-func (r *retryer) backoff(attempt int) time.Duration {
-	return time.Duration(r.initialDelay+uint32(attempt)*r.delayStep) * time.Millisecond
+func (r *retryer) backoff(attempt int, err error) time.Duration {
+	delay := time.Duration(r.initialDelay+uint32(attempt)*r.delayStep) * time.Millisecond
+	if r.report != nil && attempt+1 < r.totalAttempt {
+		r.report(BackoffEvent{Attempt: attempt + 1, Delay: delay, Err: err})
+	}
+	return delay
 }
 
 // On implements Strategy.On.
@@ -46,7 +59,7 @@ func (r *retryer) On(method func() error) error {
 			accumulatedError = append(accumulatedError, err)
 		}
 		// On historically waits even after the final failure.
-		time.Sleep(r.backoff(attempt))
+		time.Sleep(r.backoff(attempt, err))
 	}
 	return errors.New(accumulatedError).Base(ErrRetryFailed)
 }
@@ -92,7 +105,7 @@ func (r *retryer) OnContext(ctx context.Context, shouldRetry func(error) bool, m
 		if attempt+1 >= r.totalAttempt {
 			break
 		}
-		delay := r.backoff(attempt)
+		delay := r.backoff(attempt, err)
 		if delay <= 0 {
 			continue
 		}
@@ -115,10 +128,22 @@ func (r *retryer) OnContext(ctx context.Context, shouldRetry func(error) bool, m
 
 // Timed returns a retry strategy with fixed interval.
 func Timed(attempts int, delay uint32) ContextStrategy {
-	return &retryer{totalAttempt: attempts, initialDelay: delay}
+	return TimedWithDiagnostics(attempts, delay, nil)
+}
+
+// TimedWithDiagnostics is Timed with an optional synchronous callback before
+// each retry. A shared strategy may call report concurrently.
+func TimedWithDiagnostics(attempts int, delay uint32, report func(BackoffEvent)) ContextStrategy {
+	return &retryer{totalAttempt: attempts, initialDelay: delay, report: report}
 }
 
 // ExponentialBackoff keeps the historical delay sequence 0, delay, 2*delay, ...
 func ExponentialBackoff(attempts int, delay uint32) ContextStrategy {
-	return &retryer{totalAttempt: attempts, delayStep: delay}
+	return ExponentialBackoffWithDiagnostics(attempts, delay, nil)
+}
+
+// ExponentialBackoffWithDiagnostics is ExponentialBackoff with the same
+// callback semantics as TimedWithDiagnostics.
+func ExponentialBackoffWithDiagnostics(attempts int, delay uint32, report func(BackoffEvent)) ContextStrategy {
+	return &retryer{totalAttempt: attempts, delayStep: delay, report: report}
 }

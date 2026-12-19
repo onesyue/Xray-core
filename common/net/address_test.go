@@ -185,6 +185,48 @@ func TestParsePaddedIPv6(t *testing.T) {
 	}
 }
 
+func TestAddressParseDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		input, normalized string
+		want              AddressParseEvent
+	}{
+		{"example.com", "example.com", AddressParseEvent{Family: AddressFamilyDomain}},
+		{" [::1] ", "::1", AddressParseEvent{Family: AddressFamilyIPv6, Bracketed: true, Trimmed: true}},
+		{"[::ffff:127.0.0.1]", "::ffff:127.0.0.1", AddressParseEvent{Family: AddressFamilyIPv4, Bracketed: true}},
+		{"[invalid]", "invalid", AddressParseEvent{Family: AddressFamilyDomain, Bracketed: true}},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			var calls int
+			got := ParseAddressWithDiagnostics(tc.input, func(event AddressParseEvent) {
+				calls++
+				if event != tc.want {
+					t.Errorf("event = %+v, want %+v", event, tc.want)
+				}
+			})
+			if calls != 1 || got != ParseAddress(tc.input) {
+				t.Fatalf("calls = %d, result = %v", calls, got)
+			}
+			// Compare against converting the normalized input directly, without
+			// going through either diagnostic entry point.
+			var result Address
+			base := testing.AllocsPerRun(100, func() {
+				if ip := net.ParseIP(tc.normalized); ip != nil {
+					result = IPAddress(ip)
+				} else {
+					result = DomainAddress(tc.normalized)
+				}
+			})
+			disabled := testing.AllocsPerRun(100, func() { result = ParseAddressWithDiagnostics(tc.input, nil) })
+			if result != got {
+				t.Fatalf("disabled result = %v, want %v", result, got)
+			}
+			if disabled > base {
+				t.Fatalf("nil diagnostics allocated %v times, base %v", disabled, base)
+			}
+		})
+	}
+}
+
 func BenchmarkParseAddressIPv4(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		addr := ParseAddress("8.8.8.8")

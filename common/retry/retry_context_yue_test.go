@@ -158,3 +158,67 @@ func TestNonPositiveAttempts(t *testing.T) {
 		}
 	}
 }
+
+func TestBackoffDiagnostics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var events []BackoffEvent
+		report := func(e BackoffEvent) { events = append(events, e) }
+		fail := func() error { return errorTestOnly }
+		err := ExponentialBackoffWithDiagnostics(3, 7, report).OnContext(context.Background(), nil, fail)
+		if !stderrors.Is(err, ErrRetryFailed) || len(events) != 2 {
+			t.Fatalf("events = %v, err = %v", events, err)
+		}
+		for i, e := range events {
+			if e.Attempt != i+1 || e.Delay != time.Duration(i)*7*time.Millisecond || e.Err != errorTestOnly {
+				t.Fatalf("unexpected event %+v", e)
+			}
+		}
+		events = nil
+		strategy := TimedWithDiagnostics(2, 5, report)
+		if err := strategy.On(fail); !stderrors.Is(err, ErrRetryFailed) || len(events) != 1 || events[0].Delay != 5*time.Millisecond {
+			t.Fatalf("events = %v, err = %v", events, err)
+		}
+		events = nil
+		err = strategy.OnContext(context.Background(), func(error) bool { return false }, fail)
+		if err != errorTestOnly || len(events) != 0 {
+			t.Fatalf("permanent failure reported a retry: %v, err = %v", events, err)
+		}
+	})
+}
+
+func TestBackoffDiagnosticsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	strategy := TimedWithDiagnostics(3, 1000, func(BackoffEvent) { cancel() })
+	err := strategy.OnContext(ctx, nil, func() error {
+		calls++
+		return errorTestOnly
+	})
+	if err != context.Canceled || calls != 1 {
+		t.Fatalf("err = %v, calls = %d", err, calls)
+	}
+}
+
+func TestNilBackoffDiagnosticsAllocations(t *testing.T) {
+	strategy := TimedWithDiagnostics(2, 0, nil)
+	success := func() error { return nil }
+	if n := testing.AllocsPerRun(100, func() { _ = strategy.OnContext(context.Background(), nil, success) }); n != 0 {
+		t.Fatalf("successful call allocated %v times", n)
+	}
+	allocs := func(s ContextStrategy) float64 {
+		return testing.AllocsPerRun(100, func() {
+			calls := 0
+			_ = s.On(func() error {
+				calls++
+				if calls == 1 {
+					return errorTestOnly
+				}
+				return nil
+			})
+		})
+	}
+	if base, disabled := allocs(Timed(2, 0)), allocs(strategy); disabled > base {
+		t.Fatalf("nil diagnostics allocated %v times, base %v", disabled, base)
+	}
+}

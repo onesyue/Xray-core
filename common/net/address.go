@@ -77,19 +77,41 @@ func isAlphaNum(c byte) bool {
 // ParseAddress parses a string into an Address. The return value will be an IPAddress when
 // the string is in the form of IPv4 or IPv6 address, or a DomainAddress otherwise.
 func ParseAddress(addr string) Address {
+	return ParseAddressWithDiagnostics(addr, nil)
+}
+
+// AddressParseEvent describes normalization without retaining the input address.
+type AddressParseEvent struct {
+	Family    AddressFamily
+	Bracketed bool
+	Trimmed   bool
+}
+
+// ParseAddressWithDiagnostics parses like ParseAddress and synchronously reports
+// the result once if report is non-nil.
+func ParseAddressWithDiagnostics(addr string, report func(AddressParseEvent)) Address {
+	inputLen := len(addr)
+	bracketed := false
 	if len(addr) > 0 && (!isAlphaNum(addr[0]) || !isAlphaNum(addr[len(addr)-1])) {
 		addr = strings.TrimSpace(addr)
 		// Trim before unwrapping so a padded IPv6 literal is still an IP.
 		if len(addr) >= 2 && addr[0] == '[' && addr[len(addr)-1] == ']' {
+			bracketed = true
+			inputLen -= 2
 			addr = strings.TrimSpace(addr[1 : len(addr)-1])
 		}
 	}
 
-	ip := net.ParseIP(addr)
-	if ip != nil {
-		return IPAddress(ip)
+	var parsed Address
+	if ip := net.ParseIP(addr); ip != nil {
+		parsed = IPAddress(ip)
+	} else {
+		parsed = DomainAddress(addr)
 	}
-	return DomainAddress(addr)
+	if report != nil {
+		report(AddressParseEvent{Family: parsed.Family(), Bracketed: bracketed, Trimmed: len(addr) != inputLen})
+	}
+	return parsed
 }
 
 var bytes0 = []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
