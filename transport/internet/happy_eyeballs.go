@@ -6,95 +6,101 @@ import (
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"google.golang.org/protobuf/proto"
 )
 
-type result struct {
+type dialResult struct {
 	err   error
 	conn  net.Conn
 	index int
 }
 
-func TcpRaceDial(ctx context.Context, src net.Address, ips []net.IP, port net.Port, sockopt *SocketConfig, domain string) (net.Conn, error) {
+func TcpRaceDial(ctx context.Context, src net.Address, ips []net.IP, port net.Port, sockopt *SocketConfig, _ string) (net.Conn, error) {
+	errors.LogDebug(ctx, "开始竞速拨号，候选数为 ", len(ips))
+	conn, err := tcpRaceDial(ctx, effectiveSystemDialer, src, ips, port, sockopt)
+	if err == nil {
+		errors.LogDebug(ctx, "竞速拨号已建立连接")
+	} else if ctx.Err() == nil {
+		errors.LogDebug(ctx, "竞速拨号未建立连接")
+	}
+	return conn, err
+}
+
+func tcpRaceDial(ctx context.Context, dialer SystemDialer, src net.Address, ips []net.IP, port net.Port, sockopt *SocketConfig) (net.Conn, error) {
 	if len(ips) < 2 {
 		panic("at least 2 ips is required to race dial")
 	}
 
-	prioritizeIPv6 := sockopt.HappyEyeballs.PrioritizeIpv6
-	interleave := sockopt.HappyEyeballs.Interleave
-	tryDelayMs := time.Duration(sockopt.HappyEyeballs.TryDelayMs) * time.Millisecond
-	maxConcurrentTry := sockopt.HappyEyeballs.MaxConcurrentTry
+	// A losing dialer may still be using nested options after the caller
+	// gets the winner and reuses its configuration.
+	sockopt = proto.CloneOf(sockopt)
+	cfg := sockopt.HappyEyeballs
+	ips = sortIPs(ips, cfg.PrioritizeIpv6, cfg.Interleave)
+	delay := time.Duration(cfg.TryDelayMs) * time.Millisecond
+	attemptCtx, cancel := context.WithCancel(ctx)
+	// An unbuffered send transfers ownership to this loop. Once it exits no
+	// worker can leave a live connection behind in the channel.
+	results := make(chan dialResult)
+	var active uint32
+	defer func() {
+		cancel()
+		if active != 0 {
+			dialerCounters.canceledAttempts.Add(uint64(active))
+		}
+	}()
 
-	ips = sortIPs(ips, prioritizeIPv6, interleave)
-	newCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	resultCh := make(chan *result, len(ips))
-	nextTryIndex := 0
-	activeNum := uint32(0)
+	next := 0
 	timer := time.NewTimer(0)
-	var winConn net.Conn
-	errors.LogDebug(ctx, "happy eyeballs racing dial for ", domain, " with IPs ", ips)
-	for {
+	defer timer.Stop()
+	for ctx.Err() == nil {
 		select {
-		case r := <-resultCh:
-			activeNum--
-			select {
-			case <-ctx.Done():
-				cancel()
-				timer.Stop()
-				if winConn != nil {
-					winConn.Close()
-				}
+		case <-ctx.Done():
+		case r := <-results:
+			if ctx.Err() != nil {
 				if r.conn != nil {
 					r.conn.Close()
 				}
-				if activeNum == 0 {
-					return nil, ctx.Err()
+				break
+			}
+			active--
+			if r.err == nil {
+				if r.index == 0 {
+					dialerCounters.primaryWins.Add(1)
+				} else {
+					dialerCounters.fallbackWins.Add(1)
 				}
-				continue
-			default:
-				if r.conn != nil {
-					cancel()
-					timer.Stop()
-					if winConn == nil {
-						winConn = r.conn
-						errors.LogDebug(ctx, "happy eyeballs established connection for ", domain, " with IP ", ips[r.index])
-					} else {
-						r.conn.Close()
-					}
-				}
-				if winConn != nil && activeNum == 0 {
-					return winConn, nil
-				}
-				if winConn != nil {
-					continue
-				}
-				if nextTryIndex < len(ips) {
-					timer.Reset(0)
-					continue
-				}
-				if activeNum == 0 {
-					errors.LogDebugInner(ctx, r.err, "happy eyeballs no connection established for ", domain)
-					return nil, r.err
-				}
-				timer.Stop()
-				continue
+				return r.conn, nil
+			}
+			if isDialCancellation(r.err) {
+				dialerCounters.canceledAttempts.Add(1)
+			} else {
+				dialerCounters.failedAttempts.Add(1)
+			}
+			if next < len(ips) {
+				timer.Reset(0)
+			} else if active == 0 {
+				return nil, r.err
 			}
 
 		case <-timer.C:
-			if nextTryIndex == len(ips) || activeNum == maxConcurrentTry {
+			if ctx.Err() != nil {
+				break
+			}
+			if next == len(ips) || active == cfg.MaxConcurrentTry {
 				panic("impossible situation")
 			}
-			go tcpTryDial(newCtx, src, sockopt, ips[nextTryIndex], port, nextTryIndex, resultCh)
-			activeNum++
-			nextTryIndex++
-			if nextTryIndex == len(ips) || activeNum == maxConcurrentTry {
-				timer.Stop()
-			} else {
-				timer.Reset(tryDelayMs)
+			dest := net.TCPDestination(net.IPAddress(ips[next]), port)
+			dialerCounters.attempts.Add(1)
+			go tcpTryDial(attemptCtx, dialer, src, dest, sockopt, next, results)
+			active++
+			next++
+			if next < len(ips) && active < cfg.MaxConcurrentTry {
+				timer.Reset(delay)
 			}
-			continue
 		}
 	}
+	dialerCounters.canceledRaces.Add(1)
+	return nil, ctx.Err()
 }
 
 // sortIPs sort IPs according to rfc 8305.
@@ -156,21 +162,22 @@ func sortIPs(ips []net.IP, prioritizeIPv6 bool, interleave uint32) []net.IP {
 	return newIPs
 }
 
-func tcpTryDial(ctx context.Context, src net.Address, sockopt *SocketConfig, ip net.IP, port net.Port, index int, resultCh chan<- *result) {
-	conn, err := effectiveSystemDialer.Dial(ctx, src, net.Destination{Address: net.IPAddress(ip), Network: net.Network_TCP, Port: port}, sockopt)
+func tcpTryDial(ctx context.Context, dialer SystemDialer, src net.Address, dest net.Destination, sockopt *SocketConfig, index int, results chan<- dialResult) {
+	if ctx.Err() != nil {
+		return
+	}
+	conn, err := dialer.Dial(ctx, src, dest, sockopt)
+	if err != nil && conn != nil {
+		conn.Close()
+		conn = nil
+	} else if err == nil && conn == nil {
+		err = errors.New("系统拨号器未返回连接")
+	}
 	select {
+	case results <- dialResult{conn: conn, err: err, index: index}:
 	case <-ctx.Done():
 		if conn != nil {
 			conn.Close()
 		}
-		resultCh <- &result{err: ctx.Err(), index: index}
-		return
-	default:
-		if err != nil {
-			resultCh <- &result{err: err, index: index}
-			return
-		}
-		resultCh <- &result{conn: conn, index: index}
-		return
 	}
 }

@@ -2,8 +2,10 @@ package internet
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/dice"
@@ -34,6 +36,53 @@ type Dialer interface {
 type dialFunc func(ctx context.Context, dest net.Destination, streamSettings *MemoryStreamConfig) (stat.Connection, error)
 
 var transportDialerCache = make(map[string]dialFunc)
+
+// DialerStats contains process-wide totals. System outcomes count DialSystem
+// calls once, including those that use Happy Eyeballs. A primary win is by the
+// first address after sorting. Any later address counts as a fallback.
+type DialerStats struct {
+	SystemSuccesses     uint64
+	SystemFailures      uint64
+	SystemCancellations uint64
+
+	HappyEyeballsAttempts       uint64
+	HappyEyeballsPrimaryWins    uint64
+	HappyEyeballsFallbackWins   uint64
+	HappyEyeballsFailedAttempts uint64
+	// Canceled attempts include outstanding losers when a winner is returned.
+	HappyEyeballsCanceledAttempts uint64
+	// Canceled races include caller cancellations before the first attempt.
+	HappyEyeballsCanceledRaces uint64
+	DNSSkipHits                uint64
+}
+
+var dialerCounters struct {
+	systemSuccesses, systemFailures, systemCancellations atomic.Uint64
+	attempts, primaryWins, fallbackWins                  atomic.Uint64
+	failedAttempts, canceledAttempts, canceledRaces      atomic.Uint64
+	dnsSkipHits                                          atomic.Uint64
+}
+
+// GetDialerStats returns a copy. Each counter is read independently and may
+// advance while the snapshot is being taken.
+func GetDialerStats() DialerStats {
+	return DialerStats{
+		SystemSuccesses:               dialerCounters.systemSuccesses.Load(),
+		SystemFailures:                dialerCounters.systemFailures.Load(),
+		SystemCancellations:           dialerCounters.systemCancellations.Load(),
+		HappyEyeballsAttempts:         dialerCounters.attempts.Load(),
+		HappyEyeballsPrimaryWins:      dialerCounters.primaryWins.Load(),
+		HappyEyeballsFallbackWins:     dialerCounters.fallbackWins.Load(),
+		HappyEyeballsFailedAttempts:   dialerCounters.failedAttempts.Load(),
+		HappyEyeballsCanceledAttempts: dialerCounters.canceledAttempts.Load(),
+		HappyEyeballsCanceledRaces:    dialerCounters.canceledRaces.Load(),
+		DNSSkipHits:                   dialerCounters.dnsSkipHits.Load(),
+	}
+}
+
+func isDialCancellation(err error) bool {
+	return stderrors.Is(err, context.Canceled) || stderrors.Is(err, context.DeadlineExceeded)
+}
 
 // RegisterTransportDialer registers a Dialer with given name.
 func RegisterTransportDialer(protocol string, dialer dialFunc) error {
@@ -224,6 +273,19 @@ func checkAddressPortStrategy(ctx context.Context, dest net.Destination, sockopt
 
 // DialSystem calls system dialer to create a network connection.
 func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
+	conn, err := dialSystem(ctx, dest, sockopt)
+	switch {
+	case err == nil && conn != nil:
+		dialerCounters.systemSuccesses.Add(1)
+	case isDialCancellation(err):
+		dialerCounters.systemCancellations.Add(1)
+	default:
+		dialerCounters.systemFailures.Add(1)
+	}
+	return conn, err
+}
+
+func dialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
 	var src net.Address
 	outbounds := session.OutboundsFromContext(ctx)
 	var outboundName string

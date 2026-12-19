@@ -28,5 +28,9 @@ func IsSkippedDNSServer(address string) bool {
 		return false
 	}
 	server, err := netip.ParseAddrPort(address)
-	return err == nil && slices.Contains(*skipped, server.Addr().Unmap())
+	if err != nil || !slices.Contains(*skipped, server.Addr().Unmap()) {
+		return false
+	}
+	dialerCounters.dnsSkipHits.Add(1)
+	return true
 }
