@@ -51,7 +51,7 @@ func (c *ConnWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	defer buf.ReleaseMulti(mb)
 
 	for _, b := range mb {
-		if !b.IsEmpty() {
+		if b != nil && !b.IsEmpty() {
 			if _, err := c.Write(b.Bytes()); err != nil {
 				return err
 			}
@@ -86,7 +86,10 @@ func (c *ConnWriter) writeHeader() error {
 		return err
 	}
 
-	_, err := c.Writer.Write(buffer.Bytes())
+	n, err := c.Writer.Write(buffer.Bytes())
+	if err == nil && n != int(buffer.Len()) {
+		return io.ErrShortWrite
+	}
 	if err == nil {
 		c.headerSent = true
 	}
@@ -102,22 +105,18 @@ type PacketWriter struct {
 
 // WriteMultiBuffer implements buf.Writer
 func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	for {
-		mb2, b := buf.SplitFirst(mb)
-		mb = mb2
+	defer buf.ReleaseMulti(mb)
+	for _, b := range mb {
 		if b == nil {
-			break
+			continue
 		}
 		target := &w.Target
 		if b.UDP != nil {
 			target = b.UDP
 		}
 		if _, err := w.writePacket(b.Bytes(), *target); err != nil {
-			b.Release()
-			buf.ReleaseMulti(mb)
 			return err
 		}
-		b.Release()
 	}
 	return nil
 }
@@ -141,7 +140,10 @@ func (w *PacketWriter) writePacket(payload []byte, dest net.Destination) (int, e
 	if _, err := buffer.Write(payload); err != nil {
 		return 0, err
 	}
-	_, err := w.Write(buffer.Bytes())
+	n, err := w.Write(buffer.Bytes())
+	if err == nil && n != int(buffer.Len()) {
+		return 0, io.ErrShortWrite
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -207,8 +209,20 @@ func (c *ConnReader) Read(p []byte) (int, error) {
 // ReadMultiBuffer implements buf.Reader
 func (c *ConnReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	b := buf.New()
-	_, err := b.ReadFrom(c)
+	n, err := b.ReadFrom(c)
+	if n == 0 && err != nil {
+		b.Release()
+		return nil, err
+	}
 	return buf.MultiBuffer{b}, err
+}
+
+// Once the address has been read, EOF truncates the current datagram.
+func frameError(err error) error {
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 // PacketReader is UDP Connection Reader Wrapper for trojan protocol
@@ -225,7 +239,7 @@ func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 
 	var lengthBuf [2]byte
 	if _, err := io.ReadFull(r, lengthBuf[:]); err != nil {
-		return nil, errors.New("failed to read payload length").Base(err)
+		return nil, errors.New("failed to read payload length").Base(frameError(err))
 	}
 
 	remain := int(binary.BigEndian.Uint16(lengthBuf[:]))
@@ -235,7 +249,7 @@ func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 
 	var crlf [2]byte
 	if _, err := io.ReadFull(r, crlf[:]); err != nil {
-		return nil, errors.New("failed to read crlf").Base(err)
+		return nil, errors.New("failed to read crlf").Base(frameError(err))
 	}
 
 	dest := net.UDPDestination(addr, port)
@@ -252,7 +266,7 @@ func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		n, err := b.ReadFullFrom(r, int32(length))
 		if err != nil {
 			buf.ReleaseMulti(mb)
-			return nil, errors.New("failed to read payload").Base(err)
+			return nil, errors.New("failed to read payload").Base(frameError(err))
 		}
 
 		remain -= int(n)

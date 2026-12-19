@@ -97,6 +97,38 @@ type ServerUDPSession struct {
 	currentConn atomic.Value // stores stat.Connection
 }
 
+func (s *ServerUDPSession) setUser(user *protocol.MemoryUser) {
+	s.Lock()
+	defer s.Unlock()
+	if s.User == nil {
+		s.User = user
+	}
+}
+
+// Accept only validated packets. A concurrent decoder may have accepted the
+// same packet since the inexpensive preliminary CheckPacketID.
+func (s *ServerUDPSession) acceptPacket(packetID uint64, body cipher.AEAD, user *protocol.MemoryUser, psk []byte) error {
+	s.Lock()
+	defer s.Unlock()
+	if user != nil && s.User != nil && user != s.User {
+		return ErrBadKey
+	}
+	if s.Window == nil {
+		s.Window = new(SlidingWindow)
+	}
+	if !s.Window.CheckAndAdd(packetID) {
+		return ErrPacketIdNotUnique
+	}
+	if s.clientBodyCipher == nil {
+		s.clientBodyCipher = body
+		if user != nil {
+			s.User = user
+			s.UserPSK = psk
+		}
+	}
+	return nil
+}
+
 func (s *ServerUDPSession) CheckPacketID(packetID uint64) bool {
 	s.Lock()
 	defer s.Unlock()

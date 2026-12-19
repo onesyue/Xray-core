@@ -11,6 +11,7 @@ import (
 	"github.com/xtls/xray-core/common/dice"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/proxy/shadowsocks/diagnostics"
 )
 
 // Validator stores valid Shadowsocks users.
@@ -110,18 +111,35 @@ func (v *Validator) GetCount() int64 {
 
 // Get a Shadowsocks user.
 func (v *Validator) Get(bs []byte, command protocol.RequestCommand) (u *protocol.MemoryUser, aead cipher.AEAD, ret []byte, ivLen int32, err error) {
+	return v.get(bs, command, nil)
+}
+
+func (v *Validator) get(bs []byte, command protocol.RequestCommand, d *diagnostics.Counters) (u *protocol.MemoryUser, aead cipher.AEAD, ret []byte, ivLen int32, err error) {
+	if command != protocol.RequestCommandTCP && command != protocol.RequestCommandUDP {
+		d.Record(diagnostics.DecodeError)
+		return nil, nil, nil, 0, ErrNotFound
+	}
 	v.RLock()
 	defer v.RUnlock()
 
+	tried := false
 	for _, user := range v.users {
-		if account := user.Account.(*MemoryAccount); account.Cipher.IsAEAD() {
-			// AEAD payload decoding requires the payload to be over 32 bytes
-			if len(bs) < 32 {
+		account := user.Account.(*MemoryAccount)
+		ivLen = account.Cipher.IVSize()
+		if len(bs) < int(ivLen) {
+			continue
+		}
+		if account.Cipher.IsAEAD() {
+			// A TCP length field has two bytes plus its tag. UDP has only the tag minimum.
+			minimum := int(ivLen) + aeadTagSize
+			if command == protocol.RequestCommandTCP {
+				minimum += 2
+			}
+			if len(bs) < minimum {
 				continue
 			}
-
+			tried = true
 			aeadCipher := account.Cipher.(*AEADCipher)
-			ivLen = aeadCipher.IVSize()
 			iv := bs[:ivLen]
 			subkey := make([]byte, 32)
 			subkey = subkey[:aeadCipher.KeyBytes]
@@ -132,7 +150,7 @@ func (v *Validator) Get(bs []byte, command protocol.RequestCommand) (u *protocol
 			switch command {
 			case protocol.RequestCommandTCP:
 				data := make([]byte, 4+aead.NonceSize())
-				ret, matchErr = aead.Open(data[:0], data[4:], bs[ivLen:ivLen+18], nil)
+				ret, matchErr = aead.Open(data[:0], data[4:], bs[ivLen:minimum], nil)
 			case protocol.RequestCommandUDP:
 				data := make([]byte, 8192)
 				ret, matchErr = aead.Open(data[:0], data[8192-aead.NonceSize():8192], bs[ivLen:], nil)
@@ -144,11 +162,19 @@ func (v *Validator) Get(bs []byte, command protocol.RequestCommand) (u *protocol
 			}
 		} else {
 			u = user
-			ivLen = user.Account.(*MemoryAccount).Cipher.IVSize()
 			return
 		}
 	}
 
+	// Count the final outcome, never failed candidates before a valid match.
+	if tried {
+		d.Record(diagnostics.AEADError)
+		d.Record(diagnostics.AuthRejected)
+	} else if len(v.users) == 0 {
+		d.Record(diagnostics.AuthRejected)
+	} else {
+		d.Record(diagnostics.DecodeError)
+	}
 	return nil, nil, nil, 0, ErrNotFound
 }
 

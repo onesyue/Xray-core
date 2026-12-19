@@ -2,6 +2,7 @@ package trojan
 
 import (
 	"context"
+	"io"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -15,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/task"
 	core "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
+	"github.com/xtls/xray-core/proxy/shadowsocks/diagnostics"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -45,7 +47,7 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 }
 
 // Process implements OutboundHandler.Process().
-func (c *Client) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+func (c *Client) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) (result error) {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
@@ -55,6 +57,8 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	ob.CanSpliceCopy = 3
 	destination := ob.Target
 	network := destination.Network
+	d := diagnosticsFromContext(ctx)
+	defer func() { d.Closed(network, result) }()
 
 	server := c.server
 	var conn stat.Connection
@@ -141,9 +145,14 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 
 		var reader buf.Reader
 		if network == net.Network_UDP {
-			reader = &PacketReader{
-				Reader: conn,
-			}
+			packets := &PacketReader{Reader: conn}
+			reader = diagnostics.ReaderFunc(func() (buf.MultiBuffer, error) {
+				mb, err := packets.ReadMultiBuffer()
+				if err != nil && errors.Cause(err) != io.EOF {
+					d.Record(diagnostics.DecodeError)
+				}
+				return mb, err
+			})
 		} else {
 			reader = buf.NewReader(conn)
 		}

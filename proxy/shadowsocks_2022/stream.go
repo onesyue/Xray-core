@@ -170,7 +170,7 @@ func (r *StreamReader) Read(p []byte) (int, error) {
 
 	decryptedLen, err := r.cipher.Open(r.lenBuf[:0], r.nonce[:], r.lenBuf[:], nil)
 	if err != nil {
-		return 0, errors.New("failed to decrypt chunk length").Base(err)
+		return 0, errors.New("failed to decrypt chunk length").Base(aeadError{err})
 	}
 	IncreaseNonce(r.nonce[:])
 
@@ -180,13 +180,13 @@ func (r *StreamReader) Read(p []byte) (int, error) {
 	}
 
 	chunkEnd := payloadLen + AEADTagSize
-	if _, err := io.ReadFull(r.reader, r.buffer[:chunkEnd]); err != nil {
+	if err := readBody(r.reader, r.buffer[:chunkEnd]); err != nil {
 		return 0, err
 	}
 
 	decryptedPayload, err := r.cipher.Open(r.buffer[:0], r.nonce[:], r.buffer[:chunkEnd], nil)
 	if err != nil {
-		return 0, errors.New("failed to decrypt chunk payload").Base(err)
+		return 0, errors.New("failed to decrypt chunk payload").Base(aeadError{err})
 	}
 	IncreaseNonce(r.nonce[:])
 
@@ -213,7 +213,7 @@ func (r *StreamReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 
 	decryptedLen, err := r.cipher.Open(r.lenBuf[:0], r.nonce[:], r.lenBuf[:], nil)
 	if err != nil {
-		return nil, errors.New("failed to decrypt chunk length").Base(err)
+		return nil, errors.New("failed to decrypt chunk length").Base(aeadError{err})
 	}
 	IncreaseNonce(r.nonce[:])
 
@@ -223,13 +223,13 @@ func (r *StreamReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	}
 
 	chunkEnd := payloadLen + AEADTagSize
-	if _, err := io.ReadFull(r.reader, r.buffer[:chunkEnd]); err != nil {
+	if err := readBody(r.reader, r.buffer[:chunkEnd]); err != nil {
 		return nil, err
 	}
 
 	decryptedPayload, err := r.cipher.Open(r.buffer[:0], r.nonce[:], r.buffer[:chunkEnd], nil)
 	if err != nil {
-		return nil, errors.New("failed to decrypt chunk payload").Base(err)
+		return nil, errors.New("failed to decrypt chunk payload").Base(aeadError{err})
 	}
 	IncreaseNonce(r.nonce[:])
 
@@ -243,9 +243,15 @@ type ClientRequestHeader struct {
 }
 
 func ReadClientRequestHeaderWithFixed(reader *StreamReader, fixedChunk []byte) (*ClientRequestHeader, error) {
+	if len(fixedChunk) != RequestHeaderFixedChunkLength+AEADTagSize {
+		if len(fixedChunk) < RequestHeaderFixedChunkLength+AEADTagSize {
+			return nil, ErrPacketTooShort
+		}
+		return nil, ErrInvalidRequest
+	}
 	plainFixed, err := reader.cipher.Open(fixedChunk[:0], reader.Nonce(), fixedChunk, nil)
 	if err != nil {
-		return nil, errors.New("failed to decrypt client request header").Base(err)
+		return nil, errors.New("failed to decrypt client request header").Base(aeadError{err})
 	}
 	IncreaseNonce(reader.Nonce())
 
@@ -272,13 +278,13 @@ func ReadClientRequestHeaderWithFixed(reader *StreamReader, fixedChunk []byte) (
 	} else {
 		varChunkCipher = make([]byte, needed)
 	}
-	if _, err := io.ReadFull(reader.reader, varChunkCipher); err != nil {
+	if err := readBody(reader.reader, varChunkCipher); err != nil {
 		return nil, err
 	}
 
 	plainVar, err := reader.cipher.Open(varChunkCipher[:0], reader.Nonce(), varChunkCipher, nil)
 	if err != nil {
-		return nil, errors.New("failed to decrypt variable request header").Base(err)
+		return nil, errors.New("failed to decrypt variable request header").Base(aeadError{err})
 	}
 	IncreaseNonce(reader.Nonce())
 
@@ -320,6 +326,9 @@ func ReadClientRequestHeaderWithFixed(reader *StreamReader, fixedChunk []byte) (
 
 // WriteTCPRequest writes the Shadowsocks 2022 request header into w and returns a body writer.
 func WriteTCPRequest(w io.Writer, method *CipherMethod, pskList [][]byte, dest net.Destination, clientSalt []byte, payload []byte) (buf.Writer, error) {
+	if len(pskList) == 0 {
+		return nil, ErrBadKey
+	}
 	finalPSK := pskList[len(pskList)-1]
 	sessionKey := DeriveSessionSubKey(finalPSK, clientSalt, method.KeySaltLength)
 	aead, err := method.NewAEAD(sessionKey)
@@ -336,6 +345,9 @@ func WriteTCPRequest(w io.Writer, method *CipherMethod, pskList [][]byte, dest n
 	}
 	addrPortLen := AddrPortLength(dest)
 	varHeaderLen := addrPortLen + 2 + paddingLen + payloadLen
+	if varHeaderLen > MaxPacketSize {
+		return nil, ErrPacketTooLarge
+	}
 
 	totalHandshakeLen := int32(method.KeySaltLength + len(pskList)*AESBlockSize + RequestHeaderFixedChunkLength + AEADTagSize + varHeaderLen + AEADTagSize)
 	handshakeBuf := buf.NewWithSize(totalHandshakeLen)
@@ -397,6 +409,9 @@ func WriteTCPRequest(w io.Writer, method *CipherMethod, pskList [][]byte, dest n
 
 // ReadTCPResponse reads and verifies the server's handshake response and returns a reader for the stream.
 func ReadTCPResponse(r io.Reader, method *CipherMethod, psk []byte, clientSalt []byte) (buf.Reader, error) {
+	if len(clientSalt) < method.KeySaltLength {
+		return nil, ErrPacketTooShort
+	}
 	fixedPlainLen := 1 + 8 + method.KeySaltLength + 2
 	chunkCipherLen := fixedPlainLen + AEADTagSize
 	headerLen := method.KeySaltLength + chunkCipherLen
@@ -422,7 +437,7 @@ func ReadTCPResponse(r io.Reader, method *CipherMethod, psk []byte, clientSalt [
 
 	decryptedFixed, err := reader.cipher.Open(chunkSlice[:0], reader.nonce[:], chunkSlice, nil)
 	if err != nil {
-		return nil, errors.New("failed to decrypt server response header").Base(err)
+		return nil, errors.New("failed to decrypt server response header").Base(aeadError{err})
 	}
 	IncreaseNonce(reader.nonce[:])
 
@@ -439,19 +454,19 @@ func ReadTCPResponse(r io.Reader, method *CipherMethod, psk []byte, clientSalt [
 	echoedSalt := decryptedFixed[9 : 9+method.KeySaltLength]
 	for i := 0; i < method.KeySaltLength; i++ {
 		if echoedSalt[i] != clientSalt[i] {
-			return nil, errors.New("bad request salt")
+			return nil, errRequestSalt
 		}
 	}
 
 	initialPayloadLen := int(binary.BigEndian.Uint16(decryptedFixed[9+method.KeySaltLength : 11+method.KeySaltLength]))
 	if initialPayloadLen > 0 {
 		initialCipherLen := initialPayloadLen + AEADTagSize
-		if _, err := io.ReadFull(r, reader.buffer[:initialCipherLen]); err != nil {
+		if err := readBody(r, reader.buffer[:initialCipherLen]); err != nil {
 			return nil, err
 		}
 		decryptedInitial, err := reader.cipher.Open(reader.buffer[:0], reader.nonce[:], reader.buffer[:initialCipherLen], nil)
 		if err != nil {
-			return nil, errors.New("failed to decrypt initial response payload").Base(err)
+			return nil, errors.New("failed to decrypt initial response payload").Base(aeadError{err})
 		}
 		IncreaseNonce(reader.nonce[:])
 		reader.cached = len(decryptedInitial)
@@ -524,84 +539,59 @@ func (s *ServerStreamWriter) sendHeaderWithFirstPayload(payload []byte) (*Stream
 }
 
 func (s *ServerStreamWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	if mb.IsEmpty() {
-		return nil
-	}
-
-	if s.streamWriter == nil {
-		s.mu.Lock()
-		if s.streamWriter == nil {
-			firstBuf := mb[0]
-			firstBytes := firstBuf.Bytes()
-			chunkSize := len(firstBytes)
-			if chunkSize > MaxPacketSize {
-				chunkSize = MaxPacketSize
-			}
-			firstPayload := firstBytes[:chunkSize]
-			sw, err := s.sendHeaderWithFirstPayload(firstPayload)
-			if err != nil {
-				s.mu.Unlock()
-				buf.ReleaseMulti(mb)
-				return err
-			}
-			s.streamWriter = sw
-
-			firstBuf.Advance(int32(chunkSize))
-			if firstBuf.IsEmpty() {
-				firstBuf.Release()
-				mb = mb[1:]
-			}
+	defer buf.ReleaseMulti(mb)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, b := range mb {
+		if b == nil || b.IsEmpty() {
+			continue
 		}
-		s.mu.Unlock()
-		if len(mb) == 0 {
-			return nil
-		}
-	}
-
-	return s.streamWriter.WriteMultiBuffer(mb)
-}
-
-func (s *ServerStreamWriter) Write(p []byte) (int, error) {
-	n := len(p)
-	if s.streamWriter == nil {
-		s.mu.Lock()
-		if s.streamWriter == nil {
-			chunkSize := len(p)
-			if chunkSize > MaxPacketSize {
-				chunkSize = MaxPacketSize
-			}
-			firstPayload := p[:chunkSize]
-			sw, err := s.sendHeaderWithFirstPayload(firstPayload)
-			if err != nil {
-				s.mu.Unlock()
-				return 0, err
-			}
-			s.streamWriter = sw
-			p = p[chunkSize:]
-		}
-		s.mu.Unlock()
-		if len(p) == 0 {
-			return n, nil
-		}
-	}
-
-	_, err := s.streamWriter.Write(p)
-	return n, err
-}
-
-func (s *ServerStreamWriter) Close() error {
-	if s.streamWriter == nil {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.streamWriter == nil {
-			sw, err := s.sendHeaderWithFirstPayload(nil)
-			if err != nil {
-				return err
-			}
-			s.streamWriter = sw
+		if _, err := s.writeLocked(b.Bytes()); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func (s *ServerStreamWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeLocked(p)
+}
+
+// The header and subsequent chunks share the same writer and nonce state.
+func (s *ServerStreamWriter) writeLocked(p []byte) (int, error) {
+	first := 0
+	if s.streamWriter == nil {
+		first = min(len(p), MaxPacketSize)
+		sw, err := s.sendHeaderWithFirstPayload(p[:first])
+		if err != nil {
+			return 0, err
+		}
+		s.streamWriter = sw
+	}
+	n, err := s.streamWriter.Write(p[first:])
+	return first + n, err
+}
+
+func (s *ServerStreamWriter) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.streamWriter == nil {
+		_, err := s.writeLocked(nil)
+		return err
+	}
+	return nil
+}
+
+// A known-length body follows an already consumed header. EOF here cannot
+// indicate a clean end of the stream.
+func readBody(r io.Reader, p []byte) error {
+	_, err := io.ReadFull(r, p)
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 // InitServerStream decrypts the client request header, verifies the timestamp and replay filter,
@@ -635,7 +625,9 @@ func TransportTCP(ctx context.Context, sessionPolicy policy.Session, reader buf.
 
 	requestDone := func() error {
 		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
-		return buf.Copy(reader, link.Writer, buf.UpdateActivity(timer))
+		err := buf.Copy(reader, link.Writer, buf.UpdateActivity(timer))
+		recordStreamError(diagnosticsFromContext(ctx), err)
+		return err
 	}
 
 	responseDone := func() error {

@@ -18,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/proxy/shadowsocks/diagnostics"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -114,7 +115,9 @@ func (i *RelayInbound) Network() []net.Network {
 	return i.networks
 }
 
-func (i *RelayInbound) Process(ctx context.Context, network net.Network, connection stat.Connection, dispatcher routing.Dispatcher) error {
+func (i *RelayInbound) Process(ctx context.Context, network net.Network, connection stat.Connection, dispatcher routing.Dispatcher) (result error) {
+	d := diagnosticsFromContext(ctx)
+	defer func() { d.Closed(network, result) }()
 	inbound := session.InboundFromContext(ctx)
 	inbound.Name = "shadowsocks-2022-relay"
 	inbound.CanSpliceCopy = 3
@@ -143,6 +146,7 @@ func (i *RelayInbound) processTCP(ctx context.Context, conn net.Conn, dispatcher
 		return err
 	}
 	if int(n) < needed {
+		diagnosticsFromContext(ctx).Record(diagnostics.DecodeError)
 		requestHeader.Release()
 		ResetTCPConn(conn)
 		return ErrInvalidRequest
@@ -154,6 +158,7 @@ func (i *RelayInbound) processTCP(ctx context.Context, conn net.Conn, dispatcher
 
 	decryptedHash, err := DecryptEIH(i.method, i.relayPSK, salt, eih)
 	if err != nil {
+		diagnosticsFromContext(ctx).Record(diagnostics.AuthRejected)
 		requestHeader.Release()
 		ResetTCPConn(conn)
 		return err
@@ -161,6 +166,7 @@ func (i *RelayInbound) processTCP(ctx context.Context, conn net.Conn, dispatcher
 
 	targetDest, ok := i.destinations[decryptedHash]
 	if !ok {
+		diagnosticsFromContext(ctx).Record(diagnostics.AuthRejected)
 		requestHeader.Release()
 		ResetTCPConn(conn)
 		return ErrInvalidRequest
@@ -195,7 +201,7 @@ func (i *RelayInbound) processTCP(ctx context.Context, conn net.Conn, dispatcher
 	copy(requestHeader.Bytes()[AESBlockSize:AESBlockSize+i.method.KeySaltLength], saltCopy[:i.method.KeySaltLength])
 	requestHeader.Advance(AESBlockSize)
 
-	if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{requestHeader}); err != nil {
+	if err := writeInitialPayload(link, buf.MultiBuffer{requestHeader}); err != nil {
 		return err
 	}
 
@@ -203,6 +209,7 @@ func (i *RelayInbound) processTCP(ctx context.Context, conn net.Conn, dispatcher
 }
 
 func (i *RelayInbound) processUDP(ctx context.Context, conn stat.Connection, dispatcher routing.Dispatcher) error {
+	d := diagnosticsFromContext(ctx)
 	reader := buf.NewPacketReader(conn)
 	for {
 		mb, err := reader.ReadMultiBuffer()
@@ -214,6 +221,7 @@ func (i *RelayInbound) processUDP(ctx context.Context, conn stat.Connection, dis
 		for _, b := range mb {
 			data := b.Bytes()
 			if len(data) < 2*AESBlockSize {
+				d.Record(diagnostics.DecodeError)
 				b.Release()
 				continue
 			}
@@ -225,6 +233,7 @@ func (i *RelayInbound) processUDP(ctx context.Context, conn stat.Connection, dis
 
 			targetDest, ok := i.destinations[eiHeader]
 			if !ok {
+				d.Record(diagnostics.AuthRejected)
 				b.Release()
 				continue
 			}
@@ -243,16 +252,7 @@ func (i *RelayInbound) processUDP(ctx context.Context, conn stat.Connection, dis
 			dest.Network = net.Network_UDP
 
 			sessionItem := i.udpSessions.GetOrCreate(sessionID)
-			if sessionItem.User == nil {
-				sessionItem.Lock()
-				if sessionItem.User == nil {
-					sessionItem.User = &protocol.MemoryUser{
-						Email: targetDest.email,
-						Level: targetDest.level,
-					}
-				}
-				sessionItem.Unlock()
-			}
+			sessionItem.setUser(&protocol.MemoryUser{Email: targetDest.email, Level: targetDest.level})
 			link := sessionItem.link.Load()
 			if link != nil {
 				sessionItem.UpdateConn(conn)

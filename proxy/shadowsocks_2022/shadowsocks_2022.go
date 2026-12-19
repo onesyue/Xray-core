@@ -17,6 +17,15 @@ import (
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
+func writeInitialPayload(link *transport.Link, mb buf.MultiBuffer) error {
+	if err := link.Writer.WriteMultiBuffer(mb); err != nil {
+		common.Interrupt(link.Reader)
+		common.Interrupt(link.Writer)
+		return err
+	}
+	return nil
+}
+
 func (s *ServerUDPSession) UpdateConn(conn stat.Connection) {
 	s.currentConn.Store(conn)
 	s.timer.Update()
@@ -115,6 +124,7 @@ func handleUDPResponse(s *ServerUDPSession, link *transport.Link, fallbackDest n
 	for {
 		resMb, err := link.Reader.ReadMultiBuffer()
 		if err != nil {
+			buf.ReleaseMulti(resMb)
 			return
 		}
 		s.timer.Update()
@@ -168,6 +178,8 @@ const (
 )
 
 var (
+	errSessionMismatch   = errors.New("client session ID mismatch")
+	errRequestSalt       = errors.New("bad request salt")
 	ErrBadKey            = errors.New("bad key")
 	ErrBadHeaderType     = errors.New("bad header type")
 	ErrBadTimestamp      = errors.New("bad timestamp")
