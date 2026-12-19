@@ -61,7 +61,7 @@ func (c *TrojanClientConfig) Build() (proto.Message, error) {
 	config := &trojan.ClientConfig{}
 
 	for _, rec := range c.Servers {
-		if rec.Address == nil {
+		if rec == nil || rec.Address == nil {
 			return nil, errors.New("Trojan server address is not set.")
 		}
 		if rec.Port == 0 {
@@ -131,6 +131,9 @@ func (c *TrojanServerConfig) Build() (proto.Message, error) {
 
 	processClient := func(idx int) error {
 		rawUser := c.Users[idx]
+		if rawUser == nil {
+			return errors.New("Trojan 用户配置不能为空")
+		}
 		if rawUser.Flow != "" {
 			return errors.PrintRemovedFeatureError(`Flow for Trojan`, ``)
 		}
@@ -149,6 +152,9 @@ func (c *TrojanServerConfig) Build() (proto.Message, error) {
 	}
 
 	for _, fb := range c.Fallbacks {
+		if fb == nil {
+			return nil, errors.New("Trojan 回落配置不能为空")
+		}
 		var i uint16
 		var s string
 		if err := json.Unmarshal(fb.Dest, &i); err == nil {

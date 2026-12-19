@@ -26,6 +26,9 @@ type WireGuardPeerConfig struct {
 }
 
 func (c *WireGuardPeerConfig) Build() (*wireguard.PeerConfig, error) {
+	if c == nil {
+		return nil, errors.New("WireGuard 对端配置不能为空")
+	}
 	var err error
 	config := new(wireguard.PeerConfig)
 

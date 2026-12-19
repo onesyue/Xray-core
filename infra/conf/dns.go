@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 
@@ -84,8 +85,12 @@ func (c *NameServerConfig) UnmarshalJSON(data []byte) error {
 	return errors.New("failed to parse name server: ", string(data))
 }
 
+func (c *NameServerConfig) hasAddress() bool {
+	return c != nil && c.Address != nil && c.Address.Address != nil
+}
+
 func (c *NameServerConfig) Build() (*dns.NameServer, error) {
-	if c.Address == nil {
+	if !c.hasAddress() {
 		return nil, errors.New("nameserver address is not specified")
 	}
 
@@ -259,6 +264,9 @@ func (m *HostsWrapper) UnmarshalJSON(data []byte) error {
 func (m *HostsWrapper) Build() ([]*dns.Config_HostMapping, error) {
 	mappings := make([]*dns.Config_HostMapping, 0, len(m.Hosts))
 	for rule, addrs := range m.Hosts {
+		if addrs == nil || slices.Contains(addrs.addrs, nil) {
+			return nil, errors.New("DNS 主机映射中存在空地址")
+		}
 		mapping := newHostMapping(addrs)
 		rule, err := geodata.ParseDomainRule(rule, geodata.Domain_Full)
 		if err != nil {
@@ -277,6 +285,9 @@ func (c *DNSConfig) Build() (*dns.Config, error) {
 			return nil, errors.New("DNS script cannot be used with disableFallback, disableFallbackIfMatch or enableParallelQuery")
 		}
 		for i, server := range c.Servers {
+			if server == nil {
+				return nil, errors.New("DNS 服务器配置不能为空")
+			}
 			if len(server.Domains) > 0 || server.SkipFallback || server.FinalQuery {
 				return nil, errors.New("DNS script cannot be used with domains, skipFallback or finalQuery in server ", i)
 			}

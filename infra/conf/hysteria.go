@@ -56,6 +56,9 @@ func (c *HysteriaServerConfig) Build() (proto.Message, error) {
 		config.Users = make([]*protocol.User, len(c.Users))
 		processUser := func(idx int) error {
 			user := c.Users[idx]
+			if user == nil {
+				return errors.New("Hysteria 用户配置不能为空")
+			}
 			acc := &account.Account{
 				Auth: user.Auth,
 			}

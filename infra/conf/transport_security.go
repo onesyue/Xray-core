@@ -258,6 +258,9 @@ type TLSCertConfig struct {
 
 // Build implements Buildable.
 func (c *TLSCertConfig) Build() (*tls.Certificate, error) {
+	if c == nil {
+		return nil, errors.New("TLS 证书配置不能为空")
+	}
 	certificate := new(tls.Certificate)
 
 	cert, err := readFileOrString(c.CertFile, c.CertStr)

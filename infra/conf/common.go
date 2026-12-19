@@ -135,7 +135,10 @@ func parseStringPort(s string) (net.Port, net.Port, error) {
 	if strings.HasPrefix(s, "env:") {
 		s = platform.NewEnvFlag(s[4:]).GetValue(func() string { return "" })
 	}
+	return parseLiteralPort(s)
+}
 
+func parseLiteralPort(s string) (net.Port, net.Port, error) {
 	pair := strings.SplitN(s, "-", 2)
 	if len(pair) == 0 {
 		return net.Port(0), net.Port(0), errors.New("invalid port range: ", s)
@@ -261,6 +264,9 @@ func (list *PortList) UnmarshalJSON(data []byte) error {
 				if err != nil {
 					return errors.New("invalid port range: ", trimmed).Base(err)
 				}
+				if from > to {
+					return errors.New("端口范围的起点不能大于终点")
+				}
 				list.Range = append(list.Range, PortRange{From: uint32(from), To: uint32(to)})
 			} else {
 				port, err := parseIntPort([]byte(trimmed))
@@ -272,6 +278,9 @@ func (list *PortList) UnmarshalJSON(data []byte) error {
 		}
 	}
 	if number != 0 {
+		if number > math.MaxUint16 {
+			return errors.New("端口超出允许范围")
+		}
 		list.Range = append(list.Range, PortRange{From: number, To: number})
 	}
 	return nil

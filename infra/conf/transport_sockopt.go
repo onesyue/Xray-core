@@ -123,6 +123,9 @@ func (c *SocketConfig) Build() (*internet.SocketConfig, error) {
 	var customSockopts []*internet.CustomSockopt
 
 	for _, copt := range c.CustomSockopt {
+		if copt == nil {
+			return nil, errors.New("自定义套接字选项不能为空")
+		}
 		customSockopt := &internet.CustomSockopt{
 			System:  copt.System,
 			Network: copt.Network,

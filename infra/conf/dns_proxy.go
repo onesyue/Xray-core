@@ -18,6 +18,9 @@ type DNSOutboundRuleConfig struct {
 }
 
 func (c *DNSOutboundRuleConfig) Build() (*dns.DNSRuleConfig, error) {
+	if c == nil {
+		return nil, errors.New("DNS 出站规则不能为空")
+	}
 	rule := &dns.DNSRuleConfig{}
 
 	switch strings.ToLower(c.Action) {

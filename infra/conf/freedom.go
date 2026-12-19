@@ -194,6 +194,9 @@ func (c *FreedomConfig) Build() (proto.Message, error) {
 }
 
 func ParseNoise(noise *Noise) (*freedom.Noise, error) {
+	if noise == nil {
+		return nil, errors.New("噪声配置不能为空")
+	}
 	var err error
 	NConfig := new(freedom.Noise)
 	noise.Packet = strings.TrimSpace(noise.Packet)
@@ -250,6 +253,9 @@ func ParseNoise(noise *Noise) (*freedom.Noise, error) {
 }
 
 func (c *FreedomFinalRuleConfig) Build() (*freedom.FinalRuleConfig, error) {
+	if c == nil {
+		return nil, errors.New("出站最终规则不能为空")
+	}
 	rule := &freedom.FinalRuleConfig{}
 
 	switch strings.ToLower(c.Action) {

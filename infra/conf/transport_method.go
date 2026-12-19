@@ -49,7 +49,7 @@ type AuthenticatorRequest struct {
 	Headers map[string]*StringList `json:"headers"`
 }
 
-func sortMapKeys(m map[string]*StringList) []string {
+func sortMapKeys[V any](m map[string]V) []string {
 	var keys []string
 	for key := range m {
 		keys = append(keys, key)
@@ -855,8 +855,8 @@ func (c *MasqueConfig) Build() (proto.Message, error) {
 			return nil, errors.New(`invalid "host": `, host)
 		}
 	}
-	for k, v := range c.Headers {
-		if !httpguts.ValidHeaderFieldName(k) || !httpguts.ValidHeaderFieldValue(v) {
+	for _, k := range sortMapKeys(c.Headers) {
+		if !httpguts.ValidHeaderFieldName(k) || !httpguts.ValidHeaderFieldValue(c.Headers[k]) {
 			return nil, errors.New(`invalid header in "headers": `, strconv.Quote(k))
 		}
 		switch strings.ToLower(k) {

@@ -27,7 +27,7 @@ type BalancingRule struct {
 
 // Build builds the balancing rule
 func (r *BalancingRule) Build() (*router.BalancingRule, error) {
-	if r.Tag == "" {
+	if r == nil || r.Tag == "" {
 		return nil, errors.New("empty balancer tag")
 	}
 	if len(r.Selectors) == 0 {

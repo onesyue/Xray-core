@@ -36,7 +36,8 @@ func (v *DokodemoConfig) Build() (proto.Message, error) {
 	}
 	config.RewritePort = uint32(v.RewritePort)
 	config.PortMap = v.PortMap
-	for _, v := range config.PortMap {
+	for _, key := range sortMapKeys(config.PortMap) {
+		v := config.PortMap[key]
 		if _, _, err := net.SplitHostPort(v); err != nil {
 			return nil, errors.New("invalid portMap: ", v).Base(err)
 		}

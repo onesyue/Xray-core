@@ -16,6 +16,9 @@ type GeodataAssetConfig struct {
 }
 
 func (c *GeodataAssetConfig) Build() (*geodata.Asset, error) {
+	if c == nil {
+		return nil, errors.New("地理数据资源配置不能为空")
+	}
 	if err := validateHTTPS(c.URL); err != nil {
 		return nil, errors.New("invalid geodata asset url: ", c.URL).Base(err)
 	}

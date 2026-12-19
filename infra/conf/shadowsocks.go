@@ -1,6 +1,7 @@
 package conf
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -51,6 +52,9 @@ func (v *ShadowsocksServerConfig) Build() (proto.Message, error) {
 
 	if v.Clients != nil {
 		v.Users = v.Clients
+	}
+	if slices.Contains(v.Users, nil) {
+		return nil, errors.New("Shadowsocks 用户配置不能为空")
 	}
 
 	if _, err := shadowsocks_2022.GetCipherMethod(v.Cipher); err == nil {
@@ -216,7 +220,7 @@ func (v *ShadowsocksClientConfig) Build() (proto.Message, error) {
 	}
 
 	server := v.Servers[0]
-	if server.Address == nil {
+	if server == nil || server.Address == nil {
 		return nil, errors.New("Shadowsocks server address is not set.")
 	}
 	if server.Port == 0 {

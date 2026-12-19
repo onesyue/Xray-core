@@ -42,6 +42,9 @@ func (c *HTTPServerConfig) Build() (proto.Message, error) {
 	if len(c.Users) > 0 {
 		config.Accounts = make(map[string]string)
 		for _, account := range c.Users {
+			if account == nil {
+				return nil, errors.New("HTTP 用户配置不能为空")
+			}
 			config.Accounts[account.Username] = account.Password
 		}
 	}
@@ -83,6 +86,9 @@ func (v *HTTPClientConfig) Build() (proto.Message, error) {
 		return nil, errors.New(`HTTP settings: "servers" should have one and only one member. Multiple endpoints in "servers" should use multiple HTTP outbounds and routing balancer instead`)
 	}
 	for _, serverConfig := range v.Servers {
+		if serverConfig == nil {
+			return nil, errors.New("HTTP 服务器配置不能为空")
+		}
 		if len(serverConfig.Users) > 1 {
 			return nil, errors.New(`HTTP servers: "users" should have one member at most. Multiple members in "users" should use multiple HTTP outbounds and routing balancer instead`)
 		}

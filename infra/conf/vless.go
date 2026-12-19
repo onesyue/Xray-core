@@ -159,6 +159,9 @@ func (c *VLessInboundConfig) Build() (proto.Message, error) {
 	}
 
 	for _, fb := range c.Fallbacks {
+		if fb == nil {
+			return nil, errors.New("VLESS 回落配置不能为空")
+		}
 		var i uint16
 		var s string
 		if err := json.Unmarshal(fb.Dest, &i); err == nil {
@@ -273,7 +276,7 @@ func (c *VLessOutboundConfig) Build() (proto.Message, error) {
 		return nil, errors.New(`VLESS settings: "vnext" should have one and only one member. Multiple endpoints in "vnext" should use multiple VLESS outbounds and routing balancer instead`)
 	}
 	for _, rec := range c.Vnext {
-		if rec.Address == nil {
+		if rec == nil || rec.Address == nil {
 			return nil, errors.New(`VLESS vnext: "address" is not set`)
 		}
 		if len(rec.Users) != 1 {

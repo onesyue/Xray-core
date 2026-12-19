@@ -54,6 +54,9 @@ func (v *SocksServerConfig) Build() (proto.Message, error) {
 	if len(v.Users) > 0 {
 		config.Accounts = make(map[string]string, len(v.Users))
 		for _, account := range v.Users {
+			if account == nil {
+				return nil, errors.New("SOCKS 用户配置不能为空")
+			}
 			config.Accounts[account.Username] = account.Password
 		}
 	}
@@ -100,6 +103,9 @@ func (v *SocksClientConfig) Build() (proto.Message, error) {
 		return nil, errors.New(`SOCKS settings: "servers" should have one and only one member. Multiple endpoints in "servers" should use multiple SOCKS outbounds and routing balancer instead`)
 	}
 	for _, serverConfig := range v.Servers {
+		if serverConfig == nil {
+			return nil, errors.New("SOCKS 服务器配置不能为空")
+		}
 		if len(serverConfig.Users) > 1 {
 			return nil, errors.New(`SOCKS servers: "users" should have one member at most. Multiple members in "users" should use multiple SOCKS outbounds and routing balancer instead`)
 		}
