@@ -65,6 +65,9 @@ func (s *Server) Network() []net.Network {
 // Process implements proxy.Inbound.
 func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher) error {
 	inbound := session.InboundFromContext(ctx)
+	if inbound == nil {
+		return errors.New("缺少入站会话信息")
+	}
 	inbound.Name = "socks"
 	inbound.CanSpliceCopy = 2
 	inbound.User = &protocol.MemoryUser{
@@ -78,6 +81,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 	case net.Network_TCP:
 		firstbyte := make([]byte, 1)
 		if n, err := conn.Read(firstbyte); n == 0 {
+			recordSetupError(err)
 			if goerrors.Is(err, io.EOF) {
 				errors.LogInfo(ctx, "Connection closed immediately, likely health check connection")
 				return nil
@@ -94,6 +98,15 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 	}
 }
 
+// Only TCP dispatch takes ownership of the bytes read ahead during the handshake.
+func (s *ServerSession) handshakeBuffered(reader *buf.BufferedReader, conn net.Conn) (*protocol.RequestHeader, *TempUDPConn, error) {
+	request, udpConn, err := s.Handshake(reader, conn)
+	if err != nil || request.Command != protocol.RequestCommandTCP {
+		reader.Buffer = buf.ReleaseMulti(reader.Buffer)
+	}
+	return request, udpConn, err
+}
+
 func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatcher routing.Dispatcher, firstbyte []byte) error {
 	plcy := s.policy()
 	if err := conn.SetReadDeadline(time.Now().Add(plcy.Timeouts.Handshake)); err != nil {
@@ -106,10 +119,12 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 	}
 
 	svrSession := &ServerSession{
-		config:       s.config,
-		address:      inbound.Gateway.Address,
-		port:         inbound.Gateway.Port,
-		localAddress: net.IPAddress(conn.LocalAddr().(*net.TCPAddr).IP),
+		config:  s.config,
+		address: inbound.Gateway.Address,
+		port:    inbound.Gateway.Port,
+	}
+	if local, ok := conn.LocalAddr().(*net.TCPAddr); ok && local != nil && local.IP.To16() != nil {
+		svrSession.localAddress = net.IPAddress(local.IP)
 	}
 
 	// Firstbyte is for forwarded conn from SOCKS inbound
@@ -119,7 +134,7 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 		Reader: buf.NewReader(conn),
 		Buffer: buf.MultiBuffer{buf.FromBytes(firstbyte)},
 	}
-	request, tempUDPConn, err := svrSession.Handshake(reader, conn)
+	request, tempUDPConn, err := svrSession.handshakeBuffered(reader, conn)
 	defer common.CloseIfExists(tempUDPConn)
 	if err != nil {
 		if inbound.Source.IsValid() {

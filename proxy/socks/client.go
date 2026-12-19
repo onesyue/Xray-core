@@ -48,8 +48,11 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 // Process implements proxy.Outbound.Process.
 func (c *Client) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 || outbounds[len(outbounds)-1] == nil {
+		return errors.New("target not specified.")
+	}
 	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() {
+	if !ob.Target.IsValid() || ob.Target.Address == nil {
 		return errors.New("target not specified.")
 	}
 	ob.Name = "socks"
@@ -63,8 +66,9 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	// Connection to the outbound server.
 	var conn stat.Connection
 
-	if err := retry.ExponentialBackoff(5, 100).On(func() error {
+	if err := retry.ExponentialBackoff(5, 100).OnContext(ctx, nil, func() error {
 		rawConn, err := dialer.Dial(ctx, dest)
+		recordDial(err)
 		if err != nil {
 			return err
 		}
@@ -130,6 +134,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 			newCancel()
 		}
 	}, p.Timeouts.ConnectionIdle)
+	defer timer.SetTimeout(0)
 
 	var requestFunc func() error
 	var responseFunc func() error
@@ -145,6 +150,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		}
 	} else if request.Command == protocol.RequestCommandUDP {
 		udpConn, err := dialer.Dial(ctx, udpRequest.Destination())
+		recordDial(err)
 		if err != nil {
 			return errors.New("failed to create UDP connection").Base(err)
 		}

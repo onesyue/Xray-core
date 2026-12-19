@@ -306,6 +306,7 @@ func (h *Handler) blockDelay(rule *FinalRule) time.Duration {
 }
 
 func (h *Handler) blackhole(ctx context.Context, input buf.Reader, output buf.Writer, rule *FinalRule, dest *net.Destination) error {
+	diagnostics.blocked.Add(1)
 	delay := h.blockDelay(rule)
 	errors.LogInfo(ctx, "blocked target: ", *dest, ", blackholing connection for ", delay)
 	timer := time.AfterFunc(delay, func() {
@@ -331,13 +332,20 @@ func isValidAddress(addr *net.IPOrDomain) bool {
 // Process implements proxy.Outbound.
 func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 || outbounds[len(outbounds)-1] == nil {
+		return errors.New("target not specified.")
+	}
 	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() {
+	if !ob.Target.IsValid() || ob.Target.Address == nil {
 		return errors.New("target not specified.")
 	}
 	ob.Name = "freedom"
 	ob.CanSpliceCopy = 1
 	inbound := session.InboundFromContext(ctx)
+	sendProxyHeader := h.config.ProxyProtocol > 0 && h.config.ProxyProtocol <= 2
+	if sendProxyHeader && (inbound == nil || inbound.Source.Address == nil) {
+		return errors.New("缺少代理协议所需的来源信息")
+	}
 	var defaultRule *FinalRule
 	if !h.usesDialerProxy { // freedom is not the final outbound, final rules do not apply (and the domain is not resolved)
 		defaultRule = getDefaultFinalRule(inbound)
@@ -353,6 +361,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	UDPOverride := net.UDPDestination(nil, 0)
 	if h.config.DestinationOverride != nil {
 		server := h.config.DestinationOverride.Server
+		if server == nil {
+			return errors.New("缺少覆盖目标")
+		}
 		if isValidAddress(server.Address) {
 			destination.Address = server.Address.AsAddress()
 			UDPOverride.Address = destination.Address
@@ -394,6 +405,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			if mayBlock {
 				if strategy := h.resolveStrategy; strategy.HasStrategy() {
 					ips, err := internet.LookupForIP(destination.Address.Domain(), strategy, outGateway)
+					recordLookup(strategy, err)
 					if err != nil { // non-force may still dial with system DNS
 						errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", destination.Address.Domain())
 						if strategy.ForceIP() {
@@ -409,6 +421,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 						}
 					}
 				} else {
+					diagnostics.asIs.Add(1)
 					// Avoid calling net.DefaultResolver.LookupIPAddr up-front under AS_IS:
 					// an installed AlternativeSystemDialer (e.g. yue-node's dnscache +
 					// SSRF guard) already resolves and validates IPs once, while
@@ -427,15 +440,23 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 						return nil
 					})
 				}
+			} else if h.resolveStrategy != internet.DomainStrategy_AS_IS {
+				diagnostics.deferred.Add(1)
+			} else {
+				diagnostics.asIs.Add(1)
 			}
-		} else if mayBlock {
-			if rule := h.matchFinalRule(destination.Network, destination.Address, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
-				recordBlocked(destination.Address, rule)
-				return nil
+		} else {
+			diagnostics.literal.Add(1)
+			if mayBlock {
+				if rule := h.matchFinalRule(destination.Network, destination.Address, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
+					recordBlocked(destination.Address, rule)
+					return nil
+				}
 			}
 		}
 
 		rawConn, err := dialer.Dial(dialCtx, destination)
+		recordDial(err)
 		if cancelAttempt != nil {
 			defer cancelAttempt()
 		}
@@ -470,12 +491,14 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		}
 	}
 
-	if h.config.ProxyProtocol > 0 && h.config.ProxyProtocol <= 2 {
+	if sendProxyHeader {
 		version := byte(h.config.ProxyProtocol)
 		srcAddr := inbound.Source.RawNetAddr()
 		dstAddr := conn.RemoteAddr()
 		header := proxyproto.HeaderProxyFromAddrs(version, srcAddr, dstAddr)
 		if _, err = header.WriteTo(conn); err != nil {
+			diagnostics.proxyHeaderFailures.Add(1)
+			recordSetupError(err)
 			conn.Close()
 			return errors.New("failed to set PROXY protocol v", version).Base(err)
 		}
@@ -497,6 +520,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			newCancel()
 		}
 	}, plcy.Timeouts.ConnectionIdle)
+	defer timer.SetTimeout(0)
 
 	requestDone := func() error {
 		defer timer.SetTimeout(plcy.Timeouts.DownlinkOnly)
@@ -616,7 +640,11 @@ func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 			b.Release()
 			return nil, err
 		}
-		udpAddr := d.(*net.UDPAddr)
+		udpAddr, ok := d.(*net.UDPAddr)
+		if !ok || udpAddr == nil || udpAddr.IP.To16() == nil {
+			b.Release()
+			return nil, errors.New("无效的数据包来源")
+		}
 		sourceAddr := net.IPAddress(udpAddr.IP)
 		if rule := r.Handler.matchFinalRule(net.Network_UDP, sourceAddr, net.Port(udpAddr.Port), r.DefaultRule); rule != nil && rule.action == RuleAction_Block {
 			continue
@@ -704,6 +732,10 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			if w.UDPOverride.Port != 0 {
 				b.UDP.Port = w.UDPOverride.Port
 			}
+			if b.UDP.Address == nil {
+				b.Release()
+				continue
+			}
 			if b.UDP.Address.Family().IsDomain() {
 				if ip, ok := w.ResolvedUDPAddr.Load(b.UDP.Address.Domain()); ok {
 					b.UDP.Address = ip
@@ -711,6 +743,7 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 					shouldUseSystemResolver := true
 					if strategy := w.Handler.resolveStrategy; strategy.HasStrategy() {
 						ips, err := internet.LookupForIP(b.UDP.Address.Domain(), strategy, w.OutGateway)
+						recordLookup(strategy, err)
 						if err != nil {
 							// drop packet if resolve failed when forceIP
 							if strategy.ForceIP() {
@@ -724,7 +757,10 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 					}
 					if shouldUseSystemResolver {
 						udpAddr, err := net.ResolveUDPAddr("udp", b.UDP.NetAddr())
+						diagnostics.systemLookups.Add(1)
 						if err != nil {
+							diagnostics.systemLookupFailures.Add(1)
+							recordSetupError(err)
 							b.Release()
 							continue
 						} else {
@@ -748,6 +784,9 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			n, err = w.PacketConnWrapper.WriteTo(b.Bytes(), destAddr)
 		} else {
 			n, err = w.PacketConnWrapper.Write(b.Bytes())
+		}
+		if err == nil && n != int(b.Len()) {
+			err = io.ErrShortWrite
 		}
 		b.Release()
 		if err != nil {
@@ -804,11 +843,11 @@ func (w *NoisePacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				noise, err = GenerateRandomBytes(crypto.RandBetween(int64(n.LengthMin),
 					int64(n.LengthMax)))
 			}
-			if err != nil {
-				return err
+			if err == nil {
+				err = w.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(noise)})
 			}
-			err = w.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(noise)})
 			if err != nil {
+				buf.ReleaseMulti(mb)
 				return err
 			}
 

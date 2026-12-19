@@ -55,11 +55,6 @@ func (*Server) Network() []net.Network {
 	return []net.Network{net.Network_TCP, net.Network_UNIX}
 }
 
-func isTimeout(err error) bool {
-	nerr, ok := errors.Cause(err).(net.Error)
-	return ok && nerr.Timeout()
-}
-
 func parseBasicAuth(auth string) (username, password string, ok bool) {
 	const prefix = "Basic "
 	if !strings.HasPrefix(auth, prefix) {
@@ -91,6 +86,9 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 // Other parts are the same as the process function
 func (s *Server) ProcessWithFirstbyte(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher, firstbyte ...byte) error {
 	inbound := session.InboundFromContext(ctx)
+	if inbound == nil {
+		return errors.New("缺少入站会话信息")
+	}
 	inbound.Name = "http"
 	inbound.CanSpliceCopy = 2
 	inbound.User = &protocol.MemoryUser{
@@ -114,18 +112,21 @@ Start:
 	}
 
 	request, err := http.ReadRequest(reader)
+	diagnostics.handshakes.Add(1)
 	if err != nil {
+		recordHandshakeFailure(err)
 		return errors.New("failed to read http request").Base(err)
 	}
 
 	if len(s.config.Accounts) > 0 {
 		user, pass, ok := parseBasicAuth(request.Header.Get("Proxy-Authorization"))
 		if !ok || !s.config.HasAccount(user, pass) {
-			return common.Error2(conn.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\n\r\n")))
+			diagnostics.authRejects.Add(1)
+			_, err := conn.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\n\r\n"))
+			recordHandshakeFailure(err)
+			return err
 		}
-		if inbound != nil {
-			inbound.User.Email = user
-		}
+		inbound.User.Email = user
 	}
 
 	errors.LogInfo(ctx, "request to Method [", request.Method, "] Host [", request.Host, "] with URL [", request.URL, "]")
@@ -143,6 +144,8 @@ Start:
 	}
 	dest, err := http_proto.ParseHost(host, defaultPort)
 	if err != nil {
+		diagnostics.protocolRejects.Add(1)
+		recordHandshakeFailure(err)
 		return errors.New("malformed proxy host: ", host).Base(err)
 	}
 	ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
@@ -172,6 +175,7 @@ Start:
 func (s *Server) handleConnect(ctx context.Context, _ *http.Request, buffer *bufio.Reader, conn stat.Connection, dest net.Destination, dispatcher routing.Dispatcher, inbound *session.Inbound) error {
 	_, err := conn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
 	if err != nil {
+		recordHandshakeFailure(err)
 		return errors.New("failed to write back OK response").Base(err)
 	}
 
@@ -217,7 +221,10 @@ func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, wri
 		}
 		response.Header.Set("Proxy-Connection", "close")
 		response.Header.Set("Connection", "close")
-		return response.Write(writer)
+		diagnostics.protocolRejects.Add(1)
+		err := response.Write(writer)
+		recordHandshakeFailure(err)
+		return err
 	}
 
 	if len(request.URL.Host) > 0 {
@@ -278,6 +285,8 @@ func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, wri
 				result = nil
 			}
 			defer response.Body.Close()
+		} else if writeErr, ok := err.(interimWriteError); ok {
+			return writeErr.error
 		} else {
 			errors.LogWarningInner(ctx, err, "failed to read response from ", request.Host)
 			response = &http.Response{
@@ -309,8 +318,12 @@ func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, wri
 	return result
 }
 
-// Sometimes, server might send 1xx response to client
-// it should not be processed by http proxy handler, just forward it to client
+// A downstream write failure must not trigger a synthetic upstream 503.
+type interimWriteError struct{ error }
+
+func (e interimWriteError) Unwrap() error { return e.error }
+
+// Forward interim responses before parsing the final response.
 func readResponseAndHandle100Continue(r *bufio.Reader, req *http.Request, writer io.Writer) (*http.Response, error) {
 	// have a little look of response
 	peekBytes, err := r.Peek(56)
@@ -335,7 +348,13 @@ func readResponseAndHandle100Continue(r *bufio.Reader, req *http.Request, writer
 					return nil, errors.New("too big http 1xx response")
 				}
 			}
-			writer.Write(ResponseHeader1xx)
+			n, err := writer.Write(ResponseHeader1xx)
+			if err != nil {
+				return nil, interimWriteError{err}
+			}
+			if n != len(ResponseHeader1xx) {
+				return nil, interimWriteError{io.ErrShortWrite}
+			}
 		}
 	}
 	return http.ReadResponse(r, req)

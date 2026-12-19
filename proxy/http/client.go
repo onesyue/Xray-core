@@ -69,8 +69,11 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 // Process implements proxy.Outbound.Process. We first create a socket tunnel via HTTP CONNECT method, then redirect all inbound traffic to that tunnel.
 func (c *Client) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 || outbounds[len(outbounds)-1] == nil {
+		return errors.New("target not specified.")
+	}
 	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() {
+	if !ob.Target.IsValid() || ob.Target.Address == nil {
 		return errors.New("target not specified.")
 	}
 	ob.Name = "http"
@@ -87,6 +90,9 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	user := server.User
 	var conn stat.Connection
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var mbuf buf.MultiBuffer
 	if reader, ok := link.Reader.(buf.TimeoutReader); ok {
 		// Don't wait forever: server-first protocols (SMTP, FTP, MySQL...) send nothing until the server greets.
@@ -107,7 +113,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		return errors.New("failed to fill out header").Base(err)
 	}
 
-	if err := retry.ExponentialBackoff(5, 100).On(func() error {
+	if err := retry.ExponentialBackoff(5, 100).OnContext(ctx, nil, func() error {
 		netConn, err := setUpHTTPTunnel(ctx, dest, targetAddr, user, dialer, header, firstPayload)
 		if netConn != nil {
 			if _, ok := netConn.(*http2Conn); !ok {
@@ -147,6 +153,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 			newCancel()
 		}
 	}, p.Timeouts.ConnectionIdle)
+	defer timer.SetTimeout(0)
 
 	requestFunc := func() error {
 		defer timer.SetTimeout(p.Timeouts.DownlinkOnly)
@@ -213,7 +220,7 @@ func fillRequestHeader(ctx context.Context, header []*Header) ([]*Header, error)
 }
 
 // setUpHTTPTunnel will create a socket tunnel via HTTP CONNECT method
-func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, user *protocol.MemoryUser, dialer internet.Dialer, header []*Header, firstPayload []byte) (net.Conn, error) {
+func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, user *protocol.MemoryUser, dialer internet.Dialer, header []*Header, firstPayload []byte) (_ net.Conn, err error) {
 	req := &http.Request{
 		Method: http.MethodConnect,
 		URL:    &url.URL{Host: target},
@@ -232,87 +239,34 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 	}
 	utils.TryDefaultHeadersWith(req.Header, "nav")
 
-	connectHTTP1 := func(rawConn net.Conn) (net.Conn, error) {
-		req.Header.Set("Proxy-Connection", "Keep-Alive")
-
-		err := req.Write(rawConn)
-		if err != nil {
-			rawConn.Close()
-			return nil, err
-		}
-
-		reader := bufio.NewReader(rawConn)
-		resp, err := http.ReadResponse(reader, req)
-		if err != nil {
-			rawConn.Close()
-			return nil, err
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			rawConn.Close()
-			return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
-		}
-		// Tunneled bytes (e.g. a server-first greeting) may arrive in the same read as the 200 response.
-		if n := reader.Buffered(); n > 0 {
-			early, _ := reader.Peek(n)
-			return &earlyDataConn{Conn: rawConn, early: early}, nil
-		}
-		return rawConn, nil
-	}
-
-	connectHTTP2 := func(rawConn net.Conn, h2clientConn *http2.ClientConn) (net.Conn, error) {
-		pr, pw := io.Pipe()
-		req.Body = pr
-
-		var pErr error
-		var wg sync.WaitGroup
-		wg.Add(1)
-
-		go func() {
-			_, pErr = pw.Write(firstPayload)
-			wg.Done()
-		}()
-
-		resp, err := h2clientConn.RoundTrip(req)
-		if err != nil {
-			rawConn.Close()
-			return nil, err
-		}
-
-		wg.Wait()
-		if pErr != nil {
-			rawConn.Close()
-			return nil, pErr
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			rawConn.Close()
-			return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
-		}
-		return newHTTP2Conn(rawConn, pw, resp.Body), nil
+	if !session.TimeoutOnlyFromContext(ctx) {
+		req = req.WithContext(ctx)
 	}
 
 	cachedH2Mutex.Lock()
 	cachedConn, cachedConnFound := cachedH2Conns[dest]
 	cachedH2Mutex.Unlock()
 
+	finishHandshake := func() {
+		diagnostics.handshakes.Add(1)
+		if err != nil {
+			recordHandshakeFailure(err)
+		}
+	}
 	if cachedConnFound {
 		rc, cc := cachedConn.rawConn, cachedConn.h2Conn
 		if cc.CanTakeNewRequest() {
-			proxyConn, err := connectHTTP2(rc, cc)
-			if err != nil {
-				return nil, err
-			}
-
-			return proxyConn, nil
+			defer finishHandshake()
+			return connectHTTP2(rc, cc, req, firstPayload)
 		}
 	}
 
 	rawConn, err := dialer.Dial(ctx, dest)
+	recordDial(err)
 	if err != nil {
 		return nil, err
 	}
+	defer finishHandshake()
 
 	iConn := stat.TryUnwrapStatsConn(rawConn)
 
@@ -331,9 +285,82 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 		nextProto = tlsConn.ConnectionState().NegotiatedProtocol
 	}
 
+	return connectTunnel(rawConn, nextProto, dest, req, firstPayload)
+}
+
+func connectHTTP1(rawConn net.Conn, req *http.Request) (net.Conn, error) {
+	req.Header.Set("Proxy-Connection", "Keep-Alive")
+
+	err := req.Write(rawConn)
+	if err != nil {
+		rawConn.Close()
+		return nil, err
+	}
+
+	reader := bufio.NewReader(rawConn)
+	resp, err := http.ReadResponse(reader, req)
+	if err != nil {
+		rawConn.Close()
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		recordTunnelReject(resp.StatusCode)
+		rawConn.Close()
+		return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
+	}
+	// Tunneled bytes (e.g. a server-first greeting) may arrive in the same read as the 200 response.
+	if n := reader.Buffered(); n > 0 {
+		early, _ := reader.Peek(n)
+		return &earlyDataConn{Conn: rawConn, early: early}, nil
+	}
+	return rawConn, nil
+}
+
+func connectHTTP2(rawConn net.Conn, client http.RoundTripper, req *http.Request, firstPayload []byte) (net.Conn, error) {
+	pr, pw := io.Pipe()
+	req.Body = pr
+	written := make(chan error, 1)
+	if len(firstPayload) == 0 {
+		// Even a zero-length pipe write waits for a reader.
+		written <- nil
+	} else {
+		go func() {
+			_, err := pw.Write(firstPayload)
+			written <- err
+		}()
+	}
+
+	resp, err := client.RoundTrip(req)
+	if err == nil && resp.StatusCode != http.StatusOK {
+		recordTunnelReject(resp.StatusCode)
+		err = errors.New("Proxy responded with non 200 code: " + resp.Status)
+	}
+	if err != nil {
+		// RoundTrip may return before consuming the request. Unblock the
+		// writer and join it before the caller reuses the pooled payload.
+		pr.Close()
+	}
+	if writeErr := <-written; err == nil {
+		err = writeErr
+	}
+	if err != nil {
+		// This stream may share rawConn with other tunnels. Only its
+		// creator can close a connection that has not entered the cache.
+		pw.Close()
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return nil, err
+	}
+	return newHTTP2Conn(rawConn, pw, resp.Body), nil
+}
+
+func connectTunnel(rawConn net.Conn, nextProto string, dest net.Destination, req *http.Request, firstPayload []byte) (net.Conn, error) {
 	switch nextProto {
 	case "", "http/1.1":
-		return connectHTTP1(rawConn)
+		return connectHTTP1(rawConn, req)
 	case "h2":
 		t := http2.Transport{}
 		h2clientConn, err := t.NewClientConn(rawConn)
@@ -342,7 +369,7 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 			return nil, err
 		}
 
-		proxyConn, err := connectHTTP2(rawConn, h2clientConn)
+		proxyConn, err := connectHTTP2(rawConn, h2clientConn, req, firstPayload)
 		if err != nil {
 			rawConn.Close()
 			return nil, err
@@ -361,6 +388,8 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 
 		return proxyConn, err
 	default:
+		diagnostics.protocolRejects.Add(1)
+		rawConn.Close()
 		return nil, errors.New("negotiated unsupported application layer protocol: " + nextProto)
 	}
 }

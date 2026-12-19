@@ -51,6 +51,7 @@ type ServerSession struct {
 
 func (s *ServerSession) handshake4(cmd byte, reader io.Reader, writer io.Writer) (*protocol.RequestHeader, error) {
 	if s.config.AuthType == AuthType_PASSWORD {
+		diagnostics.methodRejects.Add(1)
 		writeSocks4Response(writer, socks4RequestRejected, net.AnyIP, net.Port(0))
 		return nil, errors.New("socks 4 is not allowed when auth is required.")
 	}
@@ -93,6 +94,7 @@ func (s *ServerSession) handshake4(cmd byte, reader io.Reader, writer io.Writer)
 		}
 		return request, nil
 	default:
+		diagnostics.protocolRejects.Add(1)
 		writeSocks4Response(writer, socks4RequestRejected, net.AnyIP, net.Port(0))
 		return nil, errors.New("unsupported command: ", cmd)
 	}
@@ -112,6 +114,7 @@ func (s *ServerSession) auth5(nMethod byte, reader io.Reader, writer io.Writer) 
 	}
 
 	if !hasAuthMethod(expectedAuth, buffer.BytesRange(0, int32(nMethod))) {
+		diagnostics.methodRejects.Add(1)
 		writeSocks5AuthenticationResponse(writer, socks5Version, authNoMatchingMethod)
 		return "", errors.New("no matching auth method")
 	}
@@ -127,6 +130,7 @@ func (s *ServerSession) auth5(nMethod byte, reader io.Reader, writer io.Writer) 
 		}
 
 		if !s.config.HasAccount(username, password) {
+			diagnostics.authRejects.Add(1)
 			writeSocks5AuthenticationResponse(writer, 0x01, 0xFF)
 			return "", errors.New("invalid username or password")
 		}
@@ -170,14 +174,17 @@ func (s *ServerSession) handshake5(nMethod byte, reader io.Reader, writer net.Co
 		request.Command = protocol.RequestCommandTCP
 	case cmdUDPAssociate:
 		if !s.config.UdpEnabled {
+			diagnostics.protocolRejects.Add(1)
 			writeSocks5Response(writer, statusCmdNotSupport, net.AnyIP, net.Port(0))
 			return nil, nil, errors.New("UDP is not enabled.")
 		}
 		request.Command = protocol.RequestCommandUDP
 	case cmdTCPBind:
+		diagnostics.protocolRejects.Add(1)
 		writeSocks5Response(writer, statusCmdNotSupport, net.AnyIP, net.Port(0))
 		return nil, nil, errors.New("TCP bind is not supported.")
 	default:
+		diagnostics.protocolRejects.Add(1)
 		writeSocks5Response(writer, statusCmdNotSupport, net.AnyIP, net.Port(0))
 		return nil, nil, errors.New("unknown command ", cmd)
 	}
@@ -203,19 +210,26 @@ func (s *ServerSession) handshake5(nMethod byte, reader io.Reader, writer net.Co
 			// Use conn.LocalAddr() IP as remote address in the response by default
 			responseAddress = s.localAddress
 		}
+		if responseAddress == nil || !responseAddress.Family().IsIP() {
+			return nil, nil, errors.New("缺少有效的本地数据报地址")
+		}
+		expectedRemote := &gonet.UDPAddr{}
+		// UDP Associate should not specify a domain as source IP
+		if request.Address.Family().IsDomain() || request.Address.IP().IsUnspecified() {
+			remote, ok := writer.RemoteAddr().(*net.TCPAddr)
+			if !ok || remote == nil || remote.IP.To16() == nil {
+				return nil, nil, errors.New("缺少有效的远端数据报地址")
+			}
+			expectedRemote.IP = remote.IP
+		} else {
+			expectedRemote.IP = request.Address.IP()
+			expectedRemote.Port = int(request.Port) // 0 is allowed
+		}
 		udpHub, err := internet.ListenSystemPacket(context.Background(), &net.UDPAddr{IP: responseAddress.IP(), Port: 0}, nil)
 		if err != nil {
 			return nil, nil, errors.New("failed to create UDP listener").Base(err)
 		}
 		responsePort = net.Port(udpHub.LocalAddr().(*net.UDPAddr).Port)
-		expectedRemote := &gonet.UDPAddr{}
-		// UDP Associate should not specify a domain as source IP
-		if request.Address.Family().IsDomain() || request.Address.IP().IsUnspecified() {
-			expectedRemote.IP = writer.RemoteAddr().(*net.TCPAddr).IP // unix?
-		} else {
-			expectedRemote.IP = request.Address.IP()
-			expectedRemote.Port = int(request.Port) // 0 is allowed
-		}
 		tempUDPConn = NewTempUDPConn(udpHub, writer, expectedRemote)
 	}
 	if err := writeSocks5Response(writer, statusSuccess, responseAddress, responsePort); err != nil {
@@ -227,7 +241,8 @@ func (s *ServerSession) handshake5(nMethod byte, reader io.Reader, writer net.Co
 }
 
 // Handshake performs a Socks4/4a/5 handshake.
-func (s *ServerSession) Handshake(reader io.Reader, writer net.Conn) (*protocol.RequestHeader, *TempUDPConn, error) {
+func (s *ServerSession) Handshake(reader io.Reader, writer net.Conn) (_ *protocol.RequestHeader, _ *TempUDPConn, err error) {
+	defer func() { recordHandshake(err) }()
 	buffer := buf.StackNew()
 	if _, err := buffer.ReadFullFrom(reader, 2); err != nil {
 		buffer.Release()
@@ -245,6 +260,7 @@ func (s *ServerSession) Handshake(reader io.Reader, writer net.Conn) (*protocol.
 	case socks5Version:
 		return s.handshake5(cmd, reader, writer)
 	default:
+		diagnostics.protocolRejects.Add(1)
 		return nil, nil, errors.New("unknown Socks version: ", version)
 	}
 }
@@ -428,7 +444,10 @@ func (w *UDPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			buf.ReleaseMulti(mb)
 			return err
 		}
-		_, err = w.Writer.Write(packet.Bytes())
+		n, err := w.Writer.Write(packet.Bytes())
+		if err == nil && n != int(packet.Len()) {
+			err = io.ErrShortWrite
+		}
 		packet.Release()
 		if err != nil {
 			buf.ReleaseMulti(mb)
@@ -438,7 +457,8 @@ func (w *UDPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return nil
 }
 
-func ClientHandshake(request *protocol.RequestHeader, reader io.Reader, writer io.Writer) (*protocol.RequestHeader, error) {
+func ClientHandshake(request *protocol.RequestHeader, reader io.Reader, writer io.Writer) (_ *protocol.RequestHeader, err error) {
+	defer func() { recordHandshake(err) }()
 	authByte := byte(authNotRequired)
 	if request.User != nil {
 		authByte = byte(authPassword)
@@ -458,9 +478,11 @@ func ClientHandshake(request *protocol.RequestHeader, reader io.Reader, writer i
 	}
 
 	if b.Byte(0) != socks5Version {
+		diagnostics.protocolRejects.Add(1)
 		return nil, errors.New("unexpected server version: ", b.Byte(0))
 	}
 	if b.Byte(1) != authByte {
+		diagnostics.methodRejects.Add(1)
 		return nil, errors.New("auth method not supported.")
 	}
 
@@ -481,6 +503,7 @@ func ClientHandshake(request *protocol.RequestHeader, reader io.Reader, writer i
 			return nil, err
 		}
 		if b.Byte(1) != 0x00 {
+			diagnostics.authRejects.Add(1)
 			return nil, errors.New("server rejects account: ", b.Byte(1))
 		}
 	}
@@ -511,6 +534,7 @@ func ClientHandshake(request *protocol.RequestHeader, reader io.Reader, writer i
 
 	resp := b.Byte(1)
 	if resp != 0x00 {
+		diagnostics.protocolRejects.Add(1)
 		return nil, errors.New("server rejects request: ", resp)
 	}
 
