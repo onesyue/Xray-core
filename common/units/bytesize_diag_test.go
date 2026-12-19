@@ -40,3 +40,14 @@ func TestByteSizeParseBounds(t *testing.T) {
 		})
 	}
 }
+
+func TestSummarizeByteSizes(t *testing.T) {
+	inputs := []string{"18446744073709551615B", " .5MiB ", "-1B", "16EB", "0B", "1XB"}
+	want := units.ByteSizeSummary{Valid: 2, InvalidSize: 3, InvalidUnit: 1}
+	if got := units.SummarizeByteSizes(inputs); got != want {
+		t.Fatalf("summary = %+v, want %+v", got, want)
+	}
+	if got := units.SummarizeByteSizes(nil); got != (units.ByteSizeSummary{}) {
+		t.Fatalf("empty summary = %+v", got)
+	}
+}

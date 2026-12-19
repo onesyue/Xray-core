@@ -2,6 +2,7 @@ package retry // import "github.com/xtls/xray-core/common/retry"
 
 import (
 	"context"
+	stderrors "errors"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -134,4 +135,34 @@ func ExponentialBackoff(attempts int, delay uint32) ContextStrategy {
 			return uint32(attempt) * delay
 		},
 	}
+}
+
+// ResultSummary counts one outcome per completed retry run.
+type ResultSummary struct {
+	Succeeded        int
+	Canceled         int
+	DeadlineExceeded int
+	Exhausted        int
+	OtherFailures    int
+}
+
+// SummarizeResults classifies each On or OnContext result once, without
+// formatting or retaining errors. Context errors take priority over exhaustion.
+func SummarizeResults(results []error) ResultSummary {
+	var summary ResultSummary
+	for _, err := range results {
+		switch {
+		case err == nil:
+			summary.Succeeded++
+		case stderrors.Is(err, context.Canceled):
+			summary.Canceled++
+		case stderrors.Is(err, context.DeadlineExceeded):
+			summary.DeadlineExceeded++
+		case stderrors.Is(err, ErrRetryFailed):
+			summary.Exhausted++
+		default:
+			summary.OtherFailures++
+		}
+	}
+	return summary
 }

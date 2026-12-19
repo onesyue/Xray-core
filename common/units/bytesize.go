@@ -118,3 +118,27 @@ func (b *ByteSize) Parse(s string) error {
 	*b = ByteSize(n)*unit + carry
 	return nil
 }
+
+// ByteSizeSummary counts validation results without retaining sizes or inputs.
+type ByteSizeSummary struct {
+	Valid       int
+	InvalidSize int
+	InvalidUnit int
+}
+
+// SummarizeByteSizes validates each input with ByteSize.Parse.
+func SummarizeByteSizes(inputs []string) ByteSizeSummary {
+	var summary ByteSizeSummary
+	for _, input := range inputs {
+		var size ByteSize
+		switch size.Parse(input) {
+		case nil:
+			summary.Valid++
+		case errInvalidUnit:
+			summary.InvalidUnit++
+		default:
+			summary.InvalidSize++
+		}
+	}
+	return summary
+}

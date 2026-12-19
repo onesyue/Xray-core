@@ -100,3 +100,30 @@ func ParseString(str string) (UUID, error) {
 
 	return uuid, nil
 }
+
+// StringSummary counts accepted UUID forms, mapped short IDs and invalid inputs.
+type StringSummary struct {
+	Compact    int
+	Hyphenated int
+	ShortIDs   int
+	Invalid    int
+}
+
+// SummarizeStrings classifies inputs with ParseString without retaining identifiers.
+func SummarizeStrings(inputs []string) StringSummary {
+	var summary StringSummary
+	for _, input := range inputs {
+		_, err := ParseString(input)
+		switch {
+		case err != nil:
+			summary.Invalid++
+		case len(input) == 32:
+			summary.Compact++
+		case len(input) == 36:
+			summary.Hyphenated++
+		default:
+			summary.ShortIDs++
+		}
+	}
+	return summary
+}

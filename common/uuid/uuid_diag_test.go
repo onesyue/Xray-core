@@ -38,3 +38,21 @@ func TestParseStringForms(t *testing.T) {
 		})
 	}
 }
+
+func TestSummarizeStrings(t *testing.T) {
+	inputs := []string{
+		"2418d087648d499086e819dca1d006d3",
+		"2418d087-648d-4990-86e8-19dca1d006d3",
+		"2418D087-648D-4990-86E8-19DCA1D006D3",
+		"short-id", "a", "example",
+		"", "2418d087648d499086e819dca1d006d3junk",
+		"2418d087648d499086e819dca1d006dz", "2418d087-648d499086e819dca1d006d3",
+	}
+	want := uuid.StringSummary{Compact: 1, Hyphenated: 2, ShortIDs: 3, Invalid: 4}
+	if got := uuid.SummarizeStrings(inputs); got != want {
+		t.Fatalf("summary = %+v, want %+v", got, want)
+	}
+	if got := uuid.SummarizeStrings(nil); got != (uuid.StringSummary{}) {
+		t.Fatalf("empty summary = %+v", got)
+	}
+}

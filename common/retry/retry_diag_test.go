@@ -89,3 +89,27 @@ func TestSharedBackoffRuns(t *testing.T) {
 		})
 	}
 }
+
+type privateFailure struct{}
+
+func (privateFailure) Error() string { panic("diagnostics must not format errors") }
+
+func TestSummarizeResults(t *testing.T) {
+	exhausted := retry.Timed(0, 0).On(func() error { return nil })
+	results := []error{
+		nil, nil, nil, nil, nil,
+		privateFailure{}, retry.ErrNilMethod, errorTestOnly, privateFailure{},
+		context.DeadlineExceeded, context.DeadlineExceeded, context.DeadlineExceeded,
+		context.Canceled, errors.Join(retry.ErrRetryFailed, context.Canceled),
+		exhausted,
+	}
+	want := retry.ResultSummary{
+		Succeeded: 5, Canceled: 2, DeadlineExceeded: 3, Exhausted: 1, OtherFailures: 4,
+	}
+	if got := retry.SummarizeResults(results); got != want {
+		t.Fatalf("summary = %+v, want %+v", got, want)
+	}
+	if got := retry.SummarizeResults(nil); got != (retry.ResultSummary{}) {
+		t.Fatalf("empty summary = %+v", got)
+	}
+}
