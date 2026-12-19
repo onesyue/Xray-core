@@ -175,16 +175,30 @@ type ConnMetadata struct {
 	Conversation uint16
 }
 
+// Protected by Connection.stateMu. Broadcast updates to every pending operation.
+type deadline struct {
+	at      time.Time
+	changed chan struct{}
+}
+
+func (d *deadline) notify() {
+	if d.changed != nil {
+		close(d.changed)
+		d.changed = nil
+	}
+}
+
 // Connection is a KCP connection over UDP.
 type Connection struct {
-	meta       ConnMetadata
-	closer     io.Closer
-	rd         time.Time
-	wd         time.Time // write deadline
-	since      int64
-	dataInput  *signal.Notifier
-	dataOutput *signal.Notifier
-	Config     *Config
+	meta          ConnMetadata
+	closer        io.Closer
+	stateMu       sync.Mutex
+	terminateOnce sync.Once
+	rd, wd        deadline
+	since         int64
+	dataInput     *signal.Notifier
+	dataOutput    *signal.Notifier
+	Config        *Config
 
 	state            State
 	stateBeginTime   uint32
@@ -245,6 +259,9 @@ func NewConnection(meta ConnMetadata, writer io.Writer, closer io.Closer, config
 		isTerminated,
 		conn.updateTask,
 	)
+	if d := diagnostics.Load(); d != nil {
+		d.opened.Add(1)
+	}
 	conn.pingUpdater.WakeUp()
 
 	return conn
@@ -274,42 +291,10 @@ func (c *Connection) ReadMultiBuffer() (buf.MultiBuffer, error) {
 			return nil, io.EOF
 		}
 
-		if err := c.waitForDataInput(); err != nil {
+		if err := c.waitForData(c.dataInput, &c.rd); err != nil {
 			return nil, err
 		}
 	}
-}
-
-func (c *Connection) waitForDataInput() error {
-	for i := 0; i < 16; i++ {
-		select {
-		case <-c.dataInput.Wait():
-			return nil
-		default:
-			runtime.Gosched()
-		}
-	}
-
-	duration := time.Second * 16
-	if !c.rd.IsZero() {
-		duration = time.Until(c.rd)
-		if duration < 0 {
-			return ErrIOTimeout
-		}
-	}
-
-	timeout := time.NewTimer(duration)
-	defer timeout.Stop()
-
-	select {
-	case <-c.dataInput.Wait():
-	case <-timeout.C:
-		if !c.rd.IsZero() && c.rd.Before(time.Now()) {
-			return ErrIOTimeout
-		}
-	}
-
-	return nil
 }
 
 // Read implements the Conn Read method.
@@ -328,41 +313,56 @@ func (c *Connection) Read(b []byte) (int, error) {
 			return nBytes, nil
 		}
 
-		if err := c.waitForDataInput(); err != nil {
+		if c.State() == StatePeerTerminating {
+			return 0, io.EOF
+		}
+		if err := c.waitForData(c.dataInput, &c.rd); err != nil {
 			return 0, err
 		}
 	}
 }
 
-func (c *Connection) waitForDataOutput() error {
+func (c *Connection) waitForData(n *signal.Notifier, d *deadline) error {
 	for i := 0; i < 16; i++ {
 		select {
-		case <-c.dataOutput.Wait():
+		case <-n.Wait():
 			return nil
 		default:
 			runtime.Gosched()
 		}
 	}
 
-	duration := time.Second * 16
-	if !c.wd.IsZero() {
-		duration = time.Until(c.wd)
-		if duration < 0 {
-			return ErrIOTimeout
-		}
+	c.stateMu.Lock()
+	state := c.State()
+	if state != StateActive && !(d == &c.rd && state == StatePeerClosed) {
+		c.stateMu.Unlock()
+		return nil
 	}
+	if d.changed == nil {
+		d.changed = make(chan struct{})
+	}
+	at, changed := d.at, d.changed
+	c.stateMu.Unlock()
 
-	timeout := time.NewTimer(duration)
-	defer timeout.Stop()
-
+	duration := 16 * time.Second
+	if !at.IsZero() {
+		duration = time.Until(at)
+	}
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
 	select {
-	case <-c.dataOutput.Wait():
-	case <-timeout.C:
-		if !c.wd.IsZero() && c.wd.Before(time.Now()) {
+	case <-n.Wait():
+	case <-changed:
+	case <-timer.C:
+		// A simultaneous update can invalidate the timer that just fired.
+		c.stateMu.Lock()
+		expired := changed == d.changed && !at.IsZero()
+		c.stateMu.Unlock()
+		if expired {
+			recordTimeout()
 			return ErrIOTimeout
 		}
 	}
-
 	return nil
 }
 
@@ -394,7 +394,7 @@ func (c *Connection) writeMultiBufferInternal(reader io.Reader) error {
 	}()
 
 	var b *buf.Buffer
-	defer b.Release()
+	defer func() { b.Release() }()
 
 	for {
 		for {
@@ -422,16 +422,29 @@ func (c *Connection) writeMultiBufferInternal(reader io.Reader) error {
 			updatePending = false
 		}
 
-		if err := c.waitForDataOutput(); err != nil {
+		if err := c.waitForData(c.dataOutput, &c.wd); err != nil {
 			return err
 		}
 	}
 }
 
 func (c *Connection) SetState(state State) {
+	c.transition(c.State(), state)
+}
+
+// Only publish a transition if the state on which it was based is still current.
+func (c *Connection) transition(from, state State) bool {
+	c.stateMu.Lock()
+	if c.State() != from || from == StateTerminated || from == state {
+		c.stateMu.Unlock()
+		return false
+	}
 	current := c.Elapsed()
-	atomic.StoreInt32((*int32)(&c.state), int32(state))
 	atomic.StoreUint32(&c.stateBeginTime, current)
+	atomic.StoreInt32((*int32)(&c.state), int32(state))
+	c.rd.notify()
+	c.wd.notify()
+	c.stateMu.Unlock()
 	errors.LogDebug(context.Background(), "#", c.meta.Conversation, " entering state ", state, " at ", current)
 
 	switch state {
@@ -444,16 +457,20 @@ func (c *Connection) SetState(state State) {
 		c.sendingWorker.CloseWrite()
 		c.pingUpdater.SetInterval(time.Second)
 	case StatePeerTerminating:
+		if d := diagnostics.Load(); d != nil {
+			d.resets.Add(1)
+		}
 		c.sendingWorker.CloseWrite()
 		c.pingUpdater.SetInterval(time.Second)
 	case StateTerminated:
-		c.receivingWorker.CloseRead()
-		c.sendingWorker.CloseWrite()
-		c.pingUpdater.SetInterval(time.Second)
-		c.dataUpdater.WakeUp()
-		c.pingUpdater.WakeUp()
-		go c.Terminate()
+		go c.release()
+		if from == StateActive || from == StatePeerClosed {
+			if d := diagnostics.Load(); d != nil {
+				d.resets.Add(1)
+			}
+		}
 	}
+	return true
 }
 
 // Close closes the connection.
@@ -461,23 +478,27 @@ func (c *Connection) Close() error {
 	if c == nil {
 		return ErrClosedConnection
 	}
-
-	c.dataInput.Signal()
-	c.dataOutput.Signal()
-
-	switch c.State() {
-	case StateReadyToClose, StateTerminating, StateTerminated:
-		return ErrClosedConnection
-	case StateActive:
-		c.SetState(StateReadyToClose)
-	case StatePeerClosed:
-		c.SetState(StateTerminating)
-	case StatePeerTerminating:
-		c.SetState(StateTerminated)
+	for {
+		from := c.State()
+		var to State
+		switch from {
+		case StateActive:
+			to = StateReadyToClose
+		case StatePeerClosed:
+			to = StateTerminating
+		case StatePeerTerminating:
+			to = StateTerminated
+		default:
+			return ErrClosedConnection
+		}
+		if c.transition(from, to) {
+			break
+		}
 	}
-
+	if d := diagnostics.Load(); d != nil {
+		d.closes.Add(1)
+	}
 	errors.LogInfo(context.Background(), "#", c.meta.Conversation, " closing connection to ", c.meta.RemoteAddr)
-
 	return nil
 }
 
@@ -510,7 +531,10 @@ func (c *Connection) SetReadDeadline(t time.Time) error {
 	if c == nil || c.State() != StateActive {
 		return ErrClosedConnection
 	}
-	c.rd = t
+	c.stateMu.Lock()
+	c.rd.at = t
+	c.rd.notify()
+	c.stateMu.Unlock()
 	return nil
 }
 
@@ -519,7 +543,10 @@ func (c *Connection) SetWriteDeadline(t time.Time) error {
 	if c == nil || c.State() != StateActive {
 		return ErrClosedConnection
 	}
-	c.wd = t
+	c.stateMu.Lock()
+	c.wd.at = t
+	c.wd.notify()
+	c.stateMu.Unlock()
 	return nil
 }
 
@@ -532,15 +559,19 @@ func (c *Connection) Terminate() {
 	if c == nil {
 		return
 	}
-	errors.LogInfo(context.Background(), "#", c.meta.Conversation, " terminating connection to ", c.RemoteAddr())
+	for c.State() != StateTerminated {
+		c.transition(c.State(), StateTerminated)
+	}
+	c.release()
+}
 
-	// v.SetState(StateTerminated)
-	c.dataInput.Signal()
-	c.dataOutput.Signal()
-
-	c.closer.Close()
-	c.sendingWorker.Release()
-	c.receivingWorker.Release()
+func (c *Connection) release() {
+	c.terminateOnce.Do(func() {
+		errors.LogInfo(context.Background(), "#", c.meta.Conversation, " terminating connection to ", c.RemoteAddr())
+		c.closer.Close()
+		c.sendingWorker.Release()
+		c.receivingWorker.Release()
+	})
 }
 
 func (c *Connection) HandleOption(opt SegmentOption) {
@@ -550,11 +581,28 @@ func (c *Connection) HandleOption(opt SegmentOption) {
 }
 
 func (c *Connection) OnPeerClosed() {
-	switch c.State() {
-	case StateReadyToClose:
-		c.SetState(StateTerminating)
-	case StateActive:
-		c.SetState(StatePeerClosed)
+	if !c.transition(StateActive, StatePeerClosed) {
+		c.transition(StateReadyToClose, StateTerminating)
+	}
+}
+
+func (c *Connection) onPeerTerminate() {
+	for {
+		from := c.State()
+		var to State
+		switch from {
+		case StateActive, StatePeerClosed:
+			to = StatePeerTerminating
+		case StateReadyToClose:
+			to = StateTerminating
+		case StateTerminating:
+			to = StateTerminated
+		default:
+			return
+		}
+		if c.transition(from, to) {
+			return
+		}
 	}
 }
 
@@ -584,14 +632,7 @@ func (c *Connection) Input(segments []Segment) {
 		case *CmdOnlySegment:
 			c.HandleOption(seg.Option)
 			if seg.Command() == CommandTerminate {
-				switch c.State() {
-				case StateActive, StatePeerClosed:
-					c.SetState(StatePeerTerminating)
-				case StateReadyToClose:
-					c.SetState(StateTerminating)
-				case StateTerminating:
-					c.SetState(StateTerminated)
-				}
+				c.onPeerTerminate()
 			}
 			if seg.Option == SegmentOptionClose || seg.Command() == CommandTerminate {
 				c.dataInput.Signal()
@@ -606,41 +647,49 @@ func (c *Connection) Input(segments []Segment) {
 	}
 }
 
+// A concurrent input or transition can publish a timestamp newer than the
+// current flush. Signed subtraction also handles the millisecond wraparound.
+func elapsedSince(current uint32, stamp *uint32) int32 {
+	return int32(current - atomic.LoadUint32(stamp))
+}
+
 func (c *Connection) flush() {
 	current := c.Elapsed()
 
 	if c.State() == StateTerminated {
 		return
 	}
-	if c.State() == StateActive && current-atomic.LoadUint32(&c.lastIncomingTime) >= 30000 {
-		c.Close()
+	if c.State() == StateActive && elapsedSince(current, &c.lastIncomingTime) >= 30000 {
+		if c.Close() == nil {
+			recordTimeout()
+		}
 	}
 	if c.State() == StateReadyToClose && c.sendingWorker.IsEmpty() {
-		c.SetState(StateTerminating)
+		c.transition(StateReadyToClose, StateTerminating)
 	}
 
 	if c.State() == StateTerminating {
 		errors.LogDebug(context.Background(), "#", c.meta.Conversation, " sending terminating cmd.")
 		c.Ping(current, CommandTerminate)
 
-		if current-atomic.LoadUint32(&c.stateBeginTime) > 8000 {
-			c.SetState(StateTerminated)
+		if elapsedSince(current, &c.stateBeginTime) > 8000 {
+			c.transition(StateTerminating, StateTerminated)
 		}
 		return
 	}
-	if c.State() == StatePeerTerminating && current-atomic.LoadUint32(&c.stateBeginTime) > 4000 {
-		c.SetState(StateTerminating)
+	if c.State() == StatePeerTerminating && elapsedSince(current, &c.stateBeginTime) > 4000 {
+		c.transition(StatePeerTerminating, StateTerminating)
 	}
 
-	if c.State() == StateReadyToClose && current-atomic.LoadUint32(&c.stateBeginTime) > 15000 {
-		c.SetState(StateTerminating)
+	if c.State() == StateReadyToClose && elapsedSince(current, &c.stateBeginTime) > 15000 {
+		c.transition(StateReadyToClose, StateTerminating)
 	}
 
 	// flush acknowledges
 	c.receivingWorker.Flush(current)
 	c.sendingWorker.Flush(current)
 
-	if current-atomic.LoadUint32(&c.lastPingTime) >= 3000 {
+	if elapsedSince(current, &c.lastPingTime) >= 3000 {
 		c.Ping(current, CommandPing)
 	}
 }

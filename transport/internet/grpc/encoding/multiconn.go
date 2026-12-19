@@ -8,7 +8,6 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
-	"github.com/xtls/xray-core/common/signal/done"
 )
 
 type MultiHunkConn interface {
@@ -20,15 +19,12 @@ type MultiHunkConn interface {
 }
 
 type MultiHunkReaderWriter struct {
-	hc     MultiHunkConn
-	cancel context.CancelFunc
-	done   *done.Instance
-
-	buf [][]byte
+	streamState
+	hc MultiHunkConn
 }
 
 func NewMultiHunkReadWriter(hc MultiHunkConn, cancel context.CancelFunc) *MultiHunkReaderWriter {
-	return &MultiHunkReaderWriter{hc, cancel, done.New(), nil}
+	return &MultiHunkReaderWriter{hc: hc, streamState: streamState{cancel: cancel}}
 }
 
 func NewMultiHunkConn(hc MultiHunkConn, cancel context.CancelFunc, trustedXForwardedFor []string) net.Conn {
@@ -44,53 +40,42 @@ func NewMultiHunkConn(hc MultiHunkConn, cancel context.CancelFunc, trustedXForwa
 	)
 }
 
-func (h *MultiHunkReaderWriter) forceFetch() error {
-	hunk, err := h.hc.Recv()
-	if err != nil {
-		if err == io.EOF {
-			return err
-		}
-
-		return errors.New("failed to fetch hunk from gRPC tunnel").Base(err)
-	}
-
-	h.buf = hunk.Data
-
-	return nil
-}
-
 func (h *MultiHunkReaderWriter) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	if h.done.Done() {
-		return nil, io.EOF
-	}
-
-	if err := h.forceFetch(); err != nil {
-		return nil, err
-	}
-
-	mb := make(buf.MultiBuffer, 0, len(h.buf))
-	for _, b := range h.buf {
-		if len(b) == 0 {
-			continue
+	h.readMu.Lock()
+	defer h.readMu.Unlock()
+	for !h.closed.Load() {
+		hunk, err := h.hc.Recv()
+		if err != nil {
+			if err == io.EOF {
+				return nil, err
+			}
+			return nil, errors.New("failed to fetch hunk from gRPC tunnel").Base(err)
 		}
-
-		if cap(b) >= buf.Size {
-			mb = append(mb, buf.NewExisted(b))
-		} else {
-			nb := buf.New()
-			nb.Extend(int32(len(b)))
-			copy(nb.Bytes(), b)
-
-			mb = append(mb, nb)
+		var mb buf.MultiBuffer
+		for _, b := range hunk.Data {
+			if len(b) == 0 {
+				continue
+			}
+			if cap(b) >= buf.Size {
+				mb = append(mb, buf.NewExisted(b))
+			} else {
+				nb := buf.New()
+				nb.Write(b)
+				mb = append(mb, nb)
+			}
 		}
-
+		if len(mb) != 0 {
+			return mb, nil
+		}
 	}
-	return mb, nil
+	return nil, io.EOF
 }
 
 func (h *MultiHunkReaderWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	defer buf.ReleaseMulti(mb)
-	if h.done.Done() {
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+	if h.closed.Load() {
 		return io.ErrClosedPipe
 	}
 
@@ -110,12 +95,5 @@ func (h *MultiHunkReaderWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 }
 
 func (h *MultiHunkReaderWriter) Close() error {
-	if h.cancel != nil {
-		h.cancel()
-	}
-	if sc, match := h.hc.(StreamCloser); match {
-		return sc.CloseSend()
-	}
-
-	return h.done.Close()
+	return h.close(h.hc)
 }

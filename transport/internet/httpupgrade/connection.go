@@ -3,13 +3,13 @@ package httpupgrade
 import "net"
 
 type connection struct {
-	net.Conn
+	*ConnRF
 	remoteAddr net.Addr
 }
 
-func newConnection(conn net.Conn, remoteAddr net.Addr) *connection {
+func newConnection(conn net.Conn, remoteAddr net.Addr, prefix []byte) *connection {
 	return &connection{
-		Conn:       conn,
+		ConnRF:     &ConnRF{Conn: conn, prefix: prefix},
 		remoteAddr: remoteAddr,
 	}
 }

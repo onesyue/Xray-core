@@ -37,6 +37,7 @@ func (s *server) Addr() net.Addr {
 
 func (s *server) Handle(conn net.Conn) {
 	upgradedConn, err := s.upgrade(conn)
+	recordSetup(err)
 	if err != nil {
 		common.CloseIfExists(conn)
 		errors.LogInfoInner(context.Background(), err, "failed to handle request")
@@ -100,7 +101,7 @@ func (s *server) upgrade(conn net.Conn) (stat.Connection, error) {
 	}
 	remoteAddr = http_proto.ApplyTrustedXForwardedFor(req.Header, trustedXFF, remoteAddr)
 
-	return stat.Connection(newConnection(conn, remoteAddr)), nil
+	return stat.Connection(newConnection(conn, remoteAddr, bufferedPrefix(connReader))), nil
 }
 
 func (s *server) keepAccepting() {

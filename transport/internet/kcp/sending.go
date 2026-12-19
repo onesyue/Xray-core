@@ -122,6 +122,11 @@ func (sw *SendingWindow) Flush(current uint32, rto uint32, maxInFlightSize uint3
 		return inFlightSize < maxInFlightSize
 	})
 
+	if lost != 0 {
+		if d := diagnostics.Load(); d != nil {
+			d.retransmits.Add(uint64(lost))
+		}
+	}
 	if sw.onPacketLoss != nil && inFlightSize > 0 && sw.totalInFlightSize != 0 {
 		rate := lost * 100 / sw.totalInFlightSize
 		sw.onPacketLoss(rate)

@@ -46,6 +46,10 @@ func fetchInput(_ context.Context, input io.Reader, reader PacketReader, conn *C
 
 // DialKCP dials a new KCP connections to the specific destination.
 func DialKCP(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
+	if err := ctx.Err(); err != nil {
+		recordDialFailure(err)
+		return nil, err
+	}
 	dest.Network = net.Network_UDP
 	errors.LogInfo(ctx, "dialing mKCP to ", dest)
 
@@ -57,7 +61,13 @@ func DialKCP(ctx context.Context, dest net.Destination, streamSettings *internet
 		conn, err = internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
 	}
 	if err != nil {
+		recordDialFailure(err)
 		return nil, errors.New("failed to dial to dest: ", err).Base(err)
+	}
+	if err := ctx.Err(); err != nil {
+		conn.Close()
+		recordDialFailure(err)
+		return nil, err
 	}
 
 	kcpSettings := streamSettings.ProtocolSettings.(*Config)

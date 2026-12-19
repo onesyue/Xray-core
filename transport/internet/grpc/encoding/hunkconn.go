@@ -8,7 +8,6 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
-	"github.com/xtls/xray-core/common/signal/done"
 )
 
 type HunkConn interface {
@@ -24,16 +23,14 @@ type StreamCloser interface {
 }
 
 type HunkReaderWriter struct {
-	hc     HunkConn
-	cancel context.CancelFunc
-	done   *done.Instance
-
+	streamState
+	hc    HunkConn
 	buf   []byte
 	index int
 }
 
 func NewHunkReadWriter(hc HunkConn, cancel context.CancelFunc) *HunkReaderWriter {
-	return &HunkReaderWriter{hc, cancel, done.New(), nil, 0}
+	return &HunkReaderWriter{hc: hc, streamState: streamState{cancel: cancel}}
 }
 
 func NewHunkConn(hc HunkConn, cancel context.CancelFunc, trustedXForwardedFor []string) net.Conn {
@@ -49,64 +46,62 @@ func NewHunkConn(hc HunkConn, cancel context.CancelFunc, trustedXForwardedFor []
 	)
 }
 
-func (h *HunkReaderWriter) forceFetch() error {
-	hunk, err := h.hc.Recv()
-	if err != nil {
-		if err == io.EOF {
-			return err
+// fetch skips empty messages and preserves a partially consumed frame.
+func (h *HunkReaderWriter) fetch() error {
+	for !h.closed.Load() {
+		if h.index < len(h.buf) {
+			return nil
 		}
-
-		return errors.New("failed to fetch hunk from gRPC tunnel").Base(err)
+		hunk, err := h.hc.Recv()
+		if err != nil {
+			if err == io.EOF {
+				return err
+			}
+			return errors.New("failed to fetch hunk from gRPC tunnel").Base(err)
+		}
+		h.buf = hunk.Data
+		h.index = 0
 	}
-
-	h.buf = hunk.Data
-	h.index = 0
-
-	return nil
+	return io.EOF
 }
 
-func (h *HunkReaderWriter) Read(buf []byte) (int, error) {
-	if h.done.Done() {
-		return 0, io.EOF
+func (h *HunkReaderWriter) Read(b []byte) (int, error) {
+	h.readMu.Lock()
+	defer h.readMu.Unlock()
+	if len(b) == 0 {
+		return 0, nil
 	}
-
-	if h.index >= len(h.buf) {
-		if err := h.forceFetch(); err != nil {
-			return 0, err
-		}
+	if err := h.fetch(); err != nil {
+		return 0, err
 	}
-	n := copy(buf, h.buf[h.index:])
+	n := copy(b, h.buf[h.index:])
 	h.index += n
-
 	return n, nil
 }
 
 func (h *HunkReaderWriter) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	if h.done.Done() {
-		return nil, io.EOF
-	}
-	if h.index >= len(h.buf) {
-		if err := h.forceFetch(); err != nil {
-			return nil, err
-		}
-	}
-
-	if cap(h.buf) >= buf.Size {
-		b := h.buf
-		h.index = len(h.buf)
-		return buf.MultiBuffer{buf.NewExisted(b)}, nil
-	}
-
-	b := buf.New()
-	_, err := b.ReadFrom(h)
-	if err != nil {
+	h.readMu.Lock()
+	defer h.readMu.Unlock()
+	if err := h.fetch(); err != nil {
 		return nil, err
 	}
+	var b *buf.Buffer
+	if cap(h.buf) >= buf.Size {
+		b = buf.NewExisted(h.buf)
+		b.Advance(int32(h.index))
+	} else {
+		b = buf.New()
+		b.Write(h.buf[h.index:])
+	}
+	h.buf = nil
+	h.index = 0
 	return buf.MultiBuffer{b}, nil
 }
 
 func (h *HunkReaderWriter) Write(buf []byte) (int, error) {
-	if h.done.Done() {
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+	if h.closed.Load() {
 		return 0, io.ErrClosedPipe
 	}
 
@@ -118,12 +113,5 @@ func (h *HunkReaderWriter) Write(buf []byte) (int, error) {
 }
 
 func (h *HunkReaderWriter) Close() error {
-	if h.cancel != nil {
-		h.cancel()
-	}
-	if sc, match := h.hc.(StreamCloser); match {
-		return sc.CloseSend()
-	}
-
-	return h.done.Close()
+	return h.close(h.hc)
 }

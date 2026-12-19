@@ -55,32 +55,32 @@ func NewDataSegment() *DataSegment {
 	return new(DataSegment)
 }
 
-func (s *DataSegment) parse(conv uint16, cmd Command, opt SegmentOption, buf []byte) (bool, []byte) {
+func (s *DataSegment) parse(conv uint16, cmd Command, opt SegmentOption, data []byte) (bool, []byte) {
 	s.Conv = conv
 	s.Option = opt
-	if len(buf) < 15 {
+	if len(data) < 15 {
 		return false, nil
 	}
-	s.Timestamp = binary.BigEndian.Uint32(buf)
-	buf = buf[4:]
+	s.Timestamp = binary.BigEndian.Uint32(data)
+	data = data[4:]
 
-	s.Number = binary.BigEndian.Uint32(buf)
-	buf = buf[4:]
+	s.Number = binary.BigEndian.Uint32(data)
+	data = data[4:]
 
-	s.SendingNext = binary.BigEndian.Uint32(buf)
-	buf = buf[4:]
+	s.SendingNext = binary.BigEndian.Uint32(data)
+	data = data[4:]
 
-	dataLen := int(binary.BigEndian.Uint16(buf))
-	buf = buf[2:]
+	dataLen := int(binary.BigEndian.Uint16(data))
+	data = data[2:]
 
-	if len(buf) < dataLen {
+	if dataLen == 0 || dataLen > buf.Size || len(data) < dataLen {
 		return false, nil
 	}
 	s.Data().Clear()
-	s.Data().Write(buf[:dataLen])
-	buf = buf[dataLen:]
+	s.Data().Write(data[:dataLen])
+	data = data[dataLen:]
 
-	return true, buf
+	return true, data
 }
 
 func (s *DataSegment) Conversation() uint16 {

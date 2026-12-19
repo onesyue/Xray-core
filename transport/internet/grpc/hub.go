@@ -29,16 +29,38 @@ type Listener struct {
 }
 
 func (l Listener) Tun(server encoding.GRPCService_TunServer) error {
-	tunCtx, cancel := context.WithCancel(l.ctx)
-	l.handler(encoding.NewHunkConn(server, cancel, l.trustedXForwardedFor))
-	<-tunCtx.Done()
-	return nil
+	return l.serveStream(server.Context(), func(cancel context.CancelFunc) net.Conn {
+		return encoding.NewHunkConn(server, cancel, l.trustedXForwardedFor)
+	})
 }
 
 func (l Listener) TunMulti(server encoding.GRPCService_TunMultiServer) error {
+	return l.serveStream(server.Context(), func(cancel context.CancelFunc) net.Conn {
+		return encoding.NewMultiHunkConn(server, cancel, l.trustedXForwardedFor)
+	})
+}
+
+func (l Listener) serveStream(stream context.Context, newConn func(context.CancelFunc) net.Conn) error {
+	if err := stream.Err(); err != nil {
+		recordSetup(err)
+		return err
+	}
+	if err := l.ctx.Err(); err != nil {
+		recordSetup(err)
+		return err
+	}
 	tunCtx, cancel := context.WithCancel(l.ctx)
-	l.handler(encoding.NewMultiHunkConn(server, cancel, l.trustedXForwardedFor))
-	<-tunCtx.Done()
+	defer cancel()
+	d := diagnostics.Load()
+	d.setup(nil)
+	l.handler(newConn(cancel))
+	select {
+	case <-tunCtx.Done():
+	case <-stream.Done():
+	}
+	if d != nil {
+		d.outcome(stream.Err()).Add(1)
+	}
 	return nil
 }
 
