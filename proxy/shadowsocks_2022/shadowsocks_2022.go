@@ -18,17 +18,27 @@ import (
 )
 
 func (s *ServerUDPSession) UpdateConn(conn stat.Connection) {
-	s.currentConn.Store(conn)
-	s.timer.Update()
+	s.updateConn(conn)
+}
+
+func (s *ServerUDPSession) updateConn(conn stat.Connection) bool {
+	s.Lock()
+	defer s.Unlock()
+	if s.closed.Load() {
+		return false
+	}
+	s.currentConn = conn
+	if s.timer != nil {
+		s.timer.Update()
+	}
+	return true
 }
 
 func (s *ServerUDPSession) WriteToClient(b []byte) error {
-	connVal := s.currentConn.Load()
-	if connVal == nil {
-		return errors.New("client connection closed")
-	}
-	conn, ok := connVal.(stat.Connection)
-	if !ok || conn == nil {
+	s.Lock()
+	conn := s.currentConn
+	s.Unlock()
+	if conn == nil || s.closed.Load() {
 		return errors.New("client connection closed")
 	}
 	_, err := conn.Write(b)
@@ -36,12 +46,15 @@ func (s *ServerUDPSession) WriteToClient(b []byte) error {
 }
 
 func (s *ServerUDPSession) Close() {
-	if s.timer != nil {
-		s.timer.SetTimeout(0)
-	}
-	if link := s.link.Load(); link != nil {
-		common.Interrupt(link.Reader)
-		common.Interrupt(link.Writer)
+	s.Lock()
+	s.closed.Store(true)
+	s.currentConn = nil
+	timer := s.timer
+	s.Unlock()
+	if timer != nil {
+		timer.SetTimeout(0)
+	} else if s.manager != nil {
+		s.manager.sessions.CompareAndDelete(s.SessionID, s)
 	}
 }
 
@@ -56,17 +69,24 @@ func (s *ServerUDPSession) EnsureLink(
 	s.Lock()
 	defer s.Unlock()
 
+	if s.closed.Load() || conn == nil {
+		return nil, errors.New("客户端连接已关闭")
+	}
 	if link := s.link.Load(); link != nil {
-		s.UpdateConn(conn)
+		s.currentConn = conn
+		s.timer.Update()
 		return link, nil
 	}
 
-	s.currentConn.Store(conn)
-
+	if dispatcher == nil || policyManager == nil {
+		return nil, errors.New("缺少会话分派器或策略")
+	}
 	sessCtx, cancel := context.WithCancel(ctx)
 	inbound := session.InboundFromContext(sessCtx)
 	if inbound != nil && s.User != nil {
-		inbound.User = s.User
+		local := *inbound
+		local.User = s.User
+		sessCtx = session.ContextWithInbound(sessCtx, &local)
 	}
 	var email string
 	var level uint32
@@ -87,14 +107,31 @@ func (s *ServerUDPSession) EnsureLink(
 		return nil, err
 	}
 
-	sessionPolicy := policyManager.ForLevel(level)
-	s.timer = signal.CancelAfterInactivity(sessCtx, func() {
-		if s.manager != nil {
-			s.manager.Delete(s.SessionID)
-		}
-		s.Close()
+	if link == nil || link.Reader == nil || link.Writer == nil {
 		cancel()
+		if link != nil {
+			common.Interrupt(link.Reader)
+			common.Interrupt(link.Writer)
+		}
+		return nil, errors.New("分派器返回了不完整的连接")
+	}
+
+	sessionPolicy := policyManager.ForLevel(level)
+	// The timer runs the callback exactly once, including explicit Close and
+	// a synchronous zero timeout. It must not re-enter the session mutex.
+	s.timer = signal.CancelAfterInactivity(sessCtx, func() {
+		s.closed.Store(true)
+		if s.manager != nil {
+			s.manager.sessions.CompareAndDelete(s.SessionID, s)
+		}
+		cancel()
+		common.Interrupt(link.Reader)
+		common.Interrupt(link.Writer)
 	}, sessionPolicy.Timeouts.ConnectionIdle)
+	if s.closed.Load() {
+		return nil, errors.New("客户端连接已关闭")
+	}
+	s.currentConn = conn
 	s.link.Store(link)
 
 	go handleUDPResponse(s, link, dest, responseEncoder)
@@ -115,6 +152,7 @@ func handleUDPResponse(s *ServerUDPSession, link *transport.Link, fallbackDest n
 	for {
 		resMb, err := link.Reader.ReadMultiBuffer()
 		if err != nil {
+			buf.ReleaseMulti(resMb)
 			return
 		}
 		s.timer.Update()

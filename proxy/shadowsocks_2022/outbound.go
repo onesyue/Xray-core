@@ -35,6 +35,9 @@ type Outbound struct {
 }
 
 func NewClient(ctx context.Context, config *ClientConfig) (*Outbound, error) {
+	if config == nil || config.Address == nil || config.Address.Address == nil {
+		return nil, errors.New("缺少代理配置")
+	}
 	method, err := GetCipherMethod(config.Method)
 	if err != nil {
 		return nil, errors.New("unsupported method: ", config.Method).Base(err)
@@ -42,7 +45,7 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Outbound, error) {
 
 	pskList, err := ParsePSKList(config.Key, method.KeySaltLength)
 	if err != nil {
-		return nil, errors.New("invalid key: ", config.Key).Base(err)
+		return nil, errors.New("密钥格式无效").Base(err)
 	}
 
 	if method.IsChaCha && len(pskList) > 1 {
@@ -70,11 +73,20 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Outbound, error) {
 	}, nil
 }
 
-func (o *Outbound) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+func (o *Outbound) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) (err error) {
+	if d := startSession(ctx); d != nil {
+		defer func() { d.finish(err != nil) }()
+	}
 	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 || outbounds[len(outbounds)-1] == nil {
+		return errors.New("缺少出站会话")
+	}
 	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() {
+	if !ob.Target.IsValid() || ob.Target.Address == nil {
 		return errors.New("target not specified")
+	}
+	if link == nil || link.Reader == nil || link.Writer == nil || dialer == nil {
+		return errors.New("缺少出站连接参数")
 	}
 	ob.Name = "shadowsocks-2022"
 	ob.CanSpliceCopy = 3
@@ -113,6 +125,7 @@ func (o *Outbound) Process(ctx context.Context, link *transport.Link, dialer int
 			newCancel()
 		}
 	}, sessionPolicy.Timeouts.ConnectionIdle)
+	defer timer.SetTimeout(0)
 
 	ctx = policy.ContextWithBufferPolicy(ctx, sessionPolicy.Buffer)
 

@@ -528,31 +528,28 @@ func (s *ServerStreamWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		return nil
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.streamWriter == nil {
-		s.mu.Lock()
-		if s.streamWriter == nil {
-			firstBuf := mb[0]
-			firstBytes := firstBuf.Bytes()
-			chunkSize := len(firstBytes)
-			if chunkSize > MaxPacketSize {
-				chunkSize = MaxPacketSize
-			}
-			firstPayload := firstBytes[:chunkSize]
-			sw, err := s.sendHeaderWithFirstPayload(firstPayload)
-			if err != nil {
-				s.mu.Unlock()
-				buf.ReleaseMulti(mb)
-				return err
-			}
-			s.streamWriter = sw
-
-			firstBuf.Advance(int32(chunkSize))
-			if firstBuf.IsEmpty() {
-				firstBuf.Release()
-				mb = mb[1:]
-			}
+		firstBuf := mb[0]
+		firstBytes := firstBuf.Bytes()
+		chunkSize := len(firstBytes)
+		if chunkSize > MaxPacketSize {
+			chunkSize = MaxPacketSize
 		}
-		s.mu.Unlock()
+		firstPayload := firstBytes[:chunkSize]
+		sw, err := s.sendHeaderWithFirstPayload(firstPayload)
+		if err != nil {
+			buf.ReleaseMulti(mb)
+			return err
+		}
+		s.streamWriter = sw
+
+		firstBuf.Advance(int32(chunkSize))
+		if firstBuf.IsEmpty() {
+			firstBuf.Release()
+			mb = mb[1:]
+		}
 		if len(mb) == 0 {
 			return nil
 		}
@@ -563,23 +560,20 @@ func (s *ServerStreamWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 
 func (s *ServerStreamWriter) Write(p []byte) (int, error) {
 	n := len(p)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.streamWriter == nil {
-		s.mu.Lock()
-		if s.streamWriter == nil {
-			chunkSize := len(p)
-			if chunkSize > MaxPacketSize {
-				chunkSize = MaxPacketSize
-			}
-			firstPayload := p[:chunkSize]
-			sw, err := s.sendHeaderWithFirstPayload(firstPayload)
-			if err != nil {
-				s.mu.Unlock()
-				return 0, err
-			}
-			s.streamWriter = sw
-			p = p[chunkSize:]
+		chunkSize := len(p)
+		if chunkSize > MaxPacketSize {
+			chunkSize = MaxPacketSize
 		}
-		s.mu.Unlock()
+		firstPayload := p[:chunkSize]
+		sw, err := s.sendHeaderWithFirstPayload(firstPayload)
+		if err != nil {
+			return 0, err
+		}
+		s.streamWriter = sw
+		p = p[chunkSize:]
 		if len(p) == 0 {
 			return n, nil
 		}
@@ -590,16 +584,14 @@ func (s *ServerStreamWriter) Write(p []byte) (int, error) {
 }
 
 func (s *ServerStreamWriter) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.streamWriter == nil {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.streamWriter == nil {
-			sw, err := s.sendHeaderWithFirstPayload(nil)
-			if err != nil {
-				return err
-			}
-			s.streamWriter = sw
+		sw, err := s.sendHeaderWithFirstPayload(nil)
+		if err != nil {
+			return err
 		}
+		s.streamWriter = sw
 	}
 	return nil
 }

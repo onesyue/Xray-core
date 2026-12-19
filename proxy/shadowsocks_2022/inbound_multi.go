@@ -47,6 +47,9 @@ type MultiUserInbound struct {
 }
 
 func NewMultiServer(ctx context.Context, config *MultiUserServerConfig) (*MultiUserInbound, error) {
+	if config == nil {
+		return nil, errors.New("缺少代理配置")
+	}
 	networks := config.Network
 	if len(networks) == 0 {
 		networks = []net.Network{
@@ -87,6 +90,9 @@ func NewMultiServer(ctx context.Context, config *MultiUserServerConfig) (*MultiU
 	}
 
 	for idx, user := range config.Users {
+		if user == nil {
+			return nil, errors.New("缺少用户配置")
+		}
 		if user.Email == "" {
 			u := uuid.New()
 			user.Email = "unnamed-user-" + strconv.Itoa(idx) + "-" + u.String()
@@ -108,6 +114,9 @@ func (i *MultiUserInbound) AddUser(ctx context.Context, u *protocol.MemoryUser) 
 	i.Lock()
 	defer i.Unlock()
 
+	if u == nil {
+		return errors.New("缺少用户配置")
+	}
 	var emailKey string
 	if u.Email != "" {
 		emailKey = strings.ToLower(u.Email)
@@ -117,7 +126,7 @@ func (i *MultiUserInbound) AddUser(ctx context.Context, u *protocol.MemoryUser) 
 	}
 
 	memAcc, ok := u.Account.(*MemoryAccount)
-	if !ok {
+	if !ok || memAcc == nil {
 		return errors.New("missing or invalid user account")
 	}
 
@@ -185,8 +194,14 @@ func (i *MultiUserInbound) Network() []net.Network {
 	return i.networks
 }
 
-func (i *MultiUserInbound) Process(ctx context.Context, network net.Network, connection stat.Connection, dispatcher routing.Dispatcher) error {
+func (i *MultiUserInbound) Process(ctx context.Context, network net.Network, connection stat.Connection, dispatcher routing.Dispatcher) (err error) {
+	if d := startSession(ctx); d != nil {
+		defer func() { d.finish(err != nil) }()
+	}
 	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || connection == nil || dispatcher == nil {
+		return errors.New("缺少入站会话或连接参数")
+	}
 	inbound.Name = "shadowsocks-2022-multi"
 	inbound.CanSpliceCopy = 3
 
@@ -338,7 +353,9 @@ func (i *MultiUserInbound) processUDP(ctx context.Context, conn stat.Connection,
 
 			link := sessionItem.link.Load()
 			if link != nil {
-				sessionItem.UpdateConn(conn)
+				if !sessionItem.updateConn(conn) {
+					continue
+				}
 			} else {
 				var err error
 				link, err = sessionItem.EnsureLink(ctx, conn, decoded.Destination, dispatcher, i.policyManager, func(replyDest net.Destination, payload []byte) ([]byte, error) {

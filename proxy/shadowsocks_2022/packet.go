@@ -248,7 +248,9 @@ func (c *UDPCodec) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 }
 
 func (s *ServerUDPSession) DecryptAESPayload(method *CipherMethod, psk []byte, sessionID, packetID uint64, rawHeader, bodyCipher []byte) (DecodedUDPPacket, error) {
+	s.Lock()
 	bodyAead := s.clientBodyCipher
+	s.Unlock()
 	isNewCipher := false
 	if bodyAead == nil {
 		bodyKey := DeriveSessionSubKey(psk, rawHeader[:8], method.KeySaltLength)
@@ -278,7 +280,9 @@ func (s *ServerUDPSession) DecryptAESPayload(method *CipherMethod, psk []byte, s
 	s.AddPacketID(packetID)
 
 	if isNewCipher {
+		s.Lock()
 		s.clientBodyCipher = bodyAead
+		s.Unlock()
 	}
 
 	return decoded, nil

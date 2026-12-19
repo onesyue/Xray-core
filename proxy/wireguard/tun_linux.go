@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sync"
 	"sync/atomic"
 	"syscall"
 
@@ -29,6 +30,8 @@ func init() {
 type kernelTun struct {
 	tun.Device
 
+	closeOnce sync.Once
+	closeErr  error
 	dialer    *net.Dialer
 	lc        *net.ListenConfig
 	handle    *netlink.Handle
@@ -81,9 +84,10 @@ func createKernelTun(localAddresses, dnsServers []netip.Addr, mtu int) (tdev tun
 	if err != nil {
 		return nil, nil, err
 	}
+	t := &kernelTun{Device: wgt}
 	defer func() {
 		if err != nil {
-			_ = wgt.Close()
+			t.Close()
 		}
 	}()
 
@@ -121,19 +125,10 @@ func createKernelTun(localAddresses, dnsServers []netip.Addr, mtu int) (tdev tun
 		}
 	}
 
-	t := &kernelTun{
-		Device: wgt,
-	}
-
 	t.handle, err = netlink.NewHandle()
 	if err != nil {
 		return nil, nil, err
 	}
-	defer func() {
-		if err != nil {
-			t.Close()
-		}
-	}()
 
 	l, err := netlink.LinkByName(n)
 	if err != nil {
@@ -229,7 +224,14 @@ func createKernelTun(localAddresses, dnsServers []netip.Addr, mtu int) (tdev tun
 	return t, tnet, nil
 }
 
-func (tun *kernelTun) Close() (err error) {
+func (tun *kernelTun) Close() error {
+	tun.closeOnce.Do(func() {
+		tun.closeErr = tun.close()
+	})
+	return tun.closeErr
+}
+
+func (tun *kernelTun) close() (err error) {
 	var errs []error
 	for _, rule := range tun.rules {
 		if err = tun.handle.RuleDel(rule); err != nil {
@@ -244,8 +246,9 @@ func (tun *kernelTun) Close() (err error) {
 	if err = tun.Device.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("failed to close device: %w", err))
 	}
-	tun.handle.Close()
-	errs = append(errs, tun.Device.Close())
+	if tun.handle != nil {
+		tun.handle.Close()
+	}
 	return goerrors.Join(errs...)
 }
 

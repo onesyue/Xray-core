@@ -45,6 +45,9 @@ type RelayInbound struct {
 }
 
 func NewRelayServer(ctx context.Context, config *RelayServerConfig) (*RelayInbound, error) {
+	if config == nil {
+		return nil, errors.New("缺少代理配置")
+	}
 	networks := config.Network
 	if len(networks) == 0 {
 		networks = []net.Network{
@@ -83,6 +86,9 @@ func NewRelayServer(ctx context.Context, config *RelayServerConfig) (*RelayInbou
 	}
 
 	for idx, d := range config.Destinations {
+		if d == nil || d.Address == nil || d.Address.Address == nil {
+			return nil, errors.New("缺少中继目标")
+		}
 		if d.Email == "" {
 			u := uuid.New()
 			d.Email = "unnamed-destination-" + strconv.Itoa(idx) + "-" + u.String()
@@ -114,8 +120,14 @@ func (i *RelayInbound) Network() []net.Network {
 	return i.networks
 }
 
-func (i *RelayInbound) Process(ctx context.Context, network net.Network, connection stat.Connection, dispatcher routing.Dispatcher) error {
+func (i *RelayInbound) Process(ctx context.Context, network net.Network, connection stat.Connection, dispatcher routing.Dispatcher) (err error) {
+	if d := startSession(ctx); d != nil {
+		defer func() { d.finish(err != nil) }()
+	}
 	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || connection == nil || dispatcher == nil {
+		return errors.New("缺少入站会话或连接参数")
+	}
 	inbound.Name = "shadowsocks-2022-relay"
 	inbound.CanSpliceCopy = 3
 
@@ -243,7 +255,13 @@ func (i *RelayInbound) processUDP(ctx context.Context, conn stat.Connection, dis
 			dest.Network = net.Network_UDP
 
 			sessionItem := i.udpSessions.GetOrCreate(sessionID)
-			if sessionItem.User == nil {
+			link := sessionItem.link.Load()
+			if link != nil {
+				if !sessionItem.updateConn(conn) {
+					b.Release()
+					continue
+				}
+			} else {
 				sessionItem.Lock()
 				if sessionItem.User == nil {
 					sessionItem.User = &protocol.MemoryUser{
@@ -252,11 +270,6 @@ func (i *RelayInbound) processUDP(ctx context.Context, conn stat.Connection, dis
 					}
 				}
 				sessionItem.Unlock()
-			}
-			link := sessionItem.link.Load()
-			if link != nil {
-				sessionItem.UpdateConn(conn)
-			} else {
 				var err error
 				link, err = sessionItem.EnsureLink(ctx, conn, dest, dispatcher, i.policyManager, nil)
 				if err != nil {

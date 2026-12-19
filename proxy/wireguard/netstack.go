@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -40,6 +41,7 @@ type netTun struct {
 	packets   chan *buf.Buffer
 	closed    chan struct{}
 	closeOnce sync.Once
+	sendMu    sync.RWMutex
 	mtu       int
 }
 
@@ -47,6 +49,9 @@ type netTun struct {
 // localAddresses. With a handler the stack takes every connection that comes from the device, for any address.
 // Without one it takes none
 func CreateNetTUN(localAddresses, dnsServers []netip.Addr, mtu int, handler xtun.ConnectionHandler) (tun.Device, *Net, error) {
+	if mtu < 0 || uint64(mtu) > math.MaxUint32 {
+		return nil, nil, os.ErrInvalid
+	}
 	dev := &netTun{
 		events:  make(chan tun.Event, 10),
 		packets: make(chan *buf.Buffer, netTunQueue),
@@ -89,10 +94,19 @@ func (tun *netTun) Events() <-chan tun.Event {
 }
 
 func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
+	if len(buf) == 0 || len(sizes) == 0 || offset < 0 || offset > len(buf[0]) {
+		return 0, os.ErrInvalid
+	}
 	select {
-	case packet := <-tun.packets:
+	case packet, ok := <-tun.packets:
+		if !ok {
+			return 0, os.ErrClosed
+		}
+		defer packet.Release()
+		if len(buf[0])-offset < int(packet.Len()) {
+			return 0, io.ErrShortBuffer
+		}
 		sizes[0] = copy(buf[0][offset:], packet.Bytes())
-		packet.Release()
 		return 1, nil
 	case <-tun.closed:
 		return 0, os.ErrClosed
@@ -100,8 +114,16 @@ func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
 }
 
 func (tun *netTun) Write(buf [][]byte, offset int) (int, error) {
-	for _, buf := range buf {
-		tun.stack.Input(buf[offset:])
+	select {
+	case <-tun.closed:
+		return 0, os.ErrClosed
+	default:
+	}
+	for i, packet := range buf {
+		if offset < 0 || offset > len(packet) {
+			return i, os.ErrInvalid
+		}
+		tun.stack.Input(packet[offset:])
 	}
 	return len(buf), nil
 }
@@ -110,6 +132,16 @@ func (tun *netTun) Write(buf [][]byte, offset int) (int, error) {
 // for Read. The stack does not wait for the one who reads the device, unless that one is far behind: it answers
 // what it is written inside Write, and whoever writes would wait with it and lose what comes meanwhile
 func (tun *netTun) WritePacket(header, payload []byte) error {
+	if len(payload) > math.MaxInt32-len(header) {
+		return os.ErrInvalid
+	}
+	tun.sendMu.RLock()
+	defer tun.sendMu.RUnlock()
+	select {
+	case <-tun.closed:
+		return os.ErrClosed
+	default:
+	}
 	packet := buf.NewWithSize(int32(len(header) + len(payload)))
 	packet.Write(header)
 	packet.Write(payload)
@@ -142,6 +174,13 @@ func (tun *netTun) Close() error {
 	tun.closeOnce.Do(func() {
 		// before the stack ends its connections: nobody may be reading anymore what it writes for that
 		close(tun.closed)
+		// Wake blocked senders first, then release all packets they left behind.
+		tun.sendMu.Lock()
+		close(tun.packets)
+		tun.sendMu.Unlock()
+		for packet := range tun.packets {
+			packet.Release()
+		}
 		tun.stack.Close()
 		close(tun.events)
 	})
@@ -375,6 +414,7 @@ func (tnet *Net) exchange(ctx context.Context, server netip.Addr, q dnsmessage.Q
 		if d, ok := ctx.Deadline(); ok && !d.IsZero() {
 			err := c.SetDeadline(d)
 			if err != nil {
+				c.Close()
 				return dnsmessage.Parser{}, dnsmessage.Header{}, err
 			}
 		}

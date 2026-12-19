@@ -19,11 +19,20 @@ type Loopback struct {
 	dispatcherInstance routing.Dispatcher
 }
 
-func (l *Loopback) Process(ctx context.Context, link *transport.Link, _ internet.Dialer) error {
+func (l *Loopback) Process(ctx context.Context, link *transport.Link, _ internet.Dialer) (err error) {
+	if d := startSession(ctx); d != nil {
+		defer func() { d.finish(err != nil) }()
+	}
 	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 || outbounds[len(outbounds)-1] == nil {
+		return errors.New("缺少出站会话")
+	}
 	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() {
+	if !ob.Target.IsValid() || ob.Target.Address == nil {
 		return errors.New("target not specified.")
+	}
+	if link == nil || l.dispatcherInstance == nil {
+		return errors.New("缺少出站连接参数")
 	}
 	ob.Name = "loopback"
 	destination := ob.Target
@@ -43,7 +52,7 @@ func (l *Loopback) Process(ctx context.Context, link *transport.Link, _ internet
 	inbound.Tag = l.inboundTag
 	ctx = session.ContextWithInbound(ctx, inbound)
 
-	err := l.dispatcherInstance.DispatchLink(ctx, destination, link)
+	err = l.dispatcherInstance.DispatchLink(ctx, destination, link)
 	if err != nil {
 		return errors.New(ctx, "failed to process loopback connection").Base(err)
 	}
@@ -51,6 +60,9 @@ func (l *Loopback) Process(ctx context.Context, link *transport.Link, _ internet
 }
 
 func (l *Loopback) init(config *Config, dispatcherInstance routing.Dispatcher) error {
+	if config == nil || dispatcherInstance == nil {
+		return errors.New("缺少回环配置或分派器")
+	}
 	l.dispatcherInstance = dispatcherInstance
 	l.inboundTag = config.InboundTag
 	if config.Sniffing.GetEnabled() {

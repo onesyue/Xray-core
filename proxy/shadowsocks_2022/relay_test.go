@@ -165,7 +165,9 @@ func TestRelayUDPSessionStabilityAndDispatch(t *testing.T) {
 	ctx, cancel := context.WithCancel(newTestContext())
 	defer cancel()
 
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		_ = inbound.Process(ctx, net.Network_UDP, inboundConn, disp)
 	}()
 
@@ -174,14 +176,15 @@ func TestRelayUDPSessionStabilityAndDispatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("write pkt1 failed: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
 
 	// Send Packet 2 (same sessionID, packetID=2)
 	_, err = clientConn.Write(pkt2)
 	if err != nil {
 		t.Fatalf("write pkt2 failed: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
+	// EOF is observed only after both packets have been dispatched.
+	clientConn.Close()
+	<-done
 
 	// Check dispatch count: For the SAME UDP session, Dispatch MUST be called exactly ONCE!
 	if count := dispatchCount.Load(); count != 1 {

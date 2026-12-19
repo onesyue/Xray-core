@@ -35,6 +35,9 @@ var http403response = http.Response{
 
 // New creates a new blackhole handler.
 func New(ctx context.Context, config *Config) (*Handler, error) {
+	if config == nil {
+		return nil, errors.New("缺少黑洞配置")
+	}
 	response := []byte{}
 	if config.Response != nil {
 		switch config.Response.Type {
@@ -44,7 +47,7 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 			common.Must(http403response.Write(&data))
 			response = data.Bytes()
 		case "custom":
-			response = config.Response.CustomResponseData
+			response = bytes.Clone(config.Response.CustomResponseData)
 		default:
 			return nil, errors.New("unknown blackhole response: " + config.Response.Type)
 		}
@@ -55,15 +58,26 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 }
 
 // Process implements OutboundHandler.Dispatch().
-func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) (err error) {
+	var writeFailed bool
+	if d := startSession(ctx); d != nil {
+		defer func() { d.finish(err != nil || writeFailed) }()
+	}
 	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 || outbounds[len(outbounds)-1] == nil {
+		return errors.New("缺少出站会话")
+	}
 	ob := outbounds[len(outbounds)-1]
+	if link == nil || (len(h.response) > 0 && link.Writer == nil) || (ob.Target.Network == net.Network_UDP && link.Reader == nil) {
+		return errors.New("缺少黑洞连接参数")
+	}
 	ob.Name = "blackhole"
 
 	if len(h.response) > 0 {
 		mbc := buf.MultiBufferContainer{}
 		common.Must2(mbc.Write(h.response))
-		link.Writer.WriteMultiBuffer(mbc.MultiBuffer)
+		// A failed best-effort response still leaves the connection blocked.
+		writeFailed = link.Writer.WriteMultiBuffer(mbc.MultiBuffer) != nil
 		// Sleep a little here to make sure the response is sent to client.
 		time.Sleep(time.Second)
 	}
@@ -75,6 +89,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		timer := signal.CancelAfterInactivity(ctx, func() {
 			cancel()
 		}, time.Duration(30+dice.Roll(61))*time.Second)
+		defer timer.SetTimeout(0)
 		go buf.Copy(link.Reader, buf.Discard, buf.UpdateActivity(timer))
 		<-ctx.Done()
 	}

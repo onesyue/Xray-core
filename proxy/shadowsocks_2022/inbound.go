@@ -35,6 +35,9 @@ type Inbound struct {
 }
 
 func NewServer(ctx context.Context, config *ServerConfig) (*Inbound, error) {
+	if config == nil {
+		return nil, errors.New("缺少代理配置")
+	}
 	networks := config.Network
 	if len(networks) == 0 {
 		networks = []net.Network{
@@ -77,8 +80,14 @@ func (i *Inbound) Network() []net.Network {
 	return i.networks
 }
 
-func (i *Inbound) Process(ctx context.Context, network net.Network, connection stat.Connection, dispatcher routing.Dispatcher) error {
+func (i *Inbound) Process(ctx context.Context, network net.Network, connection stat.Connection, dispatcher routing.Dispatcher) (err error) {
+	if d := startSession(ctx); d != nil {
+		defer func() { d.finish(err != nil) }()
+	}
 	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || connection == nil || dispatcher == nil {
+		return errors.New("缺少入站会话或连接参数")
+	}
 	inbound.Name = "shadowsocks-2022"
 	inbound.CanSpliceCopy = 3
 	inbound.User = i.user
@@ -162,17 +171,17 @@ func (i *Inbound) processUDP(ctx context.Context, conn stat.Connection, dispatch
 			}
 
 			sessionItem := i.udpCodec.GetSession(decoded.SessionID)
-			if sessionItem.User == nil {
+			link := sessionItem.link.Load()
+			if link != nil {
+				if !sessionItem.updateConn(conn) {
+					continue
+				}
+			} else {
 				sessionItem.Lock()
 				if sessionItem.User == nil {
 					sessionItem.User = i.user
 				}
 				sessionItem.Unlock()
-			}
-			link := sessionItem.link.Load()
-			if link != nil {
-				sessionItem.UpdateConn(conn)
-			} else {
 				var err error
 				link, err = sessionItem.EnsureLink(ctx, conn, decoded.Destination, dispatcher, i.policyManager, func(dest net.Destination, payload []byte) ([]byte, error) {
 					return i.udpCodec.EncodeServerPacket(decoded.SessionID, dest, payload)

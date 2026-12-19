@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
@@ -51,14 +50,35 @@ type Server struct {
 	users *sync.Map
 }
 
-func NewServer(ctx context.Context, conf *DeviceConfig) (*Server, error) {
-	v := core.MustFromContext(ctx)
-	p := v.GetFeature(policy.ManagerType()).(policy.Manager)
-	d := v.GetFeature(routing.DispatcherType()).(routing.Dispatcher)
+func detachedServerContext(ctx context.Context) context.Context {
+	serverCtx := core.ToBackgroundDetachedContext(ctx)
+	// Carry only the counters across detachment, never the parent session.
+	if d, ok := ctx.Value(diagnosticsKey{}).(*Diagnostics); ok {
+		serverCtx = context.WithValue(serverCtx, diagnosticsKey{}, d)
+	}
+	return serverCtx
+}
 
+func NewServer(ctx context.Context, conf *DeviceConfig) (*Server, error) {
+	if conf == nil {
+		return nil, errors.New("缺少服务端配置")
+	}
 	inbound := session.InboundFromContext(ctx)
 	content := session.ContentFromContext(ctx)
-	streamSettings := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
+	streamSettings, _ := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
+	if inbound == nil || content == nil || streamSettings == nil {
+		return nil, errors.New("缺少入站会话或传输配置")
+	}
+	v := core.FromContext(ctx)
+	if v == nil {
+		return nil, errors.New("缺少核心实例")
+	}
+	p, _ := v.GetFeature(policy.ManagerType()).(policy.Manager)
+	d, _ := v.GetFeature(routing.DispatcherType()).(routing.Dispatcher)
+	if p == nil || d == nil {
+		return nil, errors.New("缺少策略或分派器")
+	}
+
 	tag := inbound.Tag
 	var uplinkCounter stats.Counter
 	var downlinkCounter stats.Counter
@@ -94,22 +114,32 @@ func NewServer(ctx context.Context, conf *DeviceConfig) (*Server, error) {
 		return nil, err
 	}
 
-	pri := common.Must2(ParseKey(conf.SecretKey))
+	pri, err := ParseKey(conf.SecretKey)
+	if err != nil {
+		return nil, errors.New("服务端密钥格式无效")
+	}
 	var pub [32]byte
 	curve25519.ScalarBaseMult(&pub, pri)
 
 	users := &sync.Map{}
 	for _, u := range conf.Users {
+		if u == nil {
+			return nil, errors.New("缺少用户配置")
+		}
 		user, err := u.ToMemoryUser()
 		if err != nil {
 			return nil, err
 		}
-		users.Store(user.Account.(*MemoryAccount).Pub, user)
+		peer, ok := user.Account.(*MemoryAccount)
+		if !ok || peer == nil {
+			return nil, errors.New("用户配置无效")
+		}
+		users.Store(peer.Pub, user)
 	}
 
 	s := &Server{
 		conf:          conf,
-		ctx:           core.ToBackgroundDetachedContext(ctx),
+		ctx:           detachedServerContext(ctx),
 		policyManager: p,
 		dispatcher:    d,
 
@@ -138,7 +168,13 @@ func (s *Server) AddUser(ctx context.Context, user *protocol.MemoryUser) error {
 	if s.dev == nil {
 		return errors.New("too early")
 	}
-	peer := user.Account.(*MemoryAccount)
+	if user == nil {
+		return errors.New("缺少用户配置")
+	}
+	peer, ok := user.Account.(*MemoryAccount)
+	if !ok || peer == nil {
+		return errors.New("用户配置无效")
+	}
 	if peer.Pub == s.pub {
 		return errors.New("invalid public key")
 	}
@@ -226,7 +262,10 @@ func (*Server) Network() []net.Network {
 }
 
 // Process implements proxy.Inbound.Process.
-func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher) error {
+func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher) (err error) {
+	if d := startSession(ctx); d != nil {
+		defer func() { d.finish(err != nil) }()
+	}
 	return nil
 }
 
@@ -252,7 +291,10 @@ func (s *Server) Start() error {
 	if s.dev != nil {
 		return nil
 	}
-	if s.src.Address.Family().IsDomain() {
+	if s.tun == nil {
+		return errors.New("设备已关闭")
+	}
+	if s.src.Address == nil || s.src.Address.Family().IsDomain() {
 		return errors.New("address is domain")
 	}
 	listenFunc := func(context.Context) (net.PacketConn, error) {
@@ -310,11 +352,12 @@ func (s *Server) Start() error {
 		return true
 	})
 	err := dev.IpcSet(cfg.String())
-	if err != nil {
-		return err
+	if err == nil {
+		err = dev.Up()
 	}
-	err = dev.Up()
 	if err != nil {
+		dev.Close()
+		s.tun = nil
 		return err
 	}
 	s.dev = dev
@@ -322,6 +365,13 @@ func (s *Server) Start() error {
 }
 
 func (s *Server) HandleConnection(conn net.Conn, dest net.Destination) {
+	success := false
+	if d := startSession(s.ctx); d != nil {
+		defer func() { d.finish(!success) }()
+	}
+	if conn == nil {
+		return
+	}
 	defer conn.Close()
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
@@ -383,7 +433,9 @@ func (s *Server) HandleConnection(conn net.Conn, dest net.Destination) {
 	}
 	if err := s.dispatcher.DispatchLink(ctx, dest, link); err != nil {
 		errors.LogError(ctx, errors.New("connection closed").Base(err))
+		return
 	}
+	success = true
 }
 
 func ParseKey(str string) (*[32]byte, error) {

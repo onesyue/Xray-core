@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,12 +44,50 @@ type Handler struct {
 }
 
 func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
-	v := core.MustFromContext(ctx)
-	p := v.GetFeature(policy.ManagerType()).(policy.Manager)
-	d := v.GetFeature(dns.ClientType()).(dns.Client)
+	if conf == nil {
+		return nil, errors.New("缺少客户端配置")
+	}
+	if len(conf.Peers) == 0 {
+		return nil, errors.New("empty peers")
+	}
+	for _, peer := range conf.Peers {
+		if peer == nil || peer.PublicKey == "" {
+			return nil, errors.New("peer without publickey")
+		}
+		if peer.Endpoint == "" {
+			return nil, errors.New("peer without endpoint")
+		}
+	}
 
-	streamSettings := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
-	tag := session.FullHandlerFromContext(ctx).Tag()
+	servers := conf.DNS
+	if len(servers) == 0 {
+		servers = []string{"1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"}
+	}
+	dnses := make([]netip.Addr, 0, len(servers))
+	for _, server := range servers {
+		addr, err := netip.ParseAddr(server)
+		if err != nil {
+			return nil, errors.New("域名服务器地址无效")
+		}
+		dnses = append(dnses, addr)
+	}
+
+	streamSettings, _ := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
+	handler := session.FullHandlerFromContext(ctx)
+	if streamSettings == nil || handler == nil {
+		return nil, errors.New("缺少出站处理器或传输配置")
+	}
+	v := core.FromContext(ctx)
+	if v == nil {
+		return nil, errors.New("缺少核心实例")
+	}
+	p, _ := v.GetFeature(policy.ManagerType()).(policy.Manager)
+	d, _ := v.GetFeature(dns.ClientType()).(dns.Client)
+	if p == nil || d == nil {
+		return nil, errors.New("缺少策略或域名解析器")
+	}
+
+	tag := handler.Tag()
 	var uplinkCounter stats.Counter
 	var downlinkCounter stats.Counter
 	if len(tag) > 0 && p.ForSystem().Stats.OutboundUplink {
@@ -68,18 +107,6 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 		}
 	}
 
-	if len(conf.Peers) == 0 {
-		return nil, errors.New("empty peers")
-	}
-	for _, peer := range conf.Peers {
-		if peer.PublicKey == "" {
-			return nil, errors.New("peer without publickey")
-		}
-		if peer.Endpoint == "" {
-			return nil, errors.New("peer without endpoint")
-		}
-	}
-
 	localAddresses := make([]netip.Addr, 0, len(conf.Endpoint))
 	for _, localaddress := range conf.Endpoint {
 		addr, err := netip.ParseAddr(localaddress)
@@ -93,15 +120,6 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 			continue
 		}
 		return nil, err
-	}
-
-	dns := conf.DNS
-	if len(dns) == 0 {
-		dns = []string{"1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"}
-	}
-	dnses := make([]netip.Addr, 0, len(dns))
-	for _, dns := range dns {
-		dnses = append(dnses, netip.MustParseAddr(dns))
 	}
 
 	kernelTunSupported, err := KernelTunSupported()
@@ -205,11 +223,20 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 }
 
 // Process implements proxy.Outbound.Process.
-func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) (err error) {
+	if d := startSession(ctx); d != nil {
+		defer func() { d.finish(err != nil) }()
+	}
 	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 || outbounds[len(outbounds)-1] == nil {
+		return errors.New("缺少出站会话")
+	}
 	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() {
+	if !ob.Target.IsValid() || ob.Target.Address == nil {
 		return errors.New("target not specified")
+	}
+	if link == nil || link.Reader == nil || link.Writer == nil || dialer == nil {
+		return errors.New("缺少出站连接参数")
 	}
 	ob.Name = "wireguard"
 	ob.CanSpliceCopy = 3
@@ -233,6 +260,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			newCancel()
 		}
 	}, sessionPolicy.Timeouts.ConnectionIdle)
+	defer timer.SetTimeout(0)
 
 	if newCtx != nil {
 		ctx = newCtx
@@ -271,7 +299,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		reader = c
 		writer = c
 	default:
-		panic(ob.Target.Network)
+		return errors.New("不支持的网络类型")
 	}
 
 	requestFunc := func() error {
@@ -333,7 +361,7 @@ func MakeResolveLocal(d dns.Client, streamSettings *internet.MemoryStreamConfig)
 			return nil, err
 		}
 		got := ips
-		if streamSettings.SocketSettings != nil {
+		if streamSettings != nil && streamSettings.SocketSettings != nil {
 			var got4, got6 []net.IP
 			for _, ip := range ips {
 				if ip.To4() != nil {
@@ -360,9 +388,9 @@ func MakeResolveLocal(d dns.Client, streamSettings *internet.MemoryStreamConfig)
 					got = got4
 				}
 			}
-			if len(got) == 0 {
-				return nil, dns.ErrEmptyResponse
-			}
+		}
+		if len(got) == 0 {
+			return nil, dns.ErrEmptyResponse
 		}
 		return got[dice.Roll(len(got))], nil
 	}
@@ -480,10 +508,9 @@ func (c *cache) gc() {
 func (c *cache) LookupHost(host string) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.run()
 	if entry, ok := c.m[host]; ok {
 		if time.Now().Before(entry.deadline) {
-			return entry.saddr
+			return slices.Clone(entry.saddr)
 		}
 		delete(c.m, host)
 	}
@@ -493,8 +520,9 @@ func (c *cache) LookupHost(host string) []string {
 func (c *cache) Cache(host string, saddr []string, ttl uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.run()
 	c.m[host] = entry{
-		saddr:    saddr,
+		saddr:    slices.Clone(saddr),
 		deadline: time.Now().Add(time.Second * time.Duration(ttl)),
 	}
 }

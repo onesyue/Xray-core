@@ -11,6 +11,7 @@ import (
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
 const (
@@ -94,7 +95,8 @@ type ServerUDPSession struct {
 	manager     *UDPSessionManager
 	link        atomic.Pointer[transport.Link]
 	timer       *signal.ActivityTimer
-	currentConn atomic.Value // stores stat.Connection
+	currentConn stat.Connection // guarded by the session mutex
+	closed      atomic.Bool
 }
 
 func (s *ServerUDPSession) CheckPacketID(packetID uint64) bool {
@@ -162,8 +164,7 @@ func (m *UDPSessionManager) cleanup(now int64) {
 		timeoutSec = 60
 	}
 	m.sessions.Range(func(k uint64, v *ServerUDPSession) bool {
-		if now-v.LastActive.Load() > timeoutSec {
-			m.sessions.Delete(k)
+		if now-v.LastActive.Load() > timeoutSec && m.sessions.CompareAndDelete(k, v) {
 			v.Close()
 		}
 		return true
