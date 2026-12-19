@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"hash/crc64"
+	"io"
 	"sync/atomic"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/proxy/vmess"
 	"github.com/xtls/xray-core/proxy/vmess/encoding"
+	"github.com/xtls/xray-core/proxy/vmess/internal/diagnostics"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -56,7 +58,10 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 }
 
 // Process implements proxy.Outbound.Process().
-func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) (result error) {
+	counters := diagnostics.FromContext(ctx)
+	defer func() { counters.Finish(result) }()
+
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
@@ -142,6 +147,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			newCancel()
 		}
 	}, sessionPolicy.Timeouts.ConnectionIdle)
+	defer timer.SetTimeout(0)
 
 	if request.Command == protocol.RequestCommandUDP && h.cone && request.Port != 53 && request.Port != 443 {
 		request.Command = protocol.RequestCommandMux
@@ -165,7 +171,8 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		if request.Command == protocol.RequestCommandMux && request.Port == 666 {
 			bodyWriter = xudp.NewPacketWriter(bodyWriter, target, xudp.GetGlobalID(ctx))
 		}
-		if err := buf.CopyOnceTimeout(input, bodyWriter, time.Millisecond*100); err != nil && err != buf.ErrNotTimeoutReader && err != buf.ErrReadTimeout {
+		eof, err := writeFirstPayload(input, bodyWriter)
+		if err != nil {
 			return errors.New("failed to write first payload").Base(err)
 		}
 
@@ -173,8 +180,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			return err
 		}
 
-		if err := buf.Copy(input, bodyWriter, buf.UpdateActivity(timer)); err != nil {
-			return err
+		if !eof {
+			if err := buf.Copy(input, bodyWriter, buf.UpdateActivity(timer)); err != nil {
+				return err
+			}
 		}
 
 		if request.Option.Has(protocol.RequestOptionChunkStream) && !account.NoTerminationSignal {
@@ -191,6 +200,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 
 		reader := &buf.BufferedReader{Reader: buf.NewReader(conn)}
 		header, err := session.DecodeResponseHeader(reader)
+		counters.Header(err)
 		if err != nil {
 			return errors.New("failed to read header").Base(err)
 		}
@@ -217,6 +227,28 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	}
 
 	return nil
+}
+
+// An empty timed read must not be encoded as a termination chunk.
+func writeFirstPayload(input buf.Reader, output buf.Writer) (bool, error) {
+	reader, ok := input.(buf.TimeoutReader)
+	if !ok {
+		return false, nil
+	}
+	data, err := reader.ReadMultiBufferTimeout(100 * time.Millisecond)
+	if data.IsEmpty() {
+		buf.ReleaseMulti(data)
+	} else if writeErr := output.WriteMultiBuffer(data); writeErr != nil {
+		return false, writeErr
+	}
+	switch errors.Cause(err) {
+	case io.EOF:
+		return true, nil
+	case nil, buf.ErrReadTimeout:
+		return false, nil
+	default:
+		return false, err
+	}
 }
 
 var enablePadding atomic.Bool

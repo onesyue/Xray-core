@@ -23,6 +23,7 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/vmess"
 	"github.com/xtls/xray-core/proxy/vmess/encoding"
+	"github.com/xtls/xray-core/proxy/vmess/internal/diagnostics"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -192,24 +193,28 @@ func transferResponse(timer signal.ActivityUpdater, session *encoding.ServerSess
 	if err != nil {
 		return errors.New("failed to start decoding response").Base(err)
 	}
-	{
-		// Optimize for small response packet
-		data, err := input.ReadMultiBuffer()
-		if err != nil {
-			return err
-		}
-
+	// A final read may carry both payload and EOF. Flush the header even
+	// for an empty response and still send the configured end marker.
+	data, readErr := input.ReadMultiBuffer()
+	if !data.IsEmpty() {
 		if err := bodyWriter.WriteMultiBuffer(data); err != nil {
 			return err
 		}
+	} else {
+		buf.ReleaseMulti(data)
+	}
+	if readErr != nil && errors.Cause(readErr) != io.EOF {
+		return readErr
 	}
 
 	if err := output.SetBuffered(false); err != nil {
 		return err
 	}
 
-	if err := buf.Copy(input, bodyWriter, buf.UpdateActivity(timer)); err != nil {
-		return err
+	if readErr == nil {
+		if err := buf.Copy(input, bodyWriter, buf.UpdateActivity(timer)); err != nil {
+			return err
+		}
 	}
 
 	account := request.User.Account.(*vmess.MemoryAccount)
@@ -224,7 +229,10 @@ func transferResponse(timer signal.ActivityUpdater, session *encoding.ServerSess
 }
 
 // Process implements proxy.Inbound.Process().
-func (h *Handler) Process(ctx context.Context, network net.Network, connection stat.Connection, dispatcher routing.Dispatcher) error {
+func (h *Handler) Process(ctx context.Context, network net.Network, connection stat.Connection, dispatcher routing.Dispatcher) (result error) {
+	counters := diagnostics.FromContext(ctx)
+	defer func() { counters.Finish(result) }()
+
 	sessionPolicy := h.policyManager.ForLevel(0)
 	if err := connection.SetReadDeadline(time.Now().Add(sessionPolicy.Timeouts.Handshake)); err != nil {
 		return errors.New("unable to set read deadline").Base(err)
@@ -238,7 +246,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 
 	reader := &buf.BufferedReader{Reader: buf.NewReader(connection)}
 	svrSession := encoding.NewServerSession(h.clients, h.sessionHistory)
-	request, err := svrSession.DecodeRequestHeader(reader, isDrain)
+	request, err := svrSession.DecodeRequestHeaderContext(ctx, reader, isDrain)
 	if err != nil {
 		if errors.Cause(err) != io.EOF {
 			log.Record(&log.AccessMessage{
@@ -277,6 +285,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 
 	ctx, cancel := context.WithCancel(ctx)
 	timer := signal.CancelAfterInactivity(ctx, cancel, sessionPolicy.Timeouts.ConnectionIdle)
+	defer timer.SetTimeout(0)
 
 	ctx = policy.ContextWithBufferPolicy(ctx, sessionPolicy.Buffer)
 	link, err := dispatcher.Dispatch(ctx, request.Destination())

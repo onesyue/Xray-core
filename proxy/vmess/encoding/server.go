@@ -2,6 +2,7 @@ package encoding
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"hash/fnv"
@@ -20,6 +21,7 @@ import (
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/proxy/vmess"
 	vmessaead "github.com/xtls/xray-core/proxy/vmess/aead"
+	"github.com/xtls/xray-core/proxy/vmess/internal/diagnostics"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
@@ -125,7 +127,17 @@ func parseSecurityType(b byte) protocol.SecurityType {
 
 // DecodeRequestHeader decodes and returns (if successful) a RequestHeader from an input stream.
 func (s *ServerSession) DecodeRequestHeader(reader io.Reader, isDrain bool) (*protocol.RequestHeader, error) {
+	return s.DecodeRequestHeaderContext(context.Background(), reader, isDrain)
+}
+
+// DecodeRequestHeaderContext also accounts for the identity and header outcomes
+// when the caller has enabled VMess diagnostics.
+func (s *ServerSession) DecodeRequestHeaderContext(ctx context.Context, reader io.Reader, isDrain bool) (_ *protocol.RequestHeader, result error) {
+	counters := diagnostics.FromContext(ctx)
+	defer func() { counters.Header(result) }()
+
 	buffer := buf.New()
+	defer buffer.Release()
 
 	drainer, err := drain.NewBehaviorSeedLimitedDrainer(int64(s.userValidator.GetBehaviorSeed()), 16+38, 3266, 64)
 	if err != nil {
@@ -141,10 +153,6 @@ func (s *ServerSession) DecodeRequestHeader(reader io.Reader, isDrain bool) (*pr
 		return e
 	}
 
-	defer func() {
-		buffer.Release()
-	}()
-
 	if _, err := buffer.ReadFullFrom(reader, protocol.IDBytesLen); err != nil {
 		return nil, errors.New("failed to read request header").Base(err)
 	}
@@ -153,6 +161,7 @@ func (s *ServerSession) DecodeRequestHeader(reader io.Reader, isDrain bool) (*pr
 	var vmessAccount *vmess.MemoryAccount
 
 	user, foundAEAD, errorAEAD := s.userValidator.GetAEAD(buffer.Bytes())
+	counters.Auth(foundAEAD)
 
 	var fixedSizeAuthID [16]byte
 	copy(fixedSizeAuthID[:], buffer.Bytes())

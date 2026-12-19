@@ -66,13 +66,11 @@ func FakeUDP(addr *net.UDPAddr, mark int) (net.PacketConn, error) {
 	if fdFile == nil {
 		return nil, &net.OpError{Op: "fake", Err: fmt.Errorf("convert descriptor to file")}
 	}
-	defer fdFile.Close()
-
-	packetConn, err := net.FilePacketConn(fdFile)
+	closeFD = false
+	packetConn, err := takePacketFile(fdFile)
 	if err != nil {
 		return nil, &net.OpError{Op: "fake", Err: fmt.Errorf("convert descriptor to packet connection: %w", err)}
 	}
 
-	closeFD = false
 	return packetConn, nil
 }

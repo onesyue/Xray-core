@@ -89,7 +89,10 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 // Because it needs first byte to choose protocol
 // We need to add it back
 // Other parts are the same as the process function
-func (s *Server) ProcessWithFirstbyte(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher, firstbyte ...byte) error {
+func (s *Server) ProcessWithFirstbyte(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher, firstbyte ...byte) (result error) {
+	counters := diagnosticsFrom(ctx)
+	defer func() { counters.finish(result) }()
+
 	inbound := session.InboundFromContext(ctx)
 	inbound.Name = "http"
 	inbound.CanSpliceCopy = 2
@@ -114,18 +117,23 @@ Start:
 	}
 
 	request, err := http.ReadRequest(reader)
+	counters.header(err)
 	if err != nil {
 		return errors.New("failed to read http request").Base(err)
 	}
 
 	if len(s.config.Accounts) > 0 {
 		user, pass, ok := parseBasicAuth(request.Header.Get("Proxy-Authorization"))
-		if !ok || !s.config.HasAccount(user, pass) {
+		accepted := ok && s.config.HasAccount(user, pass)
+		counters.auth(true, accepted)
+		if !accepted {
 			return common.Error2(conn.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\n\r\n")))
 		}
 		if inbound != nil {
 			inbound.User.Email = user
 		}
+	} else {
+		counters.auth(false, false)
 	}
 
 	errors.LogInfo(ctx, "request to Method [", request.Method, "] Host [", request.Host, "] with URL [", request.URL, "]")
@@ -266,6 +274,11 @@ func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, wri
 	responseDone := func() error {
 		responseReader := bufio.NewReaderSize(&buf.BufferedReader{Reader: link.Reader}, buf.Size)
 		response, err := readResponseAndHandle100Continue(responseReader, request, writer)
+		if writeErr, ok := err.(interimWriteError); ok {
+			// Do not append a fallback response after a partial write.
+			return writeErr.error
+		}
+		diagnosticsFrom(ctx).header(err)
 		if err == nil {
 			http_proto.RemoveHopByHopHeaders(response.Header)
 			if response.ContentLength >= 0 {
@@ -279,6 +292,7 @@ func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, wri
 			}
 			defer response.Body.Close()
 		} else {
+			result = nil // The fallback response explicitly closes the connection.
 			errors.LogWarningInner(ctx, err, "failed to read response from ", request.Host)
 			response = &http.Response{
 				Status:        "Service Unavailable",
@@ -309,36 +323,63 @@ func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, wri
 	return result
 }
 
-// Sometimes, server might send 1xx response to client
-// it should not be processed by http proxy handler, just forward it to client
+type interimWriteError struct{ error }
+
+func (err interimWriteError) Unwrap() error { return err.error }
+
+// Forward each informational response before waiting for more data. A client
+// may be waiting for the 100 response before sending the request body.
 func readResponseAndHandle100Continue(r *bufio.Reader, req *http.Request, writer io.Writer) (*http.Response, error) {
-	// have a little look of response
-	peekBytes, err := r.Peek(56)
-	if err == nil || err == bufio.ErrBufferFull {
-		str := string(peekBytes)
-		ResponseLine := strings.Split(str, "\r\n")[0]
-		_, status, _ := strings.Cut(ResponseLine, " ")
-		// only handle 1xx response
-		if strings.HasPrefix(status, "1") {
-			ResponseHeader1xx := []byte{}
-			// read until \r\n\r\n (end of http response header)
-			for {
-				data, err := r.ReadSlice('\n')
-				if err != nil {
-					return nil, errors.New("failed to read http 1xx response").Base(err)
-				}
-				ResponseHeader1xx = append(ResponseHeader1xx, data...)
-				if len(ResponseHeader1xx) >= 4 && bytes.Equal(ResponseHeader1xx[len(ResponseHeader1xx)-4:], []byte{'\r', '\n', '\r', '\n'}) {
-					break
-				}
-				if len(ResponseHeader1xx) > 1024 {
-					return nil, errors.New("too big http 1xx response")
-				}
+	const maxInformationalHeader = 1024
+	for {
+		// Peek only through the first status digit. ReadResponse allows
+		// additional spaces between the HTTP version and status.
+		n := len("HTTP/1.1 1")
+		prefix, err := r.Peek(n)
+		for err == nil && prefix[n-1] == ' ' {
+			if n >= maxInformationalHeader {
+				return nil, errors.New("too big http 1xx response")
 			}
-			writer.Write(ResponseHeader1xx)
+			n++
+			prefix, err = r.Peek(n)
+		}
+		if err != nil || prefix[n-1] != '1' {
+			return http.ReadResponse(r, req)
+		}
+
+		var header []byte
+		for {
+			line, err := r.ReadSlice('\n')
+			if err != nil {
+				return nil, errors.New("failed to read http 1xx response").Base(err)
+			}
+			if len(header)+len(line) > maxInformationalHeader {
+				return nil, errors.New("too big http 1xx response")
+			}
+			if !bytes.HasSuffix(line, []byte("\r\n")) {
+				return nil, io.ErrUnexpectedEOF
+			}
+			header = append(header, line...)
+			if len(line) == 2 {
+				break
+			}
+		}
+		response, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(header)), req)
+		if err != nil {
+			return nil, err
+		}
+		response.Body.Close()
+		if response.StatusCode < 100 || response.StatusCode >= 200 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		written, err := writer.Write(header)
+		if err == nil && written != len(header) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			return nil, interimWriteError{err}
 		}
 	}
-	return http.ReadResponse(r, req)
 }
 
 func init() {

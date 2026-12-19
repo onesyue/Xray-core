@@ -96,9 +96,8 @@ func (c *ClientSession) EncodeRequestHeader(header *protocol.RequestHeader, writ
 	var fixedLengthCmdKey [16]byte
 	copy(fixedLengthCmdKey[:], account.ID.CmdKey())
 	vmessout := vmessaead.SealVMessAEADHeader(fixedLengthCmdKey, buffer.Bytes())
-	common.Must2(io.Copy(writer, bytes.NewReader(vmessout)))
-
-	return nil
+	_, err := io.Copy(writer, bytes.NewReader(vmessout))
+	return err
 }
 
 func (c *ClientSession) EncodeRequestBody(request *protocol.RequestHeader, writer io.Writer) (buf.Writer, error) {

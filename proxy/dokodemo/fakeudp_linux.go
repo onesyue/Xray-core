@@ -55,11 +55,8 @@ func FakeUDP(addr *net.UDPAddr, mark int) (net.PacketConn, error) {
 	}
 
 	fdFile := os.NewFile(uintptr(fd), fmt.Sprintf("net-udp-fake-%s", addr.String()))
-	defer fdFile.Close()
-
-	packetConn, err := net.FilePacketConn(fdFile)
+	packetConn, err := takePacketFile(fdFile)
 	if err != nil {
-		syscall.Close(fd)
 		return nil, &net.OpError{Op: "fake", Err: fmt.Errorf("convert file descriptor to connection: %s", err)}
 	}
 

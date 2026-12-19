@@ -102,3 +102,26 @@ func TestOpenVMessAEADHeader4Massive(t *testing.T) {
 		}
 	}
 }
+
+func TestHeaderLengthWithTagBoundary(t *testing.T) {
+	for _, size := range []int{65519, 65520, 65535} {
+		plain := bytes.Repeat([]byte{'x'}, size)
+		var key [16]byte
+		frame := SealVMessAEADHeader(key, plain)
+		id := [16]byte(frame[:16])
+		for _, missing := range []int{0, 1} {
+			body := frame[16 : len(frame)-missing]
+			got, drain, read, err := OpenVMessAEADHeader(key, id, bytes.NewReader(body))
+			if read != len(body) || drain {
+				t.Fatalf("size %d, missing %d: incorrect consumption or drain", size, missing)
+			}
+			if missing == 0 {
+				if err != nil || !bytes.Equal(got, plain) {
+					t.Fatalf("size %d: round trip failed", size)
+				}
+			} else if err != io.ErrUnexpectedEOF || got != nil {
+				t.Fatalf("size %d: truncated frame not rejected", size)
+			}
+		}
+	}
+}

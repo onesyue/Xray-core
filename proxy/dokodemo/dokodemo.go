@@ -2,9 +2,10 @@ package dokodemo
 
 import (
 	"context"
+	"io"
 	"slices"
-	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -57,10 +58,11 @@ func (d *DokodemoDoor) Init(config *Config, pm policy.Manager, sockopt *session.
 
 // Network implements proxy.Inbound.
 func (d *DokodemoDoor) Network() []net.Network {
-	if slices.Contains(d.config.AllowedNetworks, net.Network_TCP) {
-		return append(d.config.AllowedNetworks, net.Network_UNIX)
+	networks := slices.Clone(d.config.AllowedNetworks)
+	if slices.Contains(networks, net.Network_TCP) {
+		return append(networks, net.Network_UNIX)
 	}
-	return d.config.AllowedNetworks
+	return networks
 }
 
 func (d *DokodemoDoor) policy() policy.Session {
@@ -70,7 +72,11 @@ func (d *DokodemoDoor) policy() policy.Session {
 }
 
 // Process implements proxy.Inbound.
-func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher) error {
+func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher) (result error) {
+	counters := diagnosticsFrom(ctx)
+	valid := false
+	defer func() { counters.finish(valid, result) }()
+
 	errors.LogDebug(ctx, "processing connection from: ", conn.RemoteAddr())
 	// forward to TCP if from UNIX
 	if network == net.Network_UNIX {
@@ -96,7 +102,10 @@ func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn st
 			}
 		}
 		if dest.Port == 0 && port != "" {
-			dest.Port = net.Port(common.Must2(strconv.Atoi(port)))
+			dest.Port, err = net.PortFromString(port)
+			if err != nil {
+				return err
+			}
 		}
 		if d.portMap != nil && d.portMap[port] != "" {
 			h, p, _ := net.SplitHostPort(d.portMap[port])
@@ -104,7 +113,10 @@ func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn st
 				dest.Address = net.ParseAddress(h)
 			}
 			if len(p) > 0 {
-				dest.Port = net.Port(common.Must2(strconv.Atoi(p)))
+				dest.Port, err = net.PortFromString(p)
+				if err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -135,6 +147,7 @@ func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn st
 		return errors.New("unable to get destination")
 	}
 
+	valid = true
 	inbound := session.InboundFromContext(ctx)
 	inbound.Name = "dokodemo-door"
 	inbound.CanSpliceCopy = 1
@@ -165,7 +178,10 @@ func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn st
 		if !destinationOverridden {
 			writer = &buf.SequentialWriter{Writer: conn}
 		} else {
-			back := conn.RemoteAddr().(*net.UDPAddr)
+			back, ok := conn.RemoteAddr().(*net.UDPAddr)
+			if !ok || back == nil {
+				return errors.New("无效的 UDP 返回地址")
+			}
 			if !dest.Address.Family().IsIP() {
 				if len(back.IP) == 4 {
 					dest.Address = net.AnyIP
@@ -185,8 +201,10 @@ func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn st
 			if err != nil {
 				return err
 			}
-			writer = NewPacketWriter(pConn, &dest, mark, back)
-			defer writer.(*PacketWriter).Close() // close fake UDP conns
+			packets := NewPacketWriter(pConn, &dest, mark, back).(*PacketWriter)
+			packets.counters = counters
+			defer packets.Close()
+			writer = packets
 		}
 	}
 
@@ -202,72 +220,104 @@ func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn st
 }
 
 func NewPacketWriter(conn net.PacketConn, d *net.Destination, mark int, back *net.UDPAddr) buf.Writer {
-	writer := &PacketWriter{
-		conn:  conn,
-		conns: make(map[net.Destination]net.PacketConn),
-		mark:  mark,
-		back:  back,
+	return &PacketWriter{
+		primary: *d,
+		conns:   map[net.Destination]*packetSocket{*d: {conn}},
+		mark:    mark,
+		back:    back,
 	}
-	writer.conns[*d] = conn
-	return writer
 }
 
+// A socket may be replaced while a write is in flight. Use the entry's
+// identity to prevent a stale failure from closing its replacement.
+type packetSocket struct{ net.PacketConn }
+
 type PacketWriter struct {
-	conn  net.PacketConn
-	conns map[net.Destination]net.PacketConn
-	mark  int
-	back  *net.UDPAddr
+	mu       sync.Mutex
+	primary  net.Destination
+	conns    map[net.Destination]*packetSocket
+	mark     int
+	back     *net.UDPAddr
+	counters *diagnostics
+}
+
+func (w *PacketWriter) socket(dest net.Destination) (*packetSocket, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.conns == nil {
+		return nil, io.ErrClosedPipe
+	}
+	if c := w.conns[dest]; c != nil {
+		return c, nil
+	}
+	conn, err := FakeUDP(&net.UDPAddr{IP: dest.Address.IP(), Port: int(dest.Port)}, w.mark)
+	if err != nil {
+		return nil, err
+	}
+	c := &packetSocket{conn}
+	w.conns[dest] = c
+	return c, nil
+}
+
+func (w *PacketWriter) discard(dest net.Destination, c *packetSocket) {
+	w.mu.Lock()
+	if w.conns[dest] != c {
+		w.mu.Unlock()
+		return
+	}
+	delete(w.conns, dest)
+	w.mu.Unlock()
+	c.Close()
 }
 
 func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	for {
-		mb2, b := buf.SplitFirst(mb)
-		mb = mb2
-		if b == nil {
-			break
+	defer buf.ReleaseMulti(mb)
+	for i, b := range mb {
+		if b == nil || (b.UDP != nil && b.UDP.Address == nil) {
+			w.counters.packets(false, len(mb)-i)
+			return io.ErrUnexpectedEOF
 		}
-		var err error
-		if b.UDP != nil && b.UDP.Address.Family().IsIP() {
-			conn := w.conns[*b.UDP]
-			if conn == nil {
-				conn, err = FakeUDP(
-					&net.UDPAddr{
-						IP:   b.UDP.Address.IP(),
-						Port: int(b.UDP.Port),
-					},
-					w.mark,
-				)
-				if err != nil {
-					errors.LogInfo(context.Background(), err.Error())
-					b.Release()
-					continue
-				}
-				w.conns[*b.UDP] = conn
-			}
-			_, err = conn.WriteTo(b.Bytes(), w.back)
-			if err != nil {
-				errors.LogInfo(context.Background(), err.Error())
-				w.conns[*b.UDP] = nil
-				conn.Close()
-			}
-			b.Release()
-		} else {
-			_, err = w.conn.WriteTo(b.Bytes(), w.back)
-			b.Release()
-			if err != nil {
-				buf.ReleaseMulti(mb)
+		dest := w.primary
+		redirect := b.UDP != nil && b.UDP.Address.Family().IsIP()
+		if redirect {
+			dest = *b.UDP
+		}
+		c, err := w.socket(dest)
+		if err != nil {
+			if err == io.ErrClosedPipe || !redirect {
+				w.counters.packets(false, len(mb)-i)
 				return err
 			}
+			w.counters.packets(false, 1)
+			continue
 		}
+
+		// Close must be able to unblock a pending WriteTo.
+		n, err := c.WriteTo(b.Bytes(), w.back)
+		if err == nil && n != int(b.Len()) {
+			err = io.ErrShortWrite
+		}
+		if err == nil {
+			w.counters.packets(true, 1)
+			continue
+		}
+		if !redirect {
+			w.counters.packets(false, len(mb)-i)
+			return err
+		}
+		w.counters.packets(false, 1)
+		w.discard(dest, c)
 	}
 	return nil
 }
 
 func (w *PacketWriter) Close() error {
-	for _, conn := range w.conns {
-		if conn != nil {
-			conn.Close()
-		}
+	w.mu.Lock()
+	conns := w.conns
+	w.conns = nil
+	w.mu.Unlock()
+	for _, conn := range conns {
+		conn.Close()
 	}
 	return nil
 }
