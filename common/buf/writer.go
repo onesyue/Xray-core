@@ -15,6 +15,7 @@ type BufferToBytesWriter struct {
 	io.Writer
 
 	counter stats.Counter
+	cacheMu sync.Mutex
 	cache   [][]byte
 }
 
@@ -31,19 +32,24 @@ func (w *BufferToBytesWriter) WriteMultiBuffer(mb MultiBuffer) error {
 		return WriteAllBytes(w.Writer, mb[0].Bytes(), w.counter)
 	}
 
-	if cap(w.cache) < len(mb) {
-		w.cache = make([][]byte, 0, len(mb))
-	}
-
+	// Lend the descriptor slice to one write at a time. Never hold the
+	// cache lock over I/O, or share descriptors that WriteTo mutates.
+	w.cacheMu.Lock()
 	bs := w.cache
+	w.cache = nil
+	w.cacheMu.Unlock()
+	if cap(bs) < len(mb) {
+		bs = make([][]byte, 0, len(mb))
+	}
 	for _, b := range mb {
 		bs = append(bs, b.Bytes())
 	}
 
 	defer func() {
-		for idx := range bs {
-			bs[idx] = nil
-		}
+		clear(bs)
+		w.cacheMu.Lock()
+		w.cache = bs[:0]
+		w.cacheMu.Unlock()
 	}()
 
 	nb := net.Buffers(bs)
@@ -137,6 +143,7 @@ func (w *BufferedWriter) Write(b []byte) (int, error) {
 // WriteMultiBuffer implements Writer. It takes ownership of the given MultiBuffer.
 func (w *BufferedWriter) WriteMultiBuffer(b MultiBuffer) error {
 	if b.IsEmpty() {
+		ReleaseMulti(b)
 		return nil
 	}
 
