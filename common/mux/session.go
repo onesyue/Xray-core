@@ -77,7 +77,22 @@ func (m *SessionManager) Allocate(Strategy *ClientStrategy, input buf.Reader, ou
 func (m *SessionManager) Add(s *Session) bool {
 	m.Lock()
 	defer m.Unlock()
+	return m.addLocked(s)
+}
 
+// addXUDP publishes the new owner and registers it before a competing claim
+// can close it. Use the same lock order as Session.Close.
+func (m *SessionManager) addXUDP(s *Session) bool {
+	m.Lock()
+	defer m.Unlock()
+	XUDPManager.Lock()
+	defer XUDPManager.Unlock()
+	s.XUDP.Mux = s
+	s.XUDP.Status = Active
+	return m.addLocked(s)
+}
+
+func (m *SessionManager) addLocked(s *Session) bool {
 	if m.closed {
 		return false
 	}
