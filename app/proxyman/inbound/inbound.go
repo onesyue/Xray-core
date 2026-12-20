@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/xtls/xray-core/app/proxyman"
+	"github.com/xtls/xray-core/app/proxyman/internal/handlers"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -16,11 +17,13 @@ import (
 
 // Manager manages all inbound handlers.
 type Manager struct {
+	// Serialize writers, but allow lookups from handler lifecycle callbacks.
+	lifecycle        sync.Mutex
 	access           sync.RWMutex
 	untaggedHandlers []inbound.Handler
 	taggedHandlers   map[string]inbound.Handler
 	retiredHandlers  map[string]inbound.Handler
-	running          bool
+	state            proxyman.Lifecycle
 }
 
 // New returns a new Manager for inbound handlers.
@@ -37,28 +40,54 @@ func (*Manager) Type() interface{} {
 	return inbound.ManagerType()
 }
 
+// Snapshot classifies a candidate tag without invoking any handler.
+func (m *Manager) Snapshot(tag string) proxyman.HandlerSnapshot {
+	m.access.RLock()
+	defer m.access.RUnlock()
+	return handlers.Snapshot(m.state, tag, m.taggedHandlers, m.retiredHandlers, m.untaggedHandlers)
+}
+
+func (m *Manager) setState(state proxyman.Lifecycle) {
+	m.access.Lock()
+	m.state = state
+	m.access.Unlock()
+}
+
 // AddHandler implements inbound.Manager.
 func (m *Manager) AddHandler(ctx context.Context, handler inbound.Handler) error {
-	m.access.Lock()
-	defer m.access.Unlock()
-
+	if handlers.IsNil(handler) {
+		return errors.New("处理器不能为空")
+	}
 	tag := handler.Tag()
-	if len(tag) > 0 {
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
+	if m.state == proxyman.Closed || m.state == proxyman.Failed {
+		return errors.New("处理器管理器已停止")
+	}
+	if tag != "" {
 		if _, found := m.taggedHandlers[tag]; found {
-			return errors.New("existing tag found: " + tag)
+			return errors.New("处理器标签已存在")
 		}
 		if _, found := m.retiredHandlers[tag]; found {
-			return errors.New("retired tag found: " + tag)
+			return errors.New("处理器标签正在排空")
+		}
+	}
+	if m.state == proxyman.Running {
+		if err := handler.Start(); err != nil {
+			return errors.Combine(err, handler.Close())
+		}
+	}
+
+	m.access.Lock()
+	defer m.access.Unlock()
+	if tag != "" {
+		if m.taggedHandlers == nil {
+			m.taggedHandlers = make(map[string]inbound.Handler)
 		}
 		m.taggedHandlers[tag] = handler
 	} else {
 		m.untaggedHandlers = append(m.untaggedHandlers, handler)
 	}
-
-	if m.running {
-		return handler.Start()
-	}
-
 	return nil
 }
 
@@ -80,25 +109,26 @@ func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
 		return common.ErrNoClue
 	}
 
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
 	m.access.Lock()
-	defer m.access.Unlock()
-
-	if handler, found := m.taggedHandlers[tag]; found {
-		if err := handler.Close(); err != nil {
-			errors.LogWarningInner(ctx, err, "failed to close handler ", tag)
-		}
+	handler, found := m.taggedHandlers[tag]
+	if found {
 		delete(m.taggedHandlers, tag)
-		return nil
-	}
-	if handler, found := m.retiredHandlers[tag]; found {
-		if err := handler.Close(); err != nil {
-			errors.LogWarningInner(ctx, err, "failed to close retired handler ", tag)
-		}
+	} else {
+		handler, found = m.retiredHandlers[tag]
 		delete(m.retiredHandlers, tag)
-		return nil
 	}
-
-	return common.ErrNoClue
+	m.access.Unlock()
+	if !found {
+		return common.ErrNoClue
+	}
+	if m.state != proxyman.Closed && m.state != proxyman.Failed {
+		if err := handler.Close(); err != nil {
+			errors.LogWarning(ctx, "关闭入站处理器失败")
+		}
+	}
+	return nil
 }
 
 // StopAccepting removes a tagged handler from lookup and closes only its
@@ -109,8 +139,8 @@ func (m *Manager) StopAccepting(ctx context.Context, tag string) error {
 		return common.ErrNoClue
 	}
 
-	m.access.Lock()
-	defer m.access.Unlock()
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
 	if _, found := m.retiredHandlers[tag]; found {
 		return nil
 	}
@@ -125,6 +155,8 @@ func (m *Manager) StopAccepting(ctx context.Context, tag string) error {
 	if err := draining.StopAccepting(); err != nil {
 		return errors.New("failed to stop accepting on handler ", tag).Base(err)
 	}
+	m.access.Lock()
+	defer m.access.Unlock()
 	delete(m.taggedHandlers, tag)
 	if m.retiredHandlers == nil {
 		m.retiredHandlers = make(map[string]inbound.Handler)
@@ -150,19 +182,32 @@ func (m *Manager) ListHandlers(ctx context.Context) []inbound.Handler {
 
 // Start implements common.Runnable.
 func (m *Manager) Start() error {
-	m.access.Lock()
-	defer m.access.Unlock()
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
+	switch m.state {
+	case proxyman.Running:
+		return nil
+	case proxyman.Closed, proxyman.Failed:
+		return errors.New("处理器管理器已停止")
+	}
+	m.setState(proxyman.Starting)
+	if err := m.startHandlers(); err != nil {
+		closeErr := m.closeHandlers()
+		m.setState(proxyman.Failed)
+		return errors.Combine(err, closeErr)
+	}
+	m.setState(proxyman.Running)
+	return nil
+}
 
-	m.running = true
-
-	for _, handler := range m.taggedHandlers {
-		if err := handler.Start(); err != nil {
+func (m *Manager) startHandlers() error {
+	for _, h := range m.taggedHandlers {
+		if err := h.Start(); err != nil {
 			return err
 		}
 	}
-
-	for _, handler := range m.untaggedHandlers {
-		if err := handler.Start(); err != nil {
+	for _, h := range m.untaggedHandlers {
+		if err := h.Start(); err != nil {
 			return err
 		}
 	}
@@ -171,11 +216,18 @@ func (m *Manager) Start() error {
 
 // Close implements common.Closable.
 func (m *Manager) Close() error {
-	m.access.Lock()
-	defer m.access.Unlock()
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
+	if m.state == proxyman.Closed || m.state == proxyman.Failed {
+		return nil
+	}
+	m.setState(proxyman.Closing)
+	err := m.closeHandlers()
+	m.setState(proxyman.Closed)
+	return err
+}
 
-	m.running = false
-
+func (m *Manager) closeHandlers() error {
 	var errs []interface{}
 	for _, handler := range m.taggedHandlers {
 		if err := handler.Close(); err != nil {
@@ -202,6 +254,9 @@ func (m *Manager) Close() error {
 
 // NewHandler creates a new inbound.Handler based on the given config.
 func NewHandler(ctx context.Context, config *core.InboundHandlerConfig) (inbound.Handler, error) {
+	if config == nil || config.ReceiverSettings == nil || config.ProxySettings == nil {
+		return nil, errors.New("入站处理器配置不完整")
+	}
 	rawReceiverSettings, err := config.ReceiverSettings.GetInstance()
 	if err != nil {
 		return nil, err

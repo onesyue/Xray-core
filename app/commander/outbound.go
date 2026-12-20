@@ -15,25 +15,38 @@ import (
 
 // OutboundListener is a net.Listener for listening gRPC connections.
 type OutboundListener struct {
+	access sync.Mutex
 	buffer chan net.Conn
 	done   *done.Instance
 }
 
 func (l *OutboundListener) add(conn net.Conn) {
-	select {
-	case l.buffer <- conn:
-	case <-l.done.Wait():
-		conn.Close()
-	default:
-		conn.Close()
+	if conn == nil {
+		return
 	}
+	// Serialize the closed check and enqueue with Close. A select between
+	// done and a writable buffer could enqueue after the final drain.
+	l.access.Lock()
+	if l.done != nil && !l.done.Done() {
+		select {
+		case l.buffer <- conn:
+			l.access.Unlock()
+			return
+		default:
+		}
+	}
+	l.access.Unlock()
+	conn.Close()
 }
 
 // Accept implements net.Listener.
 func (l *OutboundListener) Accept() (net.Conn, error) {
+	if l.done == nil || l.done.Done() {
+		return nil, errors.New("监听器已关闭")
+	}
 	select {
 	case <-l.done.Wait():
-		return nil, errors.New("listen closed")
+		return nil, errors.New("监听器已关闭")
 	case c := <-l.buffer:
 		return c, nil
 	}
@@ -41,17 +54,21 @@ func (l *OutboundListener) Accept() (net.Conn, error) {
 
 // Close implements net.Listener.
 func (l *OutboundListener) Close() error {
+	l.access.Lock()
+	if l.done == nil || l.done.Done() {
+		l.access.Unlock()
+		return nil
+	}
 	common.Must(l.done.Close())
-L:
+	l.access.Unlock()
 	for {
 		select {
 		case c := <-l.buffer:
 			c.Close()
 		default:
-			break L
+			return nil
 		}
 	}
-	return nil
 }
 
 // Addr implements net.Listener.
@@ -72,19 +89,21 @@ type Outbound struct {
 
 // Dispatch implements outbound.Handler.
 func (co *Outbound) Dispatch(ctx context.Context, link *transport.Link) {
+	if link == nil {
+		return
+	}
 	co.access.RLock()
-
-	if co.closed {
+	if co.closed || co.listener == nil {
+		co.access.RUnlock()
 		common.Interrupt(link.Reader)
 		common.Interrupt(link.Writer)
-		co.access.RUnlock()
 		return
 	}
 
 	closeSignal := done.New()
 	c := cnc.NewConnection(cnc.ConnectionInputMulti(link.Writer), cnc.ConnectionOutputMulti(link.Reader), cnc.ConnectionOnClose(closeSignal))
-	co.listener.add(c)
 	co.access.RUnlock()
+	co.listener.add(c)
 	<-closeSignal.Wait()
 }
 
@@ -104,9 +123,11 @@ func (co *Outbound) Start() error {
 // Close implements common.Closable.
 func (co *Outbound) Close() error {
 	co.access.Lock()
-	defer co.access.Unlock()
-
 	co.closed = true
+	co.access.Unlock()
+	if co.listener == nil {
+		return nil
+	}
 	return co.listener.Close()
 }
 
