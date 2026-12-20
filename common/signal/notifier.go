@@ -24,3 +24,14 @@ func (n *Notifier) Signal() {
 func (n *Notifier) Wait() <-chan struct{} {
 	return n.c
 }
+
+// NotifierSnapshot counts queued notifications. Multiple signals coalesce
+// into one pending notification until a receiver takes it.
+type NotifierSnapshot struct {
+	Pending int
+}
+
+// Snapshot observes the queue without receiving from Wait.
+func (n *Notifier) Snapshot() NotifierSnapshot {
+	return NotifierSnapshot{Pending: len(n.c)}
+}
