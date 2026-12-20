@@ -3,6 +3,7 @@ package masque
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -11,6 +12,8 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/policy"
+	"github.com/xtls/xray-core/proxy/wireguard"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
@@ -83,6 +86,48 @@ func newTestClient(newConn func(c *Client) splithttp.XmuxConn) *Client {
 		return newConn(c)
 	})
 	return c
+}
+
+type noHandshakePolicy struct{ policy.DefaultManager }
+
+func (noHandshakePolicy) ForLevel(uint32) policy.Session {
+	return policy.Session{Timeouts: policy.Timeout{ConnectionIdle: time.Minute}}
+}
+
+func TestFlowDialContextReleasedOnError(t *testing.T) {
+	dev, stack, err := wireguard.CreateNetTUN([]netip.Addr{netip.MustParseAddr("192.0.2.1")}, nil, 1280, nil)
+	require.NoError(t, err)
+	defer dev.Close()
+	var dialCtx context.Context
+	refused := errors.New("refused")
+	stack.DialContextTCPAddrPort = func(ctx context.Context, _ netip.AddrPort) (net.Conn, error) {
+		dialCtx = ctx
+		return nil, refused
+	}
+	shared := &tunnel{done: make(chan struct{}), tnet: stack}
+	c := newTestClient(func(*Client) splithttp.XmuxConn { return shared })
+	c.policyManager = noHandshakePolicy{}
+	r, w := pipe.New()
+	defer w.Close()
+	ob := &session.Outbound{Target: net.TCPDestination(net.ParseAddress("192.0.2.2"), 443)}
+	ctx := session.ContextWithOutbounds(t.Context(), []*session.Outbound{ob})
+	err = c.Process(ctx, &transport.Link{Reader: r, Writer: buf.Discard}, nil)
+	require.ErrorIs(t, err, refused)
+	require.NotNil(t, dialCtx)
+	require.ErrorIs(t, dialCtx.Err(), context.Canceled)
+	require.NoError(t, ctx.Err())
+	require.False(t, shared.IsClosed())
+}
+
+func TestDeviceReadFailureClosesTunnel(t *testing.T) {
+	dev := &fakeDevice{reads: make(chan []byte)}
+	conn := newFakeTunnelConn()
+	tun := &tunnel{conn: conn, dev: dev, done: make(chan struct{})}
+	defer tun.close()
+	require.NoError(t, dev.Close())
+	tun.writeToTunnel()
+	require.True(t, tun.IsClosed())
+	require.True(t, conn.isClosed())
 }
 
 func TestGetTunnelFallsBack(t *testing.T) {

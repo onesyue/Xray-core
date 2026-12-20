@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	dnsproto "github.com/xtls/xray-core/common/protocol/dns"
@@ -97,6 +98,74 @@ func queryPacket(t *testing.T, typ dnsmessage.Type) *buf.Buffer {
 	b, err := m.Pack()
 	require.NoError(t, err)
 	return buf.FromBytes(b)
+}
+
+type ownLinkProbe struct {
+	inbound *session.Inbound
+	err     error
+}
+
+func (p *ownLinkProbe) IsOwnLink(ctx context.Context) bool {
+	p.inbound, p.err = session.InboundFromContext(ctx), ctx.Err()
+	return true
+}
+
+func TestTimeoutOnlyPreservesOwnLink(t *testing.T) {
+	probe := new(ownLinkProbe)
+	h := &Handler{timeout: time.Minute, ownLinkVerifier: probe}
+	ob := &session.Outbound{Target: net.UDPDestination(net.LocalHostIP, 53)}
+	inbound := &session.Inbound{Tag: "resolver"}
+	ctx := session.ContextWithInbound(t.Context(), inbound)
+	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{ob})
+	ctx, cancel := context.WithCancel(session.ContextWithTimeoutOnly(ctx, true))
+	cancel()
+	r, w := pipe.New()
+	defer w.Close()
+	require.NoError(t, w.WriteMultiBuffer(buf.MultiBuffer{queryPacket(t, dnsmessage.TypeMX)}))
+	// The resolver's own query should reach the dialer even after parent cancellation.
+	err := h.Process(ctx, &transport.Link{Reader: r, Writer: buf.Discard}, testDialer{})
+	require.Error(t, err)
+	require.Same(t, inbound, probe.inbound)
+	require.NoError(t, probe.err)
+}
+
+func TestCancelUnblocksResponseWrite(t *testing.T) {
+	t.Run("pipe", func(t *testing.T) { testCancelBlockedWrite(t, false) })
+	t.Run("wrapped pipe", func(t *testing.T) { testCancelBlockedWrite(t, true) })
+}
+
+func testCancelBlockedWrite(t *testing.T, wrapped bool) {
+	synctest.Test(t, func(t *testing.T) {
+		ob := &session.Outbound{Target: net.UDPDestination(net.LocalHostIP, 53)}
+		ctx, snapshot := WithDiagnostics(session.ContextWithOutbounds(t.Context(), []*session.Outbound{ob}))
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		r, w := pipe.New()
+		defer w.Close()
+		replies, out := pipe.New(pipe.WithSizeLimit(0))
+		defer replies.Interrupt()
+		require.NoError(t, out.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte{1})}))
+		require.NoError(t, w.WriteMultiBuffer(buf.MultiBuffer{queryPacket(t, dnsmessage.TypeMX)}))
+		h := &Handler{timeout: time.Minute}
+		done := make(chan error, 1)
+		link := &transport.Link{Reader: r, Writer: out}
+		if wrapped {
+			buffered := buf.NewBufferedWriter(&buf.EndpointOverrideWriter{Writer: out})
+			require.NoError(t, buffered.SetBuffered(false))
+			link.Writer = &dispatcher.SizeStatWriter{Writer: buffered}
+		}
+		go func() { done <- h.Process(ctx, link, nil) }()
+		synctest.Wait()
+		require.Equal(t, DiagnosticSnapshot{Queries: 1}, snapshot())
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+		synctest.Wait()
+		require.Equal(t, DiagnosticSnapshot{Queries: 1, QueryErrors: 1}, snapshot())
+		mb, err := replies.ReadMultiBuffer()
+		require.NoError(t, err)
+		defer buf.ReleaseMulti(mb)
+		require.Equal(t, []byte{1}, mb[0].Bytes())
+	})
 }
 
 func TestCancelDuringLookup(t *testing.T) {

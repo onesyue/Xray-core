@@ -95,6 +95,9 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 }
 
 func (c *Client) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 {
 		return errors.New("target not specified")
@@ -115,24 +118,15 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	}
 	defer xmuxClient.DoneRunning()
 
-	var newCtx context.Context
-	var newCancel context.CancelFunc
 	if session.TimeoutOnlyFromContext(ctx) {
-		newCtx, newCancel = context.WithCancel(context.Background())
+		ctx = context.WithoutCancel(ctx)
 	}
 
 	sessionPolicy := c.policyManager.ForLevel(0)
 	ctx, cancel := context.WithCancel(ctx)
-	timer := signal.CancelAfterInactivity(ctx, func() {
-		cancel()
-		if newCancel != nil {
-			newCancel()
-		}
-	}, sessionPolicy.Timeouts.ConnectionIdle)
-
-	if newCtx != nil {
-		ctx = newCtx
-	}
+	defer cancel()
+	timer := signal.CancelAfterInactivity(ctx, cancel, sessionPolicy.Timeouts.ConnectionIdle)
+	defer timer.SetTimeout(0)
 
 	var reader buf.Reader
 	var writer buf.Writer
@@ -146,7 +140,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 			conn, err = t.tnet.DialContext(timeoutCtx, "tcp", ob.Target.NetAddr())
 			timeoutCancel()
 		} else {
-			conn, err = t.tnet.Dial("tcp", ob.Target.NetAddr())
+			conn, err = t.tnet.DialContext(ctx, "tcp", ob.Target.NetAddr())
 		}
 		if err != nil {
 			return errors.New("failed to create TCP connection").Base(err)
@@ -155,7 +149,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		reader = buf.NewReader(conn)
 		writer = buf.NewWriter(conn)
 	case net.Network_UDP:
-		conn, err := t.tnet.Dial("udp", ob.Target.NetAddr())
+		conn, err := t.tnet.DialContext(ctx, "udp", ob.Target.NetAddr())
 		if err != nil {
 			return errors.New("failed to create UDP connection").Base(err)
 		}
@@ -376,6 +370,7 @@ func (t *tunnel) readFromTunnel() {
 }
 
 func (t *tunnel) writeToTunnel() {
+	defer t.close()
 	bufs := [][]byte{make([]byte, masque.MinPacketSize)}
 	sizes := []int{0}
 	for {

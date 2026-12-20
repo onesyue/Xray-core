@@ -62,7 +62,7 @@ type serverTunnel struct {
 	done   chan struct{}
 
 	mu    sync.Mutex
-	conns map[net.Conn]struct{}
+	conns map[net.Conn]context.CancelFunc
 }
 
 func newServerTunnel(conn stat.Connection, user *protocol.MemoryUser) *serverTunnel {
@@ -71,15 +71,16 @@ func newServerTunnel(conn stat.Connection, user *protocol.MemoryUser) *serverTun
 		user:  user,
 		queue: make(chan *buf.Buffer, tunnelQueueSize),
 		done:  make(chan struct{}),
-		conns: make(map[net.Conn]struct{}),
+		conns: make(map[net.Conn]context.CancelFunc),
 	}
 }
 
 func (t *serverTunnel) send(b *buf.Buffer) bool {
-	select {
-	case <-t.done:
+	// Serialize enqueue with shutdown so no packet can arrive after the drain.
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.conns == nil {
 		return false
-	default:
 	}
 	select {
 	case t.queue <- b:
@@ -89,13 +90,13 @@ func (t *serverTunnel) send(b *buf.Buffer) bool {
 	}
 }
 
-func (t *serverTunnel) track(conn net.Conn) bool {
+func (t *serverTunnel) track(conn net.Conn, cancel context.CancelFunc) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.conns == nil {
 		return false
 	}
-	t.conns[conn] = struct{}{}
+	t.conns[conn] = cancel
 	return true
 }
 
@@ -108,13 +109,27 @@ func (t *serverTunnel) untrack(conn net.Conn) {
 func (t *serverTunnel) close() {
 	t.mu.Lock()
 	conns := t.conns
-	if conns != nil {
-		t.conns = nil
-		close(t.done)
+	if conns == nil {
+		t.mu.Unlock()
+		return
 	}
+	t.conns = nil
+	close(t.done)
 	t.mu.Unlock()
+	// Dispatch may still be dialing and have no read on conn to unblock.
+	for _, cancel := range conns {
+		cancel()
+	}
 	for conn := range conns {
 		conn.Close()
+	}
+	for {
+		select {
+		case b := <-t.queue:
+			b.Release()
+		default:
+			return
+		}
 	}
 }
 
@@ -260,6 +275,9 @@ func (s *Server) Network() []net.Network {
 }
 
 func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	sconn, ok := unwrapConnection(conn).(*masque.ServerConn)
 	if !ok || sconn == nil || sconn.Request() == nil {
 		return errors.New("not a MASQUE connection")
@@ -320,7 +338,9 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 	if err := ipConn.AdvertiseRoute(fullRoutes(t.addrs)); err != nil {
 		return err
 	}
-	go serveAddressRequests(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go serveAddressRequests(ctx, t)
 
 	ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
 		From:   conn.RemoteAddr(),
@@ -329,7 +349,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 		Email:  user.Email,
 	})
 	errors.LogInfo(ctx, "MASQUE: tunnel from ", inbound.Source, " assigned ", t.addrs)
-	return s.readFromTunnel(t)
+	return s.readFromTunnel(ctx, t)
 }
 
 func fullRoutes(addrs []netip.Addr) []connectip.IPRoute {
@@ -343,9 +363,9 @@ func fullRoutes(addrs []netip.Addr) []connectip.IPRoute {
 	return routes
 }
 
-func serveAddressRequests(t *serverTunnel) {
+func serveAddressRequests(ctx context.Context, t *serverTunnel) {
 	for {
-		req, err := t.ipConn.ReceiveAddressRequest(context.Background())
+		req, err := t.ipConn.ReceiveAddressRequest(ctx)
 		if err != nil {
 			return
 		}
@@ -412,10 +432,14 @@ func (s *Server) inPool(addr netip.Addr) bool {
 	return slices.ContainsFunc(s.pools, func(pool *addressPool) bool { return pool.prefix.Contains(addr) })
 }
 
-func (s *Server) readFromTunnel(t *serverTunnel) error {
+func (s *Server) readFromTunnel(ctx context.Context, t *serverTunnel) error {
+	defer context.AfterFunc(ctx, func() { _ = t.conn.Close() })()
 	b := make([]byte, 1<<16)
 	for {
 		n, err := t.conn.Read(b)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err != nil {
 			if go_errors.Is(err, io.ErrShortBuffer) {
 				continue
@@ -526,14 +550,14 @@ func (s *Server) HandleConnection(conn net.Conn, dest net.Destination) {
 	source := net.DestinationFromAddr(remote)
 	addr, _ := netip.AddrFromSlice(source.Address.IP())
 	t := s.lookup(addr.Unmap())
-	if t == nil || !t.track(conn) {
+	ctx, cancel := context.WithCancel(s.ctx)
+	defer cancel()
+	if t == nil || !t.track(conn, cancel) {
 		errors.LogInfo(s.ctx, "MASQUE: no tunnel for ", source, " to ", dest)
 		return
 	}
 	defer t.untrack(conn)
 
-	ctx, cancel := context.WithCancel(s.ctx)
-	defer cancel()
 	ctx = c.ContextWithID(ctx, session.NewID())
 	inbound := session.Inbound{
 		Name:          "masque",
