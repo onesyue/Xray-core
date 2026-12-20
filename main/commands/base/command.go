@@ -90,7 +90,7 @@ func (c *Command) Runnable() bool {
 
 // Exit exits with code set with SetExitStatus()
 func Exit() {
-	os.Exit(exitStatus)
+	os.Exit(GetExitStatus())
 }
 
 // Fatalf logs error and exit with code 1
@@ -108,8 +108,8 @@ func Errorf(format string, args ...interface{}) {
 
 // ExitIfErrors exits if current status is not zero
 func ExitIfErrors() {
-	if exitStatus != 0 {
-		Exit()
+	if status := GetExitStatus(); status != 0 {
+		os.Exit(status)
 	}
 }
 
@@ -129,5 +129,7 @@ func SetExitStatus(n int) {
 
 // GetExitStatus get exit status code
 func GetExitStatus() int {
+	exitMu.Lock()
+	defer exitMu.Unlock()
 	return exitStatus
 }
