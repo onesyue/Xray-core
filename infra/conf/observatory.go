@@ -17,6 +17,12 @@ type ObservatoryConfig struct {
 }
 
 func (o *ObservatoryConfig) Build() (proto.Message, error) {
+	if o == nil {
+		return nil, errors.New("观测配置不能为空")
+	}
+	if o.ProbeInterval < 0 {
+		return nil, errors.New("探测间隔不能为负数")
+	}
 	return &observatory.Config{SubjectSelector: o.SubjectSelector, ProbeUrl: o.ProbeURL, ProbeInterval: int64(o.ProbeInterval), EnableConcurrency: o.EnableConcurrency}, nil
 }
 
@@ -30,9 +36,9 @@ func (b BurstObservatoryConfig) Build() (proto.Message, error) {
 	if b.HealthCheck == nil {
 		return nil, errors.New("BurstObservatory requires a valid pingConfig")
 	}
-	if result, err := b.HealthCheck.Build(); err == nil {
-		return &burst.Config{SubjectSelector: b.SubjectSelector, PingConfig: result.(*burst.HealthPingConfig)}, nil
-	} else {
+	result, err := b.HealthCheck.Build()
+	if err != nil {
 		return nil, err
 	}
+	return &burst.Config{SubjectSelector: b.SubjectSelector, PingConfig: result.(*burst.HealthPingConfig)}, nil
 }
