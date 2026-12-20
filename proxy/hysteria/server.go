@@ -28,6 +28,9 @@ type Server struct {
 }
 
 func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
+	if config == nil {
+		return nil, errors.New("missing hysteria config")
+	}
 	v := core.MustFromContext(ctx)
 	p := v.GetFeature(policy.ManagerType()).(policy.Manager)
 
@@ -38,9 +41,12 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 
 	validator := account.NewValidator()
 	for _, user := range config.Users {
+		if user == nil {
+			return nil, invalidUser(ctx)
+		}
 		u, err := user.ToMemoryUser()
-		if err != nil {
-			return nil, errors.New("failed to get hysteria user").Base(err)
+		if err != nil || userAccount(u) == nil {
+			return nil, invalidUser(ctx)
 		}
 
 		if err := validator.Add(u); err != nil {
@@ -59,7 +65,21 @@ func (s *Server) HysteriaInboundValidator() *account.Validator {
 	return s.validator
 }
 
+func userAccount(user *protocol.MemoryUser) *account.MemoryAccount {
+	if user == nil {
+		return nil
+	}
+	a, _ := user.Account.(*account.MemoryAccount)
+	if a == nil || a.Auth == "" {
+		return nil
+	}
+	return a
+}
+
 func (s *Server) AddUser(ctx context.Context, user *protocol.MemoryUser) error {
+	if userAccount(user) == nil {
+		return invalidUser(ctx)
+	}
 	return s.validator.Add(user)
 }
 
@@ -84,30 +104,51 @@ func (s *Server) Network() []net.Network {
 }
 
 func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || conn == nil {
+		return errors.New("missing hysteria inbound or connection")
+	}
 	inbound.Name = "hysteria"
 	inbound.CanSpliceCopy = 3
 	inbound.User = &protocol.MemoryUser{}
 
 	iConn := stat.TryUnwrapStatsConn(conn)
+	diag := diagnosticsFromContext(ctx)
 
 	if v, ok := iConn.(interface{ User() *protocol.MemoryUser }); ok {
 		user := v.User()
 		if user != nil {
+			a := userAccount(user)
+			if a == nil {
+				return invalidUser(ctx)
+			}
 			inbound.User = user
-			inbound.VlessRoute = user.Account.(*account.MemoryAccount).VR
+			inbound.VlessRoute = a.VR
 		}
 	}
 
+	// InterConn does not implement deadlines. Cancel pending handshakes by
+	// closing the stream, then leave the dispatched link to its owner.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	if _, ok := iConn.(*hysteria.InterConn); ok {
 		reader := &UDPReader{
 			reader: conn,
 			df:     &Defragger{},
+			diag:   diag,
 		}
 
 		b := buf.New()
 		b.Resize(0, buf.Size)
 		n, addr, err := reader.ReadFrom(b.Bytes())
+		stop()
+		if ctx.Err() != nil {
+			b.Release()
+			return ctx.Err()
+		}
 		if err != nil {
 			b.Release()
 			return err
@@ -120,6 +161,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 		writer := &UDPWriter{
 			writer: conn,
 			addr:   addr.NetAddr(),
+			diag:   diag,
 		}
 
 		return dispatcher.DispatchLink(ctx, *addr, &transport.Link{
@@ -129,9 +171,15 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 	} else {
 		sessionPolicy := s.policyManager.ForLevel(inbound.User.Level)
 
-		common.Must(conn.SetReadDeadline(time.Now().Add(sessionPolicy.Timeouts.Handshake)))
+		if err := conn.SetReadDeadline(time.Now().Add(sessionPolicy.Timeouts.Handshake)); err != nil {
+			return err
+		}
 		addr, err := ReadTCPRequest(conn)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
+			diag.frameError()
 			log.Record(&log.AccessMessage{
 				From:   conn.RemoteAddr(),
 				To:     "",
@@ -140,10 +188,13 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 			})
 			return errors.New("failed to create request from: ", conn.RemoteAddr()).Base(err)
 		}
-		common.Must(conn.SetReadDeadline(time.Time{}))
+		if err := conn.SetReadDeadline(time.Time{}); err != nil {
+			return err
+		}
 
-		dest, err := net.ParseDestination("tcp:" + addr)
+		dest, err := parseTarget(net.Network_TCP, addr)
 		if err != nil {
+			diag.frameError()
 			return err
 		}
 		ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
@@ -158,9 +209,14 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 		bufferedWriter := buf.NewBufferedWriter(buf.NewWriter(conn))
 		err = WriteTCPResponse(bufferedWriter, true, "")
 		if err != nil {
+			diag.frameError()
 			return errors.New("failed to write response").Base(err)
 		}
 		if err := bufferedWriter.SetBuffered(false); err != nil {
+			return err
+		}
+		stop()
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 

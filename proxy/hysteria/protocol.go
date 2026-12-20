@@ -2,15 +2,88 @@ package hysteria
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
+	"strings"
+	"sync/atomic"
 
 	"github.com/apernet/quic-go/quicvarint"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/hysteria"
 )
+
+// DiagnosticSnapshot contains only proxy-layer errors. AuthErrors counts
+// invalid user accounts here, not handshakes rejected by the transport.
+type DiagnosticSnapshot struct {
+	FrameErrors, AuthErrors uint64
+}
+
+type diagnosticKey struct{}
+type diagnosticCounters struct {
+	frames, auth atomic.Uint64
+}
+
+// WithDiagnostics enables counters for ctx and its descendants. The returned
+// function reads the counters without retaining frames or user information.
+func WithDiagnostics(ctx context.Context) (context.Context, func() DiagnosticSnapshot) {
+	d := new(diagnosticCounters)
+	return context.WithValue(ctx, diagnosticKey{}, d), func() DiagnosticSnapshot {
+		return DiagnosticSnapshot{FrameErrors: d.frames.Load(), AuthErrors: d.auth.Load()}
+	}
+}
+
+func diagnosticsFromContext(ctx context.Context) *diagnosticCounters {
+	d, _ := ctx.Value(diagnosticKey{}).(*diagnosticCounters)
+	return d
+}
+
+func (d *diagnosticCounters) frameError() {
+	if d != nil {
+		d.frames.Add(1)
+	}
+}
+
+func invalidUser(ctx context.Context) error {
+	if d := diagnosticsFromContext(ctx); d != nil {
+		d.auth.Add(1)
+	}
+	return errors.New("invalid hysteria user")
+}
+
+func validTarget(dest net.Destination) bool {
+	if (dest.Network != net.Network_TCP && dest.Network != net.Network_UDP) || dest.Port == 0 || dest.Address == nil {
+		return false
+	}
+	if dest.Address.Family().IsDomain() {
+		host := dest.Address.Domain()
+		return host != "" && !strings.ContainsAny(host, " \t\r\n\x00")
+	}
+	return true
+}
+
+func parseTarget(network net.Network, addr string) (net.Destination, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || strings.TrimSpace(host) == "" || strings.ContainsAny(host, " \t\r\n\x00") {
+		return net.Destination{}, errors.New("invalid hysteria destination")
+	}
+	p, err := net.PortFromString(port)
+	if err != nil || p == 0 {
+		return net.Destination{}, errors.New("invalid hysteria destination")
+	}
+	return net.Destination{Network: network, Address: net.ParseAddress(host), Port: p}, nil
+}
+
+func writeFrame(w io.Writer, frame []byte) error {
+	n, err := w.Write(frame)
+	if err == nil && n != len(frame) {
+		return io.ErrShortWrite
+	}
+	return err
+}
 
 const (
 	// Max length values are for preventing DoS attacks
@@ -62,6 +135,9 @@ func ReadTCPRequest(r io.Reader) (string, error) {
 }
 
 func WriteTCPRequest(w io.Writer, addr string) error {
+	if len(addr) == 0 || len(addr) > MaxAddressLength {
+		return errors.New("invalid address length")
+	}
 	padding := hysteria.TcpRequestPadding.String()
 	paddingLen := len(padding)
 	addrLen := len(addr)
@@ -72,8 +148,7 @@ func WriteTCPRequest(w io.Writer, addr string) error {
 	i += copy(buf[i:], addr)
 	i += varintPut(buf[i:], uint64(paddingLen))
 	copy(buf[i:], padding)
-	_, err := w.Write(buf)
-	return err
+	return writeFrame(w, buf)
 }
 
 // TCPResponse format:
@@ -87,6 +162,9 @@ func ReadTCPResponse(r io.Reader) (bool, string, error) {
 	var status [1]byte
 	if _, err := io.ReadFull(r, status[:]); err != nil {
 		return false, "", err
+	}
+	if status[0] > 1 {
+		return false, "", errors.New("invalid response status")
 	}
 	bReader := quicvarint.NewReader(r)
 	msgLen, err := quicvarint.Read(bReader)
@@ -122,6 +200,9 @@ func ReadTCPResponse(r io.Reader) (bool, string, error) {
 }
 
 func WriteTCPResponse(w io.Writer, ok bool, msg string) error {
+	if len(msg) > MaxMessageLength {
+		return errors.New("invalid message length")
+	}
 	padding := hysteria.TcpResponsePadding.String()
 	paddingLen := len(padding)
 	msgLen := len(msg)
@@ -137,8 +218,7 @@ func WriteTCPResponse(w io.Writer, ok bool, msg string) error {
 	i += copy(buf[1+i:], msg)
 	i += varintPut(buf[1+i:], uint64(paddingLen))
 	copy(buf[1+i:], padding)
-	_, err := w.Write(buf)
-	return err
+	return writeFrame(w, buf)
 }
 
 // UDPMessage format:
@@ -170,7 +250,7 @@ func (m *UDPMessage) Size() int {
 
 func (m *UDPMessage) Serialize(buf []byte) int {
 	// Make sure the buffer is big enough
-	if len(buf) < m.Size() {
+	if m == nil || m.FragID >= m.FragCount || len(m.Addr) == 0 || len(m.Addr) > MaxAddressLength || len(m.Data) == 0 || len(buf) < m.Size() {
 		return -1
 	}
 	// binary.BigEndian.PutUint32(buf, m.SessionID)
@@ -205,7 +285,7 @@ func ParseUDPMessage(msg []byte) (*UDPMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	if lAddr == 0 || lAddr > MaxMessageLength {
+	if lAddr == 0 || lAddr > MaxAddressLength {
 		return nil, errors.New("invalid address length")
 	}
 	bs := buf.Bytes()
@@ -252,6 +332,9 @@ func varintPut(b []byte, i uint64) int {
 }
 
 func FragUDPMessage(m *UDPMessage, maxSize int) []UDPMessage {
+	if m == nil || maxSize <= 0 {
+		return nil
+	}
 	if m.Size() <= maxSize {
 		return []UDPMessage{*m}
 	}
@@ -289,10 +372,16 @@ func FragUDPMessage(m *UDPMessage, maxSize int) []UDPMessage {
 // If another packet arrives before a packet has received all fragments
 // in their entirety, any previous state is discarded.
 type Defragger struct {
-	pktID uint16
-	frags []*UDPMessage
-	count uint8
-	size  int // data size
+	pktID     uint16
+	sessionID uint32
+	addr      string
+	frags     []*UDPMessage
+	count     uint8
+	size      int // data size
+}
+
+func (d *Defragger) matches(m *UDPMessage) bool {
+	return m.PacketID == d.pktID && int(m.FragCount) == len(d.frags) && m.SessionID == d.sessionID && m.Addr == d.addr
 }
 
 func (d *Defragger) Feed(m *UDPMessage) *UDPMessage {
@@ -302,9 +391,11 @@ func (d *Defragger) Feed(m *UDPMessage) *UDPMessage {
 	if m.FragCount == 1 {
 		return m
 	}
-	if m.PacketID != d.pktID || m.FragCount != uint8(len(d.frags)) {
+	if !d.matches(m) {
 		// new message, clear previous state
 		d.pktID = m.PacketID
+		d.sessionID = m.SessionID
+		d.addr = m.Addr
 		d.frags = make([]*UDPMessage, m.FragCount)
 		d.frags[m.FragID] = m
 		d.count = 1
@@ -323,6 +414,7 @@ func (d *Defragger) Feed(m *UDPMessage) *UDPMessage {
 			m.Data = data
 			m.FragID = 0
 			m.FragCount = 1
+			*d = Defragger{}
 			return m
 		}
 	}

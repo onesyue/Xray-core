@@ -14,7 +14,14 @@ func TestInvalidUDPFragments(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			msg := &UDPMessage{FragID: test.id, FragCount: test.count, Addr: "example.org:53", Data: []byte{1}}
 			packet := make([]byte, msg.Size())
-			msg.Serialize(packet)
+			if msg.Serialize(packet) != -1 {
+				t.Fatal("serializer accepted invalid fragment")
+			}
+			// Exercise the parser with an otherwise valid wire packet.
+			valid := *msg
+			valid.FragID, valid.FragCount = 0, 1
+			valid.Serialize(packet)
+			packet[6], packet[7] = test.id, test.count
 			if _, err := ParseUDPMessage(packet); err == nil {
 				t.Error("parser accepted invalid fragment")
 			}
