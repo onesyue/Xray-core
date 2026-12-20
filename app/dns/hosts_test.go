@@ -125,3 +125,38 @@ func TestStaticHosts(t *testing.T) {
 		}
 	}
 }
+
+func TestStaticHostsMalformed(t *testing.T) {
+	rule := &geodata.DomainRule{Value: &geodata.DomainRule_Custom{Custom: &geodata.Domain{Type: geodata.Domain_Full, Value: "host.test"}}}
+	for name, mapping := range map[string]*Config_HostMapping{
+		"nil mapping":        nil,
+		"nil rule":           {},
+		"missing rule value": {Domain: &geodata.DomainRule{}},
+		"nil custom":         {Domain: &geodata.DomainRule{Value: &geodata.DomainRule_Custom{}}},
+		"nil geosite":        {Domain: &geodata.DomainRule{Value: &geodata.DomainRule_Geosite{}}},
+		"typed nil":          {Domain: &geodata.DomainRule{Value: (*geodata.DomainRule_Custom)(nil)}},
+		"negative code":      {Domain: rule, ProxiedDomain: "#-1"},
+		"overflow code":      {Domain: rule, ProxiedDomain: "#65536"},
+		"empty code":         {Domain: rule, ProxiedDomain: "#"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := NewStaticHosts([]*Config_HostMapping{mapping}); err == nil {
+				t.Fatal("accepted malformed host mapping")
+			}
+		})
+	}
+}
+
+func TestStaticHostsMixedAddresses(t *testing.T) {
+	hosts, err := NewStaticHosts([]*Config_HostMapping{{
+		Domain: &geodata.DomainRule{Value: &geodata.DomainRule_Custom{Custom: &geodata.Domain{Type: geodata.Domain_Full, Value: "host.test"}}},
+		Ip:     [][]byte{nil, {1, 2}, {192, 0, 2, 1}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := hosts.Lookup("HOST.TEST", dns.IPOption{IPv4Enable: true})
+	if err != nil || len(got) != 1 || got[0].IP().String() != "192.0.2.1" {
+		t.Fatalf("mixed addresses: %v, %v", got, err)
+	}
+}

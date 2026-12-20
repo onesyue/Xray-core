@@ -28,7 +28,7 @@ type CacheController struct {
 	name            string
 	disableCache    bool
 	serveStale      bool
-	serveExpiredTTL int32
+	serveExpiredTTL int64
 
 	ips      map[string]*record
 	dirtyips map[string]*record
@@ -40,12 +40,33 @@ type CacheController struct {
 	requestGroup  singleflight.Group
 }
 
+// CacheStats describes map occupancy without exposing names or addresses.
+// During migration the two maps can contain the same keys. Do not sum them.
+type CacheStats struct {
+	Entries          int
+	MigrationEntries int
+	HighWatermark    int
+	Disabled         bool
+}
+
+// Stats takes a constant-time snapshot without scanning records or starting cleanup.
+func (c *CacheController) Stats() CacheStats {
+	c.RLock()
+	defer c.RUnlock()
+	return CacheStats{
+		Entries:          len(c.ips),
+		MigrationEntries: len(c.dirtyips),
+		HighWatermark:    max(c.highWatermark, len(c.ips)),
+		Disabled:         c.disableCache,
+	}
+}
+
 func NewCacheController(name string, disableCache bool, serveStale bool, serveExpiredTTL uint32) *CacheController {
 	c := &CacheController{
 		name:            name,
 		disableCache:    disableCache,
 		serveStale:      serveStale,
-		serveExpiredTTL: -int32(serveExpiredTTL),
+		serveExpiredTTL: -int64(serveExpiredTTL),
 		ips:             make(map[string]*record),
 		pub:             pubsub.NewService(),
 	}
@@ -56,6 +77,8 @@ func NewCacheController(name string, disableCache bool, serveStale bool, serveEx
 	}
 	return c
 }
+
+var errCacheEmpty = errors.New("nothing to do. stopping...")
 
 // CacheCleanup clears expired items from cache
 func (c *CacheController) CacheCleanup() error {
@@ -74,13 +97,12 @@ func (c *CacheController) collectExpiredKeys() ([]string, error) {
 	c.RLock()
 	defer c.RUnlock()
 
-	if len(c.ips) == 0 {
-		return nil, errors.New("nothing to do. stopping...")
-	}
-
-	// skip collection if a migration is in progress
+	// The destination can be empty while the old map is still in use.
 	if c.dirtyips != nil {
 		return nil, nil
+	}
+	if len(c.ips) == 0 {
+		return nil, errCacheEmpty
 	}
 
 	now := time.Now()
@@ -124,14 +146,19 @@ func (c *CacheController) writeAndShrink(expiredKeys []string) {
 		if rec == nil {
 			continue
 		}
-		if rec.A != nil && rec.A.Expire.Before(now) {
-			rec.A = nil
+		// Readers retain rec after releasing RLock. Publish a replacement
+		// when just one family expires, and leave the old record intact.
+		next := *rec
+		if next.A != nil && next.A.Expire.Before(now) {
+			next.A = nil
 		}
-		if rec.AAAA != nil && rec.AAAA.Expire.Before(now) {
-			rec.AAAA = nil
+		if next.AAAA != nil && next.AAAA.Expire.Before(now) {
+			next.AAAA = nil
 		}
-		if rec.A == nil && rec.AAAA == nil {
+		if next.A == nil && next.AAAA == nil {
 			delete(c.ips, domain)
+		} else if next != *rec {
+			c.ips[domain] = &next
 		}
 	}
 
@@ -223,76 +250,58 @@ func (c *CacheController) flush(batch []migrationEntry) {
 	defer c.Unlock()
 
 	for _, dirty := range batch {
-		if cur := c.ips[dirty.key]; cur != nil {
-			merge := &record{}
-			if cur.A == nil {
-				merge.A = dirty.value.A
-			} else {
-				merge.A = cur.A
-			}
-			if cur.AAAA == nil {
-				merge.AAAA = dirty.value.AAAA
-			} else {
-				merge.AAAA = cur.AAAA
-			}
-			c.ips[dirty.key] = merge
-		} else {
+		// Updates already carry both families forward from the source.
+		if c.ips[dirty.key] == nil {
 			c.ips[dirty.key] = dirty.value
 		}
 	}
 }
 
 func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
+	c.updateRecordContext(context.Background(), req, rep)
+}
+
+func (c *CacheController) updateRecordContext(ctx context.Context, req *dnsRequest, rep *IPRecord) {
 	rtt := time.Since(req.start)
 
+	var pubRecord *IPRecord
+	var pubSuffix string
+	var lockWait time.Duration
+	if c.disableCache {
+		if ctx.Err() != nil {
+			return
+		}
+	} else {
+		c.Lock()
+		// The request could have expired while waiting behind cleanup.
+		if ctx.Err() != nil {
+			c.Unlock()
+			return
+		}
+		lockWait = time.Since(req.start) - rtt
+		next := record{}
+		if old := c.lookupLocked(req.domain); old != nil {
+			next = *old
+		}
+		switch req.reqType {
+		case dnsmessage.TypeA:
+			next.A = rep
+			pubRecord, pubSuffix = next.AAAA, "6"
+		case dnsmessage.TypeAAAA:
+			next.AAAA = rep
+			pubRecord, pubSuffix = next.A, "4"
+		}
+		c.ips[req.domain] = &next
+		c.Unlock()
+	}
+
+	// A subscriber may immediately perform another lookup.
 	switch req.reqType {
 	case dnsmessage.TypeA:
 		c.pub.Publish(req.domain+"4", rep)
 	case dnsmessage.TypeAAAA:
 		c.pub.Publish(req.domain+"6", rep)
 	}
-
-	if c.disableCache {
-		errors.LogInfo(context.Background(), c.name, " got answer: ", req.domain, " ", req.reqType, " -> ", rep.IP, ", rtt: ", rtt)
-		return
-	}
-
-	c.Lock()
-	lockWait := time.Since(req.start) - rtt
-
-	newRec := &record{}
-	oldRec := c.ips[req.domain]
-	var dirtyRec *record
-	if c.dirtyips != nil {
-		dirtyRec = c.dirtyips[req.domain]
-	}
-
-	var pubRecord *IPRecord
-	var pubSuffix string
-
-	switch req.reqType {
-	case dnsmessage.TypeA:
-		newRec.A = rep
-		if oldRec != nil && oldRec.AAAA != nil {
-			newRec.AAAA = oldRec.AAAA
-			pubRecord = oldRec.AAAA
-		} else if dirtyRec != nil && dirtyRec.AAAA != nil {
-			pubRecord = dirtyRec.AAAA
-		}
-		pubSuffix = "6"
-	case dnsmessage.TypeAAAA:
-		newRec.AAAA = rep
-		if oldRec != nil && oldRec.A != nil {
-			newRec.A = oldRec.A
-			pubRecord = oldRec.A
-		} else if dirtyRec != nil && dirtyRec.A != nil {
-			pubRecord = dirtyRec.A
-		}
-		pubSuffix = "4"
-	}
-
-	c.ips[req.domain] = newRec
-	c.Unlock()
 
 	if pubRecord != nil {
 		_, ttl, err := pubRecord.getIPs()
@@ -303,8 +312,11 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 
 	errors.LogInfo(context.Background(), c.name, " got answer: ", req.domain, " ", req.reqType, " -> ", rep.IP, ", rtt: ", rtt, ", lock: ", lockWait)
 
-	if !c.serveStale || c.serveExpiredTTL != 0 {
-		common.Must(c.cacheCleanup.Start())
+	if !c.disableCache && (!c.serveStale || c.serveExpiredTTL != 0) {
+		// Concurrent cleanup can evict the last entry before Start runs.
+		if err := c.cacheCleanup.Start(); err != errCacheEmpty {
+			common.Must(err)
+		}
 	}
 }
 
@@ -312,11 +324,14 @@ func (c *CacheController) findRecords(domain string) *record {
 	c.RLock()
 	defer c.RUnlock()
 
-	rec := c.ips[domain]
-	if rec == nil && c.dirtyips != nil {
-		rec = c.dirtyips[domain]
+	return c.lookupLocked(domain)
+}
+
+func (c *CacheController) lookupLocked(domain string) *record {
+	if rec := c.ips[domain]; rec != nil {
+		return rec
 	}
-	return rec
+	return c.dirtyips[domain]
 }
 
 func (c *CacheController) registerSubscribers(domain string, option dns_feature.IPOption) (sub4 *pubsub.Subscriber, sub6 *pubsub.Subscriber) {

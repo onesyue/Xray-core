@@ -22,12 +22,25 @@ func NewStaticHosts(hosts []*Config_HostMapping) (*StaticHosts, error) {
 	reps := make([][]net.Address, 0, len(hosts))
 	rules := make([]*geodata.DomainRule, 0, len(hosts))
 
-	for _, mapping := range hosts {
+	for i, mapping := range hosts {
+		// Validate the oneof and its payload before the matcher builds its key.
+		switch rule := mapping.GetDomain().GetValue().(type) {
+		case *geodata.DomainRule_Custom:
+			if rule == nil || rule.Custom == nil {
+				return nil, errors.New("missing static host domain at index ", i)
+			}
+		case *geodata.DomainRule_Geosite:
+			if rule == nil || rule.Geosite == nil {
+				return nil, errors.New("missing static host geosite at index ", i)
+			}
+		default:
+			return nil, errors.New("missing static host rule at index ", i)
+		}
 		rep := make([]net.Address, 0, len(mapping.Ip))
 		switch {
 		case len(mapping.ProxiedDomain) > 0:
 			if mapping.ProxiedDomain[0] == '#' {
-				rcode, err := strconv.Atoi(mapping.ProxiedDomain[1:])
+				rcode, err := strconv.ParseUint(mapping.ProxiedDomain[1:], 10, 16)
 				if err != nil {
 					return nil, err
 				}

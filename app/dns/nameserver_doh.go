@@ -11,13 +11,11 @@ import (
 	"time"
 
 	utls "github.com/refraction-networking/utls"
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/crypto"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
-	"github.com/xtls/xray-core/common/protocol/dns"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
 	dns_feature "github.com/xtls/xray-core/features/dns"
@@ -34,6 +32,13 @@ type DoHNameServer struct {
 	httpClient      *http.Client
 	dohURL          string
 	clientIP        net.IP
+}
+
+type cancelDNSLink context.CancelFunc
+
+func (cancel cancelDNSLink) Close() error {
+	cancel()
+	return nil
 }
 
 // NewDoHNameServer creates DOH/DOHL client object for remote/local resolving.
@@ -65,26 +70,20 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
 						dnsCtx = session.ContextWithMitmAlpn11(dnsCtx, false) // for insurance
 						dnsCtx = session.ContextWithMitmServerName(dnsCtx, url.Hostname())
 					}
+					// Follow the dial deadline until dispatch returns. A successful
+					// HTTP/2 connection can serve later, unrelated requests.
+					dnsCtx, cancel := context.WithCancel(dnsCtx)
+					stop := context.AfterFunc(ctx, cancel)
 					link, err := dispatcher.Dispatch(dnsCtx, dest)
-					select {
-					case <-ctx.Done():
-						return nil, ctx.Err()
-					default:
-					}
+					stop()
 					if err != nil {
+						cancel()
 						return nil, err
-					}
-					cc := common.ChainedClosable{}
-					if cw, ok := link.Writer.(common.Closable); ok {
-						cc = append(cc, cw)
-					}
-					if cr, ok := link.Reader.(common.Closable); ok {
-						cc = append(cc, cr)
 					}
 					conn = cnc.NewConnection(
 						cnc.ConnectionInputMulti(link.Writer),
 						cnc.ConnectionOutputMulti(link.Reader),
-						cnc.ConnectionOnClose(cc),
+						cnc.ConnectionOnClose(cancelDNSLink(cancel)),
 					)
 				} else {
 					log.Record(&log.AccessMessage{
@@ -98,11 +97,17 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
 						return nil, err
 					}
 				}
+				if err := ctx.Err(); err != nil {
+					conn.Close()
+					return nil, err
+				}
 				if !h2c {
-					conn = utls.UClient(conn, &utls.Config{ServerName: url.Hostname()}, utls.HelloChrome_Auto)
-					if err := conn.(*utls.UConn).HandshakeContext(ctx); err != nil {
+					client := utls.UClient(conn, &utls.Config{ServerName: url.Hostname()}, utls.HelloChrome_Auto)
+					if err := client.HandshakeContext(ctx); err != nil {
+						conn.Close()
 						return nil, err
 					}
+					return client, nil
 				}
 				return conn, nil
 			},
@@ -132,6 +137,9 @@ func (s *DoHNameServer) getCacheController() *CacheController {
 
 // sendQuery implements CachedNameserver.
 func (s *DoHNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- error, fqdn string, option dns_feature.IPOption) {
+	if ctx.Err() != nil {
+		return
+	}
 	errors.LogInfo(ctx, s.Name(), " querying: ", fqdn)
 
 	if s.Name()+"." == "DOH//"+fqdn {
@@ -164,37 +172,15 @@ func (s *DoHNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
 		return
 	}
 
-	var deadline time.Time
-	if d, ok := ctx.Deadline(); ok {
-		deadline = d
-	} else {
-		deadline = time.Now().Add(time.Second * 5)
-	}
-
 	for _, req := range reqs {
 		go func(r *dnsRequest) {
-			// generate new context for each req, using same context
-			// may cause reqs all aborted if any one encounter an error
-			dnsCtx := ctx
-
-			// reserve internal dns server requested Inbound
-			if inbound := session.InboundFromContext(ctx); inbound != nil {
-				dnsCtx = session.ContextWithInbound(dnsCtx, inbound)
-			}
-
-			dnsCtx = session.ContextWithContent(dnsCtx, &session.Content{
+			dnsCtx := session.ContextWithContent(ctx, &session.Content{
 				Protocol:       "https",
 				SkipDNSResolve: true,
 			})
 
-			// forced to use mux for DOH
-			// dnsCtx = session.ContextWithMuxPreferred(dnsCtx, true)
-
-			var cancel context.CancelFunc
-			dnsCtx, cancel = context.WithDeadline(dnsCtx, deadline)
-			defer cancel()
-
-			b, err := dns.PackMessage(r.msg)
+			// The HTTP transport can retain the body after RoundTrip returns.
+			b, err := r.msg.Pack()
 			if err != nil {
 				errors.LogErrorInner(ctx, err, "failed to pack dns query for ", fqdn)
 				if noResponseErrCh != nil {
@@ -202,7 +188,7 @@ func (s *DoHNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
 				}
 				return
 			}
-			resp, err := s.dohHTTPSContext(dnsCtx, b.Bytes())
+			resp, err := s.dohHTTPSContext(dnsCtx, b)
 			if err != nil {
 				errors.LogErrorInner(ctx, err, "failed to retrieve response for ", fqdn)
 				if noResponseErrCh != nil {
@@ -218,14 +204,14 @@ func (s *DoHNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
 				}
 				return
 			}
-			s.cacheController.updateRecord(r, rec)
+			s.cacheController.updateRecordContext(ctx, r, rec)
 		}(req)
 	}
 }
 
 func (s *DoHNameServer) dohHTTPSContext(ctx context.Context, b []byte) ([]byte, error) {
 	body := bytes.NewBuffer(b)
-	req, err := http.NewRequest("POST", s.dohURL, body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.dohURL, body)
 	if err != nil {
 		return nil, err
 	}
@@ -235,23 +221,34 @@ func (s *DoHNameServer) dohHTTPSContext(ctx context.Context, b []byte) ([]byte, 
 	utils.TryDefaultHeadersWith(req.Header, "fetch")
 	req.Header.Set("X-Padding", utils.H2Base62Pad(crypto.RandBetween(100, 1000)))
 
-	hc := s.httpClient
-
-	resp, err := hc.Do(req.WithContext(ctx))
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
 
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		io.Copy(io.Discard, resp.Body) // flush resp.Body so that the conn is reusable
 		return nil, fmt.Errorf("DOH server returned code %d", resp.StatusCode)
 	}
 
-	return io.ReadAll(resp.Body)
+	const maxDNSMessage = 65535
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, maxDNSMessage+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(payload) > maxDNSMessage {
+		return nil, errors.New("oversized DoH response")
+	}
+	return payload, ctx.Err()
 }
 
 // QueryIP implements Server.
 func (s *DoHNameServer) QueryIP(ctx context.Context, domain string, option dns_feature.IPOption) ([]net.IP, uint32, error) {
+	// Bound the entire wait, including shared requests and subscriptions.
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
 	return queryIP(ctx, s, domain, option)
 }

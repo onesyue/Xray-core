@@ -2,6 +2,7 @@ package fakedns
 
 import (
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -203,4 +204,138 @@ func TestFakeDNSMulti(t *testing.T) {
 			assert.True(t, address[1].Family().IsIPv6())
 		})
 	})
+}
+
+func TestFakeDNSInvalidPool(t *testing.T) {
+	for name, cfg := range map[string]*FakeDnsPool{
+		"bad prefix":  {IpPool: "192.0.2.0/40", LruSize: 1},
+		"negative":    {IpPool: "192.0.2.0/24", LruSize: -1},
+		"zero":        {IpPool: "192.0.2.0/24"},
+		"full":        {IpPool: "192.0.2.0/30", LruSize: 4},
+		"single IPv4": {IpPool: "192.0.2.1/32", LruSize: 1},
+		"single IPv6": {IpPool: "2001:db8::/128", LruSize: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, err := NewFakeDNSHolderConfigOnly(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := h.Start(); err == nil {
+				t.Fatal("invalid pool started")
+			}
+			if h.IsIPInIPPool(net.LocalHostIP) || h.GetDomainFromFakeDNS(nil) != "" || len(h.GetFakeIPForDomain("test")) != 0 {
+				t.Fatal("failed start left a usable pool")
+			}
+		})
+	}
+}
+
+func TestFakeDNSPoolWrap(t *testing.T) {
+	for _, cidr := range []string{"0.0.0.1/30", "::/126", "255.255.255.252/30", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffc/126"} {
+		t.Run(cidr, func(t *testing.T) {
+			h, err := NewFakeDNSHolderConfigOnly(&FakeDnsPool{IpPool: cidr, LruSize: 3})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := h.Start(); err != nil {
+				t.Fatal(err)
+			}
+			_, pool, err := net.ParseCIDR(cidr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range 32 {
+				domain := strconv.Itoa(i) + ".test"
+				got := h.GetFakeIPForDomain(domain)
+				if len(got) != 1 || got[0] == nil || !pool.Contains(got[0].IP()) || len(got[0].IP()) != len(pool.IP) {
+					t.Fatalf("invalid allocation %v", got)
+				}
+				if h.GetDomainFromFakeDNS(got[0]) != domain {
+					t.Fatalf("failed reverse lookup for %v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestFakeDNSMissingPools(t *testing.T) {
+	for name, cfg := range map[string]*FakeDnsPoolMulti{
+		"nil config": nil,
+		"empty":      {},
+		"nil pool":   {Pools: []*FakeDnsPool{nil}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := NewFakeDNSHolderMulti(cfg); err == nil {
+				t.Fatal("missing pool accepted")
+			}
+		})
+	}
+}
+
+func TestFakeDNSStats(t *testing.T) {
+	multi, err := NewFakeDNSHolderMulti(&FakeDnsPoolMulti{Pools: []*FakeDnsPool{{IpPool: "::/126", LruSize: 2}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range []int{-1, 1} {
+		if _, ok := multi.PoolStats(i); ok {
+			t.Fatalf("pool index %d exists", i)
+		}
+	}
+	if got, ok := multi.PoolStats(0); !ok || got != (PoolStats{}) {
+		t.Fatalf("before start: %+v, %v", got, ok)
+	}
+	if err := multi.Start(); err != nil {
+		t.Fatal(err)
+	}
+	first := multi.GetFakeIPForDomain("one.test")[0]
+	multi.GetFakeIPForDomain("one.test")
+	before, _ := multi.PoolStats(0)
+	multi.GetFakeIPForDomain("two.test")
+	multi.GetFakeIPForDomain("three.test")
+	if multi.GetDomainFromFakeDNS(first) != "" {
+		t.Fatal("oldest address was not evicted")
+	}
+	after, _ := multi.PoolStats(0)
+	if before != (PoolStats{Entries: 1, Capacity: 2, IPv6: true}) || after != (PoolStats{Entries: 2, Capacity: 2, IPv6: true}) {
+		t.Fatalf("unexpected snapshots: %+v, %+v", before, after)
+	}
+}
+
+func TestFakeDNSConcurrentStartAndLookup(t *testing.T) {
+	h, err := NewFakeDNSHolderConfigOnly(&FakeDnsPool{IpPool: "192.0.2.0/29", LruSize: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 32 {
+			if err := h.Start(); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	})
+	for i := range 4 {
+		wg.Go(func() {
+			for j := range 64 {
+				domain := strconv.Itoa(i*64+j) + ".test"
+				ips := h.GetFakeIPForDomain3(domain, true, false)
+				if len(ips) != 1 || !h.IsIPInIPPool(ips[0]) {
+					t.Errorf("invalid allocation %v", ips)
+					return
+				}
+				// The allocation may have been evicted or replaced already.
+				h.GetDomainFromFakeDNS(ips[0])
+				if got := h.Stats(); got.Capacity != 3 || got.Entries > got.Capacity || got.IPv6 {
+					t.Errorf("invalid statistics %+v", got)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
