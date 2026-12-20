@@ -2,6 +2,7 @@ package bytespool
 
 import (
 	"math"
+	"sync"
 	"testing"
 )
 
@@ -60,4 +61,33 @@ func TestAllocationBoundaries(t *testing.T) {
 			Free(b[:0])
 		})
 	}
+}
+
+func TestConcurrentAllocFree(t *testing.T) {
+	requests := []struct {
+		size int32
+		want int
+	}{
+		{2047, 2048}, {2048, 2048}, {2049, 8192},
+		{8191, 8192}, {8192, 8192}, {8193, 32768},
+		{32767, 32768}, {32768, 32768}, {32769, 131072},
+		{131071, 131072}, {131072, 131072}, {131073, 131073},
+	}
+	var wg sync.WaitGroup
+	for worker := range 8 {
+		wg.Go(func() {
+			for range 16 {
+				for _, r := range requests {
+					b := Alloc(r.size)
+					if len(b) != r.want || cap(b) != r.want {
+						t.Errorf("Alloc(%d) len/cap = %d/%d, want %d", r.size, len(b), cap(b), r.want)
+						return
+					}
+					b[0], b[len(b)-1] = byte(worker), byte(worker)
+					Free(b[:0])
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
