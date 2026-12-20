@@ -109,3 +109,41 @@ func checkOutdated(t *testing.T) {
 		t.Errorf("expected: %v, actual: %v", expected, actual)
 	}
 }
+
+func TestHealthPingResultCacheBoundaries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Even a large configured window should only allocate for actual samples.
+		sparse := burst.NewHealthPingResult(math.MaxInt, time.Hour)
+		sparse.Put(2)
+		if got := sparse.GetWithCache(); got.All != 1 || got.Average != 2 {
+			t.Fatalf("sparse window = %+v", got)
+		}
+
+		r := burst.NewHealthPingResult(2, 10*time.Second)
+		r.Put(1)
+		r.Put(math.MaxInt64)
+		time.Sleep(time.Second)
+		r.Put(3)
+		got := r.GetWithCache()
+		if got.All != 2 || got.Fail != 1 || got.Average != 3 {
+			t.Fatalf("wrapped window = %+v", got)
+		}
+		got.All = 99
+		time.Sleep(9 * time.Second)
+		if got := r.GetWithCache(); got.All != 2 || got.Fail != 1 {
+			t.Fatalf("cache changed at the inclusive validity boundary = %+v", got)
+		}
+		time.Sleep(time.Nanosecond)
+		if got := r.GetWithCache(); got.All != 1 || got.Fail != 0 || got.Average != 3 {
+			t.Fatalf("expired failure in wrapped cache = %+v", got)
+		}
+		time.Sleep(time.Second)
+		if got := r.GetWithCache(); *got != (burst.HealthPingStats{}) {
+			t.Fatalf("expired window = %+v", got)
+		}
+		r.Put(5)
+		if got := r.GetWithCache(); got.All != 1 || got.Average != 5 {
+			t.Fatalf("reused window = %+v", got)
+		}
+	})
+}
