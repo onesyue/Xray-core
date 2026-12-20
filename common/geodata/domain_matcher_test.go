@@ -146,3 +146,25 @@ func TestDomainMatcher_MatchResultsCanBeSortedConcurrently(t *testing.T) {
 		})
 	}
 }
+
+func TestDomainMatcherCachePreservesRuleBoundaries(t *testing.T) {
+	t.Setenv("xray.location.asset", writeAssetFixtures(t)[0].dir)
+	factory := &MphDomainMatcherFactory{shared: utils.NewWeakCacheMap[string, strmatcher.MphValueMatcher]()}
+	build := func(patterns ...string) DomainMatcher {
+		t.Helper()
+		rules, err := ParseDomainRules(append(patterns, "geosite:shared"), Domain_Substr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := factory.BuildMatcher(rules)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	separate := build("regexp:^first$", "full:second.test")
+	combined := build("regexp:^first$,Full:second.test")
+	if !separate.MatchAny("second.test") || combined.MatchAny("second.test") {
+		t.Fatal("one pattern containing a separator reused the matcher for two rules")
+	}
+}

@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"maps"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -40,6 +41,9 @@ type Route struct {
 
 // Init initializes the Router.
 func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm outbound.Manager, dispatcher routing.Dispatcher) error {
+	if config == nil {
+		return errors.New("missing routing config")
+	}
 	r.domainStrategy = config.DomainStrategy
 	r.dns = d
 	r.ctx = ctx
@@ -93,6 +97,9 @@ func (r *Router) AddRule(config *serial.TypedMessage, shouldAppend bool) error {
 }
 
 func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
+	if config == nil {
+		return errors.New("missing routing config")
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -111,7 +118,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 	}
 
 	for _, rule := range config.BalancingRule {
-		if _, found := newBalancers[rule.Tag]; found {
+		if _, found := newBalancers[rule.GetTag()]; found {
 			return errors.New("duplicate balancer tag")
 		}
 		balancer, err := rule.Build(r.ohm, r.dispatcher)
@@ -123,6 +130,10 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 	}
 
 	for _, rule := range config.Rule {
+		if rule == nil || isNilMatcher(rule.TargetTag) ||
+			(strings.TrimSpace(rule.GetTag()) == "" && strings.TrimSpace(rule.GetBalancingTag()) == "") {
+			return errors.New("missing routing rule target")
+		}
 		cond, err := rule.BuildCondition()
 		if err != nil {
 			return err

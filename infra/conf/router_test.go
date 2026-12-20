@@ -344,6 +344,19 @@ func TestRouterInvalidRules(t *testing.T) {
 		{"空白目标", `{"outboundTag":"  ","port":443}`},
 		{"缺少条件", `{"outboundTag":"direct"}`},
 		{"空条件", `{"balancerTag":"b","domain":[],"network":[],"port":""}`},
+		{"域名为 null", `{"outboundTag":"direct","domain":null,"port":443}`},
+		{"别名为 null", `{"outboundTag":"direct","domains":null,"network":"tcp"}`},
+		{"混合未知网络", `{"outboundTag":"direct","domain":"ok.test","network":"tcp,invalid"}`},
+		{"空别名覆盖", `{"outboundTag":"direct","domain":["full:ok.test"],"domains":[],"port":443}`},
+		{"别名覆盖无效规则", `{"outboundTag":"direct","domain":"regexp:[","domains":"ok.test"}`},
+		{"空域名项", `{"outboundTag":"direct","domains":["ok.test",null]}`},
+		{"空白域名项", `{"outboundTag":"direct","domain":["  "],"network":"tcp"}`},
+		{"尾随逗号", `{"outboundTag":"direct","domain":"ok.test,"}`},
+		{"空关键词", `{"outboundTag":"direct","domain":"keyword:"}`},
+		{"空后缀", `{"outboundTag":"direct","domains":"domain: "}`},
+		{"空完整域名", `{"outboundTag":"direct","domain":"full:"}`},
+		{"空正则", `{"outboundTag":"direct","domain":"regexp:"}`},
+		{"无效域名正则", `{"outboundTag":"direct","domain":"regexp:["}`},
 		{"空协议", `{"outboundTag":"direct","protocol":""}`},
 		{"未知网络", `{"outboundTag":"direct","network":"invalid"}`},
 		{"空入站项", `{"outboundTag":"direct","inboundTag":[null]}`},
@@ -366,7 +379,7 @@ func TestRouterInvalidRules(t *testing.T) {
 func TestRouterRuleAliases(t *testing.T) {
 	c := RouterConfig{RuleList: []json.RawMessage{
 		json.RawMessage(`{"balancerTag":"b","source":"127.0.0.1"}`),
-		json.RawMessage(`{"outboundTag":"direct","domains":"example.com"}`),
+		json.RawMessage(`{"outboundTag":"direct","domain":"old.test","domains":"example.com"}`),
 		json.RawMessage(`{"outboundTag":"direct","port":65535,"attrs":{"path":"^/"}}`),
 	}}
 	got, err := c.Build()
@@ -374,7 +387,8 @@ func TestRouterRuleAliases(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(got.Rule) != 3 || len(got.Rule[0].SourceIp) != 1 || got.Rule[0].GetBalancingTag() != "b" ||
-		len(got.Rule[1].Domain) != 1 || got.Rule[2].PortList.Range[0].To != 65535 {
+		len(got.Rule[1].Domain) != 1 || got.Rule[1].Domain[0].GetCustom().GetValue() != "example.com" ||
+		got.Rule[2].PortList.Range[0].To != 65535 {
 		t.Fatal("规则别名、负载均衡目标或端口上界未正确保留")
 	}
 }

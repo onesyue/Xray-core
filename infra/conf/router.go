@@ -253,10 +253,29 @@ type WebhookRuleConfig struct {
 	Headers       map[string]string `json:"headers"`
 }
 
+// A value field distinguishes an omitted condition from explicit null. Both
+// null and an empty list would otherwise silently drop the domain constraint.
+type routingDomainList StringList
+
+func (l *routingDomainList) UnmarshalJSON(data []byte) error {
+	if err := (*StringList)(l).UnmarshalJSON(data); err != nil {
+		return err
+	}
+	if len(*l) == 0 {
+		return errors.New("路由规则的域名列表不能为空")
+	}
+	for _, pattern := range *l {
+		if strings.TrimSpace(pattern) == "" {
+			return errors.New("路由规则的域名不能为空")
+		}
+	}
+	return nil
+}
+
 type fieldRule struct {
 	RouterRule
-	Domain     *StringList        `json:"domain"`
-	Domains    *StringList        `json:"domains"`
+	Domain     routingDomainList  `json:"domain"`
+	Domains    routingDomainList  `json:"domains"`
 	IP         *StringList        `json:"ip"`
 	Port       *PortList          `json:"port"`
 	Network    *NetworkList       `json:"network"`
@@ -277,7 +296,7 @@ type fieldRule struct {
 
 // 检查匹配条件时遵循构建时的别名优先级，避免加载地理数据文件。
 func (r *fieldRule) validateConditions() error {
-	hasCondition := false
+	hasCondition := len(r.Domain) > 0 || len(r.Domains) > 0
 	for _, pattern := range r.Attributes {
 		if _, err := regexp.Compile(pattern); err != nil {
 			return errors.New("路由规则的属性正则表达式无效")
@@ -297,19 +316,16 @@ func (r *fieldRule) validateConditions() error {
 	}
 	if r.Network != nil {
 		for _, network := range *r.Network {
-			if network.Build() != net.Network_Unknown {
-				hasCondition = true
+			if network.Build() == net.Network_Unknown {
+				return errors.New("路由规则的网络类型无效")
 			}
+			hasCondition = true
 		}
 	}
 	if hasCondition {
 		return nil
 	}
-	domains := r.Domain
-	if r.Domains != nil {
-		domains = r.Domains
-	}
-	for _, list := range []*StringList{domains, r.IP, r.SourceIP, r.LocalIP, r.User, r.InboundTag, r.Protocols, r.Process, r.LocalOS} {
+	for _, list := range []*StringList{r.IP, r.SourceIP, r.LocalIP, r.User, r.InboundTag, r.Protocols, r.Process, r.LocalOS} {
 		if list != nil {
 			for _, value := range *list {
 				if strings.TrimSpace(value) != "" {
@@ -355,18 +371,28 @@ func parseRule(msg json.RawMessage) (*router.RoutingRule, error) {
 		}
 	}
 
-	if rawFieldRule.Domain != nil {
-		rules, err := geodata.ParseDomainRules(*rawFieldRule.Domain, geodata.Domain_Substr)
+	// Validate both spellings, retaining the existing precedence of domains.
+	for _, patterns := range []routingDomainList{rawFieldRule.Domain, rawFieldRule.Domains} {
+		if patterns == nil {
+			continue
+		}
+		rules, err := geodata.ParseDomainRules(patterns, geodata.Domain_Substr)
 		if err != nil {
 			return nil, err
 		}
-		rule.Domain = rules
-	}
-
-	if rawFieldRule.Domains != nil {
-		rules, err := geodata.ParseDomainRules(*rawFieldRule.Domains, geodata.Domain_Substr)
-		if err != nil {
-			return nil, err
+		for _, domain := range rules {
+			custom := domain.GetCustom()
+			if custom == nil {
+				continue
+			}
+			if strings.TrimSpace(custom.Value) == "" {
+				return nil, errors.New("路由规则的域名模式不能为空")
+			}
+			if custom.Type == geodata.Domain_Regex {
+				if _, err := regexp.Compile(custom.Value); err != nil {
+					return nil, errors.New("路由规则的域名正则表达式无效")
+				}
+			}
 		}
 		rule.Domain = rules
 	}
