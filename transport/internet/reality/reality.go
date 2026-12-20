@@ -149,6 +149,27 @@ func (c *UConn) VerifyPeerCertificate(rawCerts [][]byte, verifiedChains [][]*x50
 	return nil
 }
 
+// REALITY replaces the legacy session ID in the serialized uTLS ClientHello.
+// Check its fixed layout before writing any part of the handshake.
+func clientHelloSessionID(hello *utls.PubClientHelloMsg) ([]byte, error) {
+	const (
+		randomStart = 4 + 2 // handshake header and legacy version
+		randomEnd   = randomStart + 32
+		idStart     = randomEnd + 1 // one-byte session ID length
+		idSize      = 32
+	)
+	if hello == nil || len(hello.Raw) < idStart+idSize {
+		return nil, errors.New("REALITY: incomplete ClientHello")
+	}
+	raw := hello.Raw
+	bodyLen := int(raw[1])<<16 | int(raw[2])<<8 | int(raw[3])
+	if raw[0] != 1 || bodyLen != len(raw)-4 || raw[randomEnd] != idSize ||
+		!bytes.Equal(hello.Random, raw[randomStart:randomEnd]) {
+		return nil, errors.New("REALITY: incompatible ClientHello layout")
+	}
+	return raw[idStart : idStart+idSize], nil
+}
+
 func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destination) (net.Conn, error) {
 	// A completed handshake hands the socket to the caller or the spider.
 	handshakeComplete := false
@@ -182,8 +203,12 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 			return nil, err
 		}
 		hello := uConn.HandshakeState.Hello
-		hello.SessionId = make([]byte, 32)
-		copy(hello.Raw[39:], hello.SessionId) // the fixed location of `Session ID`
+		sessionID, err := clientHelloSessionID(hello)
+		if err != nil {
+			return nil, err
+		}
+		hello.SessionId = make([]byte, len(sessionID))
+		clear(sessionID)
 		hello.SessionId[0] = core.Version_x
 		hello.SessionId[1] = core.Version_y
 		hello.SessionId[2] = core.Version_z
@@ -197,9 +222,12 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 		if err != nil {
 			return nil, errors.New("REALITY: nil publicKey").Base(err)
 		}
-		ecdhe := uConn.HandshakeState.State13.KeyShareKeys.Ecdhe
-		if ecdhe == nil {
-			ecdhe = uConn.HandshakeState.State13.KeyShareKeys.MlkemEcdhe
+		var ecdhe *ecdh.PrivateKey
+		if keys := uConn.HandshakeState.State13.KeyShareKeys; keys != nil {
+			ecdhe = keys.Ecdhe
+			if ecdhe == nil {
+				ecdhe = keys.MlkemEcdhe
+			}
 		}
 		if ecdhe == nil {
 			return nil, errors.New("Current fingerprint ", uConn.ClientHelloID.Client, uConn.ClientHelloID.Version, " does not support TLS 1.3, REALITY handshake cannot establish.")
@@ -215,7 +243,7 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 			fmt.Printf("REALITY localAddr: %v\tuConn.AuthKey[:16]: %v\tAEAD: %T\n", localAddr, uConn.AuthKey[:16], aead)
 		}
 		aead.Seal(hello.SessionId[:0], hello.Random[20:], hello.SessionId[:16], hello.Raw)
-		copy(hello.Raw[39:], hello.SessionId)
+		copy(sessionID, hello.SessionId)
 	}
 	err := uConn.HandshakeContext(ctx)
 	recordClientHandshake(err, uConn.Verified)
