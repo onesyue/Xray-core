@@ -23,11 +23,14 @@ type Observer struct {
 }
 
 func (o *Observer) GetObservation(ctx context.Context) (proto.Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return &observatory.ObservationResult{Status: o.createResult()}, nil
 }
 
 func (o *Observer) Check(tag []string) {
-	o.hp.Check(tag)
+	_ = o.hp.Check(tag)
 }
 
 func (o *Observer) createResult() []*observatory.OutboundStatus {
