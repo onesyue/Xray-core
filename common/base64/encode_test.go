@@ -55,6 +55,9 @@ func TestEncodeFormats(t *testing.T) {
 					if !bytes.Equal(data, tc.data) {
 						t.Fatal("encoded output does not preserve the input bytes")
 					}
+					if got, err := Decode(value); err != nil || !bytes.Equal(got, tc.data) {
+						t.Fatalf("Decode(Encode(data)) = %q, %v, want %q", got, err, tc.data)
+					}
 				})
 			}
 		})

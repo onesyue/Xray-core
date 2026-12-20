@@ -10,14 +10,17 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 )
 
+var strictEncoding = base64.StdEncoding.Strict()
+
 // Decode decodes Base64 text with an optional [Prefix] or [GzipPrefix].
+// Unused bits in the final group must be zero.
 func Decode(value string) ([]byte, error) {
 	value, zip := strings.CutPrefix(value, GzipPrefix)
 	if !zip {
 		value = strings.TrimPrefix(value, Prefix)
 	}
 
-	data, err := base64.StdEncoding.DecodeString(value)
+	data, err := strictEncoding.DecodeString(value)
 	if err != nil {
 		return nil, errors.New("failed to decode base64").Base(err)
 	}
