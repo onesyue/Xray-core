@@ -1,9 +1,11 @@
 package errors_test
 
 import (
+	"errors"
 	"io"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -72,6 +74,42 @@ func TestNilErrorAndCause(t *testing.T) {
 	b.Base(a)
 	if Cause(a) != a {
 		t.Fatal("循环链应停在重复的错误上")
+	}
+}
+
+func TestTypedNilWrapping(t *testing.T) {
+	var missing *countingError
+	wrapped := New("outer").Base(io.EOF)
+	if wrapped.Base(missing) != wrapped || errors.Unwrap(wrapped) != nil || Cause(wrapped) != wrapped {
+		t.Fatal("typed nil did not clear the previous cause")
+	}
+	if got := wrapped.Error(); got != "common/errors_test: outer" {
+		t.Fatalf("unexpected message %q", got)
+	}
+	if Combine(nil, missing) != nil {
+		t.Fatal("typed nil counted as a failure")
+	}
+	if err := Combine(missing, io.EOF); !AllEqual(io.EOF, err) || err.Error() != "multierr: EOF | " {
+		t.Fatalf("unexpected combined error %v", err)
+	}
+}
+
+func TestFormatBaseCycle(t *testing.T) {
+	a, b := New("first"), New("second")
+	a.Base(b)
+	b.Base(a)
+	const want = "common/errors_test: first > common/errors_test: second > [cycle]"
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if got := a.Error(); got != want || Cause(a) != a {
+				t.Errorf("unexpected cycle rendering %q", got)
+			}
+		})
+	}
+	wg.Wait()
+	if a.Unwrap() != b || b.Unwrap() != a {
+		t.Fatal("formatting changed the chain")
 	}
 }
 

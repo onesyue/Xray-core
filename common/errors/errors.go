@@ -29,10 +29,34 @@ type Error struct {
 
 // Error implements error.Error().
 func (err *Error) Error() string {
-	if err == nil {
-		return ""
+	var builder strings.Builder
+	var seen map[*Error]struct{}
+	for err != nil {
+		err.writeMessage(&builder)
+		if err.inner == nil {
+			break
+		}
+		builder.WriteString(" > ")
+		next, ok := err.inner.(*Error)
+		if !ok {
+			builder.WriteString(err.inner.Error())
+			break
+		}
+		// Base is mutable, so a chain can point back to a previous wrapper.
+		if seen == nil {
+			seen = make(map[*Error]struct{})
+		}
+		seen[err] = struct{}{}
+		if _, repeated := seen[next]; repeated {
+			builder.WriteString("[cycle]")
+			break
+		}
+		err = next
 	}
-	builder := strings.Builder{}
+	return builder.String()
+}
+
+func (err *Error) writeMessage(builder *strings.Builder) {
 	for _, prefix := range err.prefix {
 		builder.WriteByte('[')
 		builder.WriteString(serial.ToString(prefix))
@@ -44,15 +68,7 @@ func (err *Error) Error() string {
 		builder.WriteString(": ")
 	}
 
-	msg := serial.Concat(err.message...)
-	builder.WriteString(msg)
-
-	if err.inner != nil {
-		builder.WriteString(" > ")
-		builder.WriteString(err.inner.Error())
-	}
-
-	return builder.String()
+	builder.WriteString(serial.Concat(err.message...))
 }
 
 // Unwrap implements hasInnerError.Unwrap()
@@ -66,6 +82,9 @@ func (err *Error) Unwrap() error {
 func (err *Error) Base(e error) *Error {
 	if err == nil {
 		return nil
+	}
+	if nilError(e) {
+		e = nil
 	}
 	err.inner = e
 	return err

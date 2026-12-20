@@ -53,8 +53,31 @@ func (d *BehaviorSeedLimitedDrainer) Drain(reader io.Reader) error {
 }
 
 func drainReadN(reader io.Reader, n int) error {
-	_, err := io.CopyN(io.Discard, reader, int64(n))
+	_, err := io.CopyN(io.Discard, &progressReader{reader: reader}, int64(n))
 	return err
+}
+
+// CopyN bounds the byte count but can otherwise spin forever on empty reads.
+type progressReader struct {
+	reader io.Reader
+	empty  int
+}
+
+func (r *progressReader) Read(p []byte) (int, error) {
+	const maxConsecutiveEmptyReads = 100 // Same tolerance as bufio.Reader.
+	n, err := r.reader.Read(p)
+	if n < 0 || n > len(p) {
+		return 0, errors.New("invalid drain read count")
+	}
+	if n > 0 {
+		r.empty = 0
+	} else if err == nil {
+		r.empty++
+		if r.empty >= maxConsecutiveEmptyReads {
+			return 0, io.ErrNoProgress
+		}
+	}
+	return n, err
 }
 
 func WithError(drainer Drainer, reader io.Reader, err error) error {
@@ -62,7 +85,12 @@ func WithError(drainer Drainer, reader io.Reader, err error) error {
 	if drainErr == nil {
 		return err
 	}
-	return errors.New(drainErr).Base(err)
+	// Base also treats a typed nil pointer as an absent cause.
+	wrapped := errors.New(drainErr).Base(err)
+	if wrapped.Unwrap() == nil {
+		return drainErr
+	}
+	return wrapped
 }
 
 type NopDrainer struct{}
