@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"context"
+	"io"
 	"net"
 	"testing"
 
@@ -37,5 +38,30 @@ func TestInboundDirectFallbackThreshold(t *testing.T) {
 		if <-done != nil || err == nil || encoding.ReadHandshakeStats() != want {
 			t.Fatalf("unexpected fallback decision at length %d", n)
 		}
+	}
+}
+
+type finalHandshakeRead struct{ net.Conn }
+
+func (c finalHandshakeRead) Read(p []byte) (int, error) {
+	clear(p[:18])
+	return 18, io.EOF
+}
+
+func TestInboundFirstReadWithEOF(t *testing.T) {
+	h := Handler{
+		policyManager: policy.DefaultManager{},
+		validator:     new(vless.MemoryValidator),
+		fallbacks:     make(map[string]map[string]map[string]*Fallback),
+	}
+	conn, peer := net.Pipe()
+	defer func() {
+		_ = conn.Close()
+		_ = peer.Close()
+	}()
+	before := encoding.ReadHandshakeStats()
+	err := h.Process(context.Background(), xnet.Network_TCP, finalHandshakeRead{conn}, nil)
+	if err == nil || encoding.ReadHandshakeStats().AuthRejections != before.AuthRejections+1 {
+		t.Fatalf("final bytes did not reach the header decoder, err %v", err)
 	}
 }

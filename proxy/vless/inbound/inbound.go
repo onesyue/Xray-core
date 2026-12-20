@@ -265,6 +265,11 @@ func (*Handler) Network() []net.Network {
 	return []net.Network{net.Network_TCP, net.Network_UNIX}
 }
 
+// Deliver the error from the first read only after its bytes are consumed.
+type firstReadError struct{ err error }
+
+func (r firstReadError) ReadMultiBuffer() (buf.MultiBuffer, error) { return nil, r.err }
+
 // Process implements proxy.Inbound.Process().
 func (h *Handler) Process(ctx context.Context, network net.Network, connection stat.Connection, dispatch routing.Dispatcher) error {
 	iConn := stat.TryUnwrapStatsConn(connection)
@@ -284,7 +289,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	first := buf.FromBytes(make([]byte, buf.Size))
 	first.Clear()
 	firstLen, errR := first.ReadFrom(connection)
-	if errR != nil {
+	if firstLen == 0 && errR != nil {
 		return errR
 	}
 	errors.LogInfo(ctx, "firstLen = ", firstLen)
@@ -292,6 +297,9 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	reader := &buf.BufferedReader{
 		Reader: buf.NewReader(connection),
 		Buffer: buf.MultiBuffer{first},
+	}
+	if errR != nil {
+		reader.Reader = firstReadError{errR}
 	}
 
 	napfb := h.fallbacks

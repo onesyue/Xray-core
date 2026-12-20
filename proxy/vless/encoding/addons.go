@@ -136,8 +136,11 @@ type LengthPacketWriter struct {
 }
 
 func (w *LengthPacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	length := mb.Len() // none of mb is nil
-	// fmt.Println("Write", length)
+	length := mb.Len()
+	if length > 0xffff {
+		buf.ReleaseMulti(mb)
+		return errors.New("packet exceeds 16-bit length")
+	}
 	if length == 0 {
 		buf.ReleaseMulti(mb)
 		return nil
@@ -147,11 +150,14 @@ func (w *LengthPacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	}()
 	w.cache = append(w.cache, byte(length>>8), byte(length))
 	for i, b := range mb {
+		if b == nil {
+			continue
+		}
 		w.cache = append(w.cache, b.Bytes()...)
 		b.Release()
 		mb[i] = nil
 	}
-	if _, err := w.Write(w.cache); err != nil {
+	if err := writeFrame(w.Writer, w.cache); err != nil {
 		return errors.New("failed to write a packet").Base(err)
 	}
 	return nil
