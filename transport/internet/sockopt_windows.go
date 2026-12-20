@@ -83,8 +83,11 @@ func applyOutboundSocketOptions(network string, address string, fd uintptr, conf
 
 	if len(config.CustomSockopt) > 0 {
 		for _, custom := range config.CustomSockopt {
+			if custom == nil {
+				return errors.New("自定义套接字选项不能为空")
+			}
 			if custom.System != "" && custom.System != runtime.GOOS {
-				errors.LogDebug(context.Background(), "CustomSockopt system not match: ", "want ", custom.System, " got ", runtime.GOOS)
+				errors.LogDebug(context.Background(), "跳过与当前系统不匹配的自定义套接字选项")
 				continue
 			}
 			// Skip unwanted network type
@@ -94,25 +97,18 @@ func applyOutboundSocketOptions(network string, address string, fd uintptr, conf
 			if !strings.HasPrefix(network, custom.Network) {
 				continue
 			}
-			level := 0x6 // default TCP
-			var opt int
-			if len(custom.Opt) == 0 {
-				return errors.New("No opt!")
-			} else {
-				opt, _ = strconv.Atoi(custom.Opt)
-			}
-			if custom.Level != "" {
-				level, _ = strconv.Atoi(custom.Level)
+			level, opt, value, err := parseOutboundSockopt(custom)
+			if err != nil {
+				return err
 			}
 			if custom.Type == "int" {
-				value, _ := strconv.Atoi(custom.Value)
 				if err := syscall.SetsockoptInt(syscall.Handle(fd), level, opt, value); err != nil {
-					return errors.New("failed to set CustomSockoptInt", opt, value, err)
+					return errors.New("设置自定义套接字整数选项失败").Base(err)
 				}
 			} else if custom.Type == "str" {
 				return errors.New("failed to set CustomSockoptString: Str type does not supported on windows")
 			} else {
-				return errors.New("unknown CustomSockopt type:", custom.Type)
+				return errors.New("自定义套接字选项的类型无效")
 			}
 		}
 	}

@@ -2,6 +2,7 @@ package internet
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -74,6 +75,11 @@ func resolveSrcAddr(network net.Network, src net.Address) net.Addr {
 func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
 	errors.LogDebug(ctx, "dialing to "+dest.String())
 
+	// Do not hold the registration lock across user callbacks or network I/O.
+	ControllersLock.Lock()
+	controllers := slices.Clone(Controllers)
+	ControllersLock.Unlock()
+
 	validator := PreConnectAddrValidatorFromContext(ctx)
 	if dest.Network == net.Network_UDP {
 		destAddr, err := net.ResolveUDPAddr("udp", dest.NetAddr())
@@ -99,10 +105,10 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 			}
 		}
 		var lc net.ListenConfig
-		if sockopt != nil || len(Controllers) > 0 {
+		if sockopt != nil || len(controllers) > 0 {
 			lc.Control = func(network, _ string, c syscall.RawConn) error {
 				// ListenPacket supplies a local address; dialer controllers need the destination.
-				for _, ctl := range Controllers {
+				for _, ctl := range controllers {
 					if err := ctl(network, destAddr.String(), c); err != nil {
 						return errors.New("failed to apply external controller").Base(err)
 					}
@@ -140,7 +146,8 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 	}
 	keepAlive := time.Duration(0)
 	if sockopt != nil {
-		if sockopt.TcpKeepAliveIdle*sockopt.TcpKeepAliveInterval < 0 {
+		idle, interval := sockopt.TcpKeepAliveIdle, sockopt.TcpKeepAliveInterval
+		if (idle < 0 && interval > 0) || (idle > 0 && interval < 0) {
 			return nil, errors.New("invalid TcpKeepAliveIdle or TcpKeepAliveInterval value: ", sockopt.TcpKeepAliveIdle, " ", sockopt.TcpKeepAliveInterval)
 		}
 		if sockopt.TcpKeepAliveIdle < 0 || sockopt.TcpKeepAliveInterval < 0 {
@@ -161,7 +168,7 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		KeepAliveConfig: keepAliveConfig,
 	}
 
-	if sockopt != nil || len(Controllers) > 0 || validator != nil {
+	if sockopt != nil || len(controllers) > 0 || validator != nil {
 		if sockopt != nil && sockopt.TcpMptcp {
 			dialer.SetMultipathTCP(true)
 		}
@@ -180,7 +187,7 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 					}
 				}
 			}
-			for _, ctl := range Controllers {
+			for _, ctl := range controllers {
 				if err := ctl(network, address, c); err != nil {
 					return errors.New("failed to apply external controller").Base(err)
 				}
@@ -252,14 +259,14 @@ func RegisterDialerController(ctl func(network, address string, c syscall.RawCon
 		return errors.New("nil listener controller")
 	}
 
-	ControllersLock.Lock()
-	Controllers = append(Controllers, ctl)
-	ControllersLock.Unlock()
-
 	_, ok := effectiveSystemDialer.(*DefaultSystemDialer)
 	if !ok {
 		return errors.New("RegisterListenerController not supported in custom dialer")
 	}
+
+	ControllersLock.Lock()
+	Controllers = append(Controllers, ctl)
+	ControllersLock.Unlock()
 
 	return nil
 }
