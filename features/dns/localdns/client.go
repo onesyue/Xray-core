@@ -2,6 +2,8 @@ package localdns
 
 import (
 	"context"
+	stdnet "net"
+	"strings"
 	"syscall"
 	"time"
 
@@ -28,11 +30,29 @@ func (*Client) Start() error { return nil }
 // Close implements common.Closable.
 func (*Client) Close() error { return nil }
 
+// Registration only appends. Copy the slice header under the registration
+// lock, then run callbacks without holding it.
+func dialerControllers() []func(string, string, syscall.RawConn) error {
+	internet.ControllersLock.Lock()
+	defer internet.ControllersLock.Unlock()
+	return internet.Controllers
+}
+
 // LookupIP implements Client.
 func (c *Client) LookupIP(host string, option dns.IPOption) ([]net.IP, uint32, error) {
+	if c == nil {
+		return nil, 0, errors.New("nil local DNS client")
+	}
+	if strings.TrimSpace(host) == "" {
+		return nil, 0, &stdnet.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	}
+
 	var ips []net.IP
 	var err error
-	if len(internet.Controllers) > 0 {
+	if len(dialerControllers()) > 0 {
+		if c.r == nil {
+			return nil, 0, errors.New("missing local DNS resolver")
+		}
 		ips, err = c.r.LookupIP(context.Background(), "ip", host)
 	} else {
 		ips, err = net.LookupIP(host)
@@ -81,7 +101,7 @@ func New() *Client {
 		Timeout: time.Second * 16,
 		Control: func(network, address string, c syscall.RawConn) error {
 			var errs []error
-			for _, ctl := range internet.Controllers {
+			for _, ctl := range dialerControllers() {
 				if err := ctl(network, address, c); err != nil {
 					errs = append(errs, err)
 				}
