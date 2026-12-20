@@ -2,6 +2,7 @@ package strmatcher
 
 import (
 	"container/list"
+	"slices"
 )
 
 const (
@@ -25,14 +26,15 @@ type acNode struct {
 
 type acValue [acMatchTypeCount][]uint32 // MatcherType -> Registered Matcher Values
 
-// ACAutoMationMatcherGroup is an implementation of MatcherGroup.
+// ACAutomatonMatcherGroup is an implementation of MatcherGroup.
 // It uses an AC Automata to provide support for Full, Domain and Substr matcher. Trie node is char based.
 //
 // NOTICE: ACAutomatonMatcherGroup currently uses a restricted charset (LDH Subset),
 // upstream should manually in a way to ensure all patterns and inputs passed to it to be in this charset.
 type ACAutomatonMatcherGroup struct {
-	nodes  []acNode  // NodeIdx -> acNode
-	values []acValue // MatchIdx -> acValue
+	nodes    []acNode  // NodeIdx -> acNode
+	values   []acValue // MatchIdx -> acValue
+	hasEmpty bool      // values[0] holds empty patterns, never a failure target
 }
 
 func NewACAutomatonMatcherGroup() *ACAutomatonMatcherGroup {
@@ -44,38 +46,39 @@ func NewACAutomatonMatcherGroup() *ACAutomatonMatcherGroup {
 
 // AddFullMatcher implements MatcherGroupForFull.AddFullMatcher.
 func (ac *ACAutomatonMatcherGroup) AddFullMatcher(matcher FullMatcher, value uint32) {
-	ac.addPattern(0, matcher.Pattern(), matcher.Type(), value)
+	ac.addPattern(matcher.Pattern(), matcher.Type(), value)
 }
 
 // AddDomainMatcher implements MatcherGroupForDomain.AddDomainMatcher.
 func (ac *ACAutomatonMatcherGroup) AddDomainMatcher(matcher DomainMatcher, value uint32) {
-	node := ac.addPattern(0, matcher.Pattern(), matcher.Type(), value) // For full domain match
-	ac.addPattern(node, ".", matcher.Type(), value)                    // For partial domain match
+	ac.addPattern(matcher.Pattern(), matcher.Type(), value)
 }
 
 // AddSubstrMatcher implements MatcherGroupForSubstr.AddSubstrMatcher.
 func (ac *ACAutomatonMatcherGroup) AddSubstrMatcher(matcher SubstrMatcher, value uint32) {
-	ac.addPattern(0, matcher.Pattern(), matcher.Type(), value)
+	ac.addPattern(matcher.Pattern(), matcher.Type(), value)
 }
 
-func (ac *ACAutomatonMatcherGroup) addPattern(nodeIdx uint32, pattern string, matcherType Type, value uint32) uint32 {
-	node := &ac.nodes[nodeIdx]
+func (ac *ACAutomatonMatcherGroup) addPattern(pattern string, matcherType Type, value uint32) {
+	var nodeIdx uint32
 	for i := len(pattern) - 1; i >= 0; i-- {
 		edgeIdx := acCharset[pattern[i]]
+		node := &ac.nodes[nodeIdx]
 		nextIdx := node.next[edgeIdx]
-		if nextIdx == 0 { // Add new Trie Edge
+		if node.edge[edgeIdx] != acTrieEdge { // A previous Build may have filled in a fail edge.
 			nextIdx = ac.addNode()
 			ac.nodes[nodeIdx].next[edgeIdx] = nextIdx
 			ac.nodes[nodeIdx].edge[edgeIdx] = acTrieEdge
 		}
 		nodeIdx = nextIdx
-		node = &ac.nodes[nodeIdx]
 	}
-	if node.match == 0 { // Add new match entry
+	node := &ac.nodes[nodeIdx]
+	if nodeIdx == 0 {
+		ac.hasEmpty = true
+	} else if node.match == 0 { // Add new match entry
 		node.match = ac.addMatchEntry()
 	}
 	ac.values[node.match][matcherType] = append(ac.values[node.match][matcherType], value)
-	return nodeIdx
 }
 
 func (ac *ACAutomatonMatcherGroup) addNode() uint32 {
@@ -108,7 +111,7 @@ func (ac *ACAutomatonMatcherGroup) Build() error {
 		for edgeIdx := 0; edgeIdx < acValidCharCount; edgeIdx++ {
 			nodeIdx := node.next[edgeIdx]     // Next node through trie edge
 			failIdx := failNode.next[edgeIdx] // Next node through fail edge
-			if nodeIdx != 0 {
+			if node.edge[edgeIdx] == acTrieEdge {
 				queue.PushBack(nodeIdx)
 				fail[nodeIdx] = failIdx
 				if match := ac.nodes[failIdx].match; match != 0 && len(ac.values[match][Substr]) > 0 { // Fail node is a Substr match node
@@ -127,52 +130,67 @@ func (ac *ACAutomatonMatcherGroup) Build() error {
 
 // Match implements MatcherGroup.Match.
 func (ac *ACAutomatonMatcherGroup) Match(input string) []uint32 {
+	return ac.match(input, false)
+}
+
+func (ac *ACAutomatonMatcherGroup) match(input string, indexOrder bool) []uint32 {
 	suffixMatches := make([][]uint32, 0, 5)
 	substrMatches := make([][]uint32, 0, 5)
-	fullMatch := true    // fullMatch indicates no fail edge traversed so far.
-	node := &ac.nodes[0] // start from root node.
+	fullMatch := acTrieEdge // A single fail edge clears the exact-match flag.
+	node := &ac.nodes[0]    // start from root node.
+	if ac.hasEmpty {
+		empty := &ac.values[0]
+		// The rightmost occurrence of an empty substring is at the end.
+		if len(empty[Substr]) != 0 {
+			substrMatches = append(substrMatches, empty[Substr])
+		}
+		if len(empty[Domain]) != 0 && DomainMatcher("").Match(input) {
+			suffixMatches = append(suffixMatches, empty[Domain])
+		}
+		if input == "" && len(empty[Full]) != 0 {
+			suffixMatches = append(suffixMatches, empty[Full])
+		}
+	}
 	// 1. the match string is all through trie edge. FULL MATCH or DOMAIN
 	// 2. the match string is through a fail edge. NOT FULL MATCH
 	// 2.1 Through a fail edge, but there exists a valid node. SUBSTR
 	for i := len(input) - 1; i >= 0; i-- {
 		edge := acCharset[input[i]]
-		fullMatch = fullMatch && (node.edge[edge] == acTrieEdge)
+		fullMatch &= node.edge[edge]
 		node = &ac.nodes[node.next[edge]] // Advance to next node
-		// When entering a new node, traverse the fail path to find all possible Substr patterns:
-		//   1. The fail path is compressed to only contains match nodes and root node (for terminate condition).
-		//   2. node.fail != 0 is added here for better performance (as shown by benchmark), possibly it helps branch prediction.
-		if node.fail != 0 {
-			for failIdx, failNode := node.fail, &ac.nodes[node.fail]; failIdx != 0; failIdx, failNode = failNode.fail, &ac.nodes[failIdx] {
-				substrMatches = append(substrMatches, ac.values[failNode.match][Substr])
-			}
-		}
-		// When entering a new node, check whether this node is a match.
-		// For Substr matchers:
-		//   1. Matched in any situation, whether a failNode edge is traversed or not.
-		// For Domain matchers:
-		//   1. Should not traverse any fail edge (fullMatch).
-		//   2. Only check on dot separator (input[i] == '.').
+		start := len(substrMatches)
 		if node.match != 0 {
-			values := ac.values[node.match]
+			values := &ac.values[node.match]
 			if len(values[Substr]) > 0 {
 				substrMatches = append(substrMatches, values[Substr])
 			}
-			if fullMatch && input[i] == '.' && len(values[Domain]) > 0 {
+			// Check the preceding label boundary without consuming a synthetic dot.
+			if fullMatch == acTrieEdge && len(values[Domain]) > 0 && (i == 0 || input[i-1] == '.') {
 				suffixMatches = append(suffixMatches, values[Domain])
 			}
 		}
-	}
-	// At the end of input, check if the whole string matches a pattern.
-	// For Domain matchers:
-	//   1. Exact match on Domain Matcher works like Full Match. e.g. foo.com is a full match for domain:foo.com.
-	// For Full matchers:
-	//   1. Only when no fail edge is traversed (fullMatch).
-	//   2. Takes the highest priority (added at last).
-	if fullMatch && node.match != 0 {
-		values := ac.values[node.match]
-		if len(values[Domain]) > 0 {
-			suffixMatches = append(suffixMatches, values[Domain])
+		if node.fail != 0 {
+			// Every compressed fail link is a shorter substring at this position.
+			for failIdx := node.fail; failIdx != 0; {
+				failNode := &ac.nodes[failIdx]
+				substrMatches = append(substrMatches, ac.values[failNode.match][Substr])
+				failIdx = failNode.fail
+			}
+			tied := substrMatches[start:]
+			if indexOrder && len(tied) > 1 {
+				// Only indexes encode insertion order. Never sort shared values.
+				indices := CompositeMatches(tied)
+				slices.Sort(indices)
+				substrMatches = append(substrMatches[:start], indices)
+			} else {
+				// Cancel the final reversal within one position.
+				slices.Reverse(tied)
+			}
 		}
+	}
+	// Exact full matches take highest priority.
+	if fullMatch == acTrieEdge && node.match != 0 {
+		values := &ac.values[node.match]
 		if len(values[Full]) > 0 {
 			suffixMatches = append(suffixMatches, values[Full])
 		}
@@ -185,26 +203,33 @@ func (ac *ACAutomatonMatcherGroup) Match(input string) []uint32 {
 
 // MatchAny implements MatcherGroup.MatchAny.
 func (ac *ACAutomatonMatcherGroup) MatchAny(input string) bool {
-	fullMatch := true
+	if ac.hasEmpty {
+		empty := &ac.values[0]
+		if len(empty[Substr]) != 0 || (input == "" && len(empty[Full]) != 0) ||
+			(len(empty[Domain]) != 0 && DomainMatcher("").Match(input)) {
+			return true
+		}
+	}
+	fullMatch := acTrieEdge
 	node := &ac.nodes[0]
 	for i := len(input) - 1; i >= 0; i-- {
 		edge := acCharset[input[i]]
-		fullMatch = fullMatch && (node.edge[edge] == acTrieEdge)
+		fullMatch &= node.edge[edge]
 		node = &ac.nodes[node.next[edge]]
 		if node.fail != 0 { // There is a match on this node's fail path
 			return true
 		}
 		if node.match != 0 { // There is a match on this node
-			values := ac.values[node.match]
+			values := &ac.values[node.match]
 			if len(values[Substr]) > 0 { // Substr match succeeds unconditionally
 				return true
 			}
-			if fullMatch && input[i] == '.' && len(values[Domain]) > 0 { // Domain match only succeeds with dot separator on trie path
+			if fullMatch == acTrieEdge && len(values[Domain]) > 0 && (i == 0 || input[i-1] == '.') {
 				return true
 			}
 		}
 	}
-	return fullMatch && node.match != 0 // At the end of input, Domain and Full match will succeed if no fail edge is traversed
+	return fullMatch == acTrieEdge && node.match != 0
 }
 
 // Letter-Digit-Hyphen (LDH) subset (https://tools.ietf.org/html/rfc952):

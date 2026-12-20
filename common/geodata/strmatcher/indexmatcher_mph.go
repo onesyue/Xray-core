@@ -23,6 +23,9 @@ func (g *MphIndexMatcher) Add(matcher Matcher) uint32 {
 	index := g.count
 
 	switch matcher := matcher.(type) {
+	case nil:
+		// Preserve the reserved index without installing a nil fallback.
+		return index
 	case FullMatcher:
 		if g.mph == nil {
 			g.mph = NewMphMatcherGroup()
@@ -38,7 +41,7 @@ func (g *MphIndexMatcher) Add(matcher Matcher) uint32 {
 			g.ac = NewACAutomatonMatcherGroup()
 		}
 		g.ac.AddSubstrMatcher(matcher, index)
-	case *RegexMatcher:
+	default:
 		if g.regex == nil {
 			g.regex = &SimpleMatcherGroup{}
 		}
@@ -64,6 +67,54 @@ func (g *MphIndexMatcher) Build() error {
 	return nil
 }
 
+// BuildWithStats builds the index once, like Build. Only this path inspects
+// the build entries and the resulting placement table for diagnostics.
+func (g *MphIndexMatcher) BuildWithStats() (BuildStats, error) {
+	var stats BuildStats
+	if g.mph != nil {
+		// Build releases entries. Exclude synthetic parents for leading dots.
+		for _, entry := range g.mph.entries {
+			switch entry.kind {
+			case mphKindFull:
+				stats.FullPatterns++
+			case mphKindDomain:
+				stats.DomainPatterns++
+			}
+		}
+	}
+	if g.ac != nil {
+		for i := range g.ac.values {
+			stats.SubstrPatterns += len(g.ac.values[i][Substr])
+		}
+	}
+	if g.regex != nil {
+		stats.FallbackPatterns = len(g.regex.matchers)
+	}
+	err := g.Build()
+	if err == errMphBuilt {
+		// The original build entries are no longer available.
+		return BuildStats{}, err
+	}
+	if g.mph == nil {
+		return stats, err
+	}
+	if err == errMphCollision {
+		stats.HashCollisions = len(mphMultipliers)
+		return stats, err
+	}
+	for i, mul := range mphMultipliers {
+		if g.mph.mul == mul {
+			stats.HashCollisions = i
+			break
+		}
+	}
+	// The builder tries seeds consecutively, starting at zero.
+	for _, seed := range g.mph.level0 {
+		stats.SeedCollisions += uint64(seed)
+	}
+	return stats, err
+}
+
 // Match implements IndexMatcher.Match.
 func (g *MphIndexMatcher) Match(input string) []uint32 {
 	var result []uint32
@@ -71,7 +122,7 @@ func (g *MphIndexMatcher) Match(input string) []uint32 {
 		result = g.mph.Match(input) // a new slice, returned without another copy
 	}
 	if g.ac != nil {
-		result = append(result, g.ac.Match(input)...)
+		result = append(result, g.ac.match(input, true)...)
 	}
 	if g.regex != nil {
 		result = append(result, g.regex.Match(input)...)
@@ -93,4 +144,11 @@ func (g *MphIndexMatcher) MatchAny(input string) bool {
 // Size implements IndexMatcher.Size.
 func (g *MphIndexMatcher) Size() uint32 {
 	return g.count
+}
+
+// MatchAnyWithStats reports the same decision as MatchAny and its fallback cost.
+func (g *MphIndexMatcher) MatchAnyWithStats(input string) LookupStats {
+	index := *g
+	index.regex = nil
+	return lookupWithFallback(index.MatchAny(input), g.regex, input)
 }
