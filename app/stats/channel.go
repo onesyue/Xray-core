@@ -12,6 +12,7 @@ import (
 type Channel struct {
 	access  sync.RWMutex
 	run     *channelRun
+	closing chan struct{} // completed when the detached run's subscribers are closed
 	running bool
 
 	blocking    bool
@@ -178,9 +179,17 @@ func (c *Channel) Close() error {
 	c.access.Lock()
 	r := c.run
 	if r == nil {
+		closing := c.closing
 		c.access.Unlock()
+		if closing != nil {
+			<-closing
+		}
 		return nil
 	}
+	// Concurrent closes wait for this run only. A restart can install a new
+	// run while the old dispatcher is draining.
+	closing := make(chan struct{})
+	c.closing = closing
 	c.run = nil
 	c.running = false
 	close(r.stop)
@@ -194,6 +203,7 @@ func (c *Channel) Close() error {
 	for _, sub := range r.subscribers {
 		close(sub)
 	}
+	close(closing)
 	return nil
 }
 
