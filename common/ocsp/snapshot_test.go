@@ -78,7 +78,9 @@ func TestSnapshotCache(t *testing.T) {
 	}{
 		{"空响应", nil, start, CacheMalformed},
 		{"截断", data[:len(data)-1], start, CacheMalformed},
+		{"空有效期", ca.response(t, start, start), start, CacheMalformed},
 		{"时间倒置", ca.response(t, end, start), start, CacheMalformed},
+		{"无到期时间且未生效", ca.response(t, end, time.Time{}), start, CacheNotYetValid},
 		{"尚未生效", data, start.Add(-time.Nanosecond), CacheNotYetValid},
 		{"刚生效", data, start, CacheFresh},
 		{"即将过期", data, end.Add(-time.Nanosecond), CacheFresh},

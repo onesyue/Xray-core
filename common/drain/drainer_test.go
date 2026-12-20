@@ -6,8 +6,10 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/xtls/xray-core/common/drain"
+	xerrors "github.com/xtls/xray-core/common/errors"
 )
 
 func TestInvalidDrainSizes(t *testing.T) {
@@ -29,6 +31,75 @@ func TestInvalidDrainSizes(t *testing.T) {
 				t.Fatalf("constructor returned %v, %v for invalid sizes", d, err)
 			}
 		})
+	}
+}
+
+type intermittentReader struct {
+	calls int
+	every int
+}
+
+func (r *intermittentReader) Read(p []byte) (int, error) {
+	r.calls++
+	if r.calls > 200 {
+		return 0, io.ErrClosedPipe // Fail an unbounded loop without hanging the test.
+	}
+	if r.every == 0 || r.calls%r.every != 0 {
+		return 0, nil
+	}
+	p[0] = 'x'
+	return 1, nil
+}
+
+func TestDrainNoProgress(t *testing.T) {
+	d := &drain.BehaviorSeedLimitedDrainer{DrainSize: 2}
+	stalled := new(intermittentReader)
+	if err := d.Drain(stalled); !errors.Is(err, io.ErrNoProgress) || stalled.calls != 100 {
+		t.Fatalf("stalled reader returned %v after %d calls", err, stalled.calls)
+	}
+	// A successful read resets the empty-read budget.
+	slow := &intermittentReader{every: 100}
+	if err := d.Drain(slow); err == nil || errors.Unwrap(err) != nil || slow.calls != 200 {
+		t.Fatalf("intermittent reader returned %v after %d calls", err, slow.calls)
+	}
+}
+
+type invalidCountReader int
+
+func (r invalidCountReader) Read([]byte) (int, error) {
+	return int(r), io.EOF
+}
+
+func TestDrainInvalidReadCount(t *testing.T) {
+	d := &drain.BehaviorSeedLimitedDrainer{DrainSize: 2}
+	for _, count := range []invalidCountReader{-1, 3} {
+		err := d.Drain(count)
+		if err == nil || errors.Unwrap(err) == nil || errors.Is(err, io.EOF) {
+			t.Fatalf("invalid count %d returned %v", count, err)
+		}
+	}
+}
+
+func TestWithErrorPreservesCause(t *testing.T) {
+	d := &drain.BehaviorSeedLimitedDrainer{DrainSize: 2}
+	err := drain.WithError(d, iotest.ErrReader(io.ErrClosedPipe), nil)
+	if !errors.Is(err, io.ErrClosedPipe) || xerrors.Cause(err) != io.ErrClosedPipe {
+		t.Fatalf("lost drain error: %v", err)
+	}
+	var missing *xerrors.Error
+	err = drain.WithError(d, iotest.ErrReader(io.ErrClosedPipe), missing)
+	if !errors.Is(err, io.ErrClosedPipe) || xerrors.Cause(err) != io.ErrClosedPipe {
+		t.Fatalf("typed nil masked drain error: %v", err)
+	}
+	original := xerrors.New("primary").Base(io.ErrUnexpectedEOF)
+	err = drain.WithError(d, iotest.ErrReader(io.ErrClosedPipe), original)
+	if errors.Unwrap(err) != original || xerrors.Cause(err) != io.ErrUnexpectedEOF || !strings.Contains(err.Error(), io.ErrClosedPipe.Error()) {
+		t.Fatalf("lost original error or drain context: %v", err)
+	}
+	r := strings.NewReader("abc")
+	err = drain.WithError(d, r, original)
+	if errors.Unwrap(err) != original || r.Len() != 1 {
+		t.Fatalf("wrapped drain returned %v with %d bytes left", err, r.Len())
 	}
 }
 

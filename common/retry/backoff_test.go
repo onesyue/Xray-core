@@ -14,26 +14,81 @@ import (
 var transient = errors.New("transient")
 
 func TestCancelInPredicate(t *testing.T) {
-	for _, attempts := range []int{1, 2} {
-		ctx, cancel := context.WithCancel(context.Background())
-		before := SnapshotDiagnostics()
-		calls := 0
-		err := Timed(attempts, 10).OnContext(ctx, func(error) bool {
+	for _, tc := range []struct {
+		name     string
+		attempts int
+		retry    bool
+	}{
+		{"retry on last attempt", 1, true},
+		{"retry before wait", 2, true},
+		{"reject on last attempt", 1, false},
+		{"reject before wait", 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			before := SnapshotDiagnostics()
+			calls := 0
+			err := Timed(tc.attempts, 10).OnContext(ctx, func(error) bool {
+				cancel()
+				return tc.retry
+			}, func() error {
+				calls++
+				return transient
+			})
 			cancel()
-			return true
-		}, func() error {
+			if err != context.Canceled || calls != 1 {
+				t.Fatal("predicate cancellation ignored")
+			}
+			before.Canceled++
+			if SnapshotDiagnostics() != before {
+				t.Fatal("cancellation counted as a wait or exhaustion")
+			}
+		})
+	}
+}
+
+type cancelOnFormat struct{ cancel context.CancelFunc }
+
+func (e cancelOnFormat) Error() string {
+	e.cancel()
+	return "transient"
+}
+
+func TestCancelDuringErrorComparison(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		want := SnapshotDiagnostics()
+		calls := 0
+		err := ExponentialBackoff(3, 5000).OnContext(ctx, nil, func() error {
+			calls++
+			return cancelOnFormat{cancel}
+		})
+		want.Canceled++
+		if err != context.Canceled || calls != 2 || SnapshotDiagnostics() != want {
+			t.Fatalf("cancellation during comparison started a wait or retry, calls = %d, err = %v", calls, err)
+		}
+	})
+}
+
+func TestDeadlineDuringReusedBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 15 * time.Millisecond
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		want := SnapshotDiagnostics()
+		calls := 0
+		err := Timed(4, 10).OnContext(ctx, nil, func() error {
 			calls++
 			return transient
 		})
-		cancel()
-		if err != context.Canceled || calls != 1 {
-			t.Fatal("predicate cancellation ignored")
+		want.Canceled++
+		want.BackoffWaits += 2
+		if err != context.DeadlineExceeded || calls != 2 || time.Since(start) != timeout || SnapshotDiagnostics() != want {
+			t.Fatalf("deadline during second wait, calls = %d, err = %v, elapsed = %v", calls, err, time.Since(start))
 		}
-		before.Canceled++
-		if SnapshotDiagnostics() != before {
-			t.Fatalf("cancellation counted as a wait or exhaustion at budget %d", attempts)
-		}
-	}
+	})
 }
 
 func TestBackoffReuse(t *testing.T) {
