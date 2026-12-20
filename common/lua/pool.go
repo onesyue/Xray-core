@@ -28,17 +28,39 @@ type Pool struct {
 	closed bool
 }
 
+// Only transfer ownership of a usable state to the pool or a borrower.
+func (factory LStateFactory) create(ctx context.Context) (*glua.LState, error) {
+	if factory == nil {
+		return nil, errors.New("Lua 状态工厂不能为空")
+	}
+	state, err := factory(ctx)
+	if err != nil {
+		if state != nil && !state.IsClosed() {
+			state.Close()
+		}
+		return nil, err
+	}
+	if state == nil || state.IsClosed() {
+		return nil, errors.New("Lua 状态工厂返回了无效状态")
+	}
+	return state, nil
+}
+
 // NewPool tests the factory by creating one state during initialization.
-func NewPool(ctx context.Context, timeout time.Duration, factory LStateFactory) (*Pool, error) {
+func NewPool(ctx context.Context, timeout time.Duration, factory LStateFactory) (pool *Pool, err error) {
 	if timeout <= 0 {
 		return nil, errors.New("Lua pool timeout must be positive")
 	}
 
 	poolCtx, cancel := context.WithCancel(ctx)
+	defer func() {
+		if pool == nil {
+			cancel()
+		}
+	}()
 
-	state, err := factory(poolCtx)
+	state, err := factory.create(poolCtx)
 	if err != nil {
-		cancel()
 		return nil, err
 	}
 
@@ -47,7 +69,7 @@ func NewPool(ctx context.Context, timeout time.Duration, factory LStateFactory) 
 
 // Acquire returns an initialized exclusive state, growing the pool if necessary.
 // ctx is passed to the factory for state creation; nil uses the pool context.
-func (p *Pool) Acquire(ctx context.Context) (*glua.LState, error) {
+func (p *Pool) Acquire(ctx context.Context) (state *glua.LState, err error) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -68,7 +90,7 @@ func (p *Pool) Acquire(ctx context.Context) (*glua.LState, error) {
 
 	n := len(p.idle)
 	if n != 0 {
-		state := p.idle[n-1]
+		state = p.idle[n-1]
 		p.idle[n-1] = nil
 		p.idle = p.idle[:n-1]
 		p.mu.Unlock()
@@ -79,13 +101,14 @@ func (p *Pool) Acquire(ctx context.Context) (*glua.LState, error) {
 	// TODO: Limit the total number of states. When the limit is reached, wait
 	// for a Release instead of creating another state; allow the wait to be
 	// cancelled by the caller or by Close.
-	state, err := p.factory(ctx)
-	if err != nil {
-		p.active.Done()
-		return nil, err
-	}
-
-	return state, nil
+	// Release takes over the active count only on success. A factory panic
+	// must also unblock Close without swallowing the original panic.
+	defer func() {
+		if state == nil {
+			p.active.Done()
+		}
+	}()
+	return p.factory.create(ctx)
 }
 
 // WithState runs work on an exclusive state and releases it afterward.
@@ -115,6 +138,10 @@ func (p *Pool) WithState(ctx context.Context, timeout time.Duration, work func(*
 
 // Release resets a state for reuse or closes it.
 func (p *Pool) Release(state *glua.LState, reusable bool) {
+	defer p.active.Done()
+	if state.IsClosed() {
+		return
+	}
 	if reusable {
 		state.RemoveContext()
 		state.SetTop(p.top)
@@ -130,8 +157,6 @@ func (p *Pool) Release(state *glua.LState, reusable bool) {
 	if !reusable {
 		state.Close()
 	}
-
-	p.active.Done()
 }
 
 // Close cancels the pool context, closes idle states, and waits for borrowed states.
