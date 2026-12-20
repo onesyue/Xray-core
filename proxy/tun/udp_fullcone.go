@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
@@ -33,18 +34,15 @@ func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Desti
 
 // HandlePacket handles UDP packets coming from tun, to forward to the dispatcher
 // this custom handler support FullCone NAT of returning packets, binding connection only by the source addr:port
-func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destination, data *buf.Buffer) {
+func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destination, data *buf.Buffer) bool {
 	data.UDP = &dst
 
 	u.RLock()
 	conn, found := u.udpConns[src]
 	if found {
-		if !conn.queue.push(data) {
-			errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " original ", conn.dst.NetAddr(), " > queue full")
-			data.Release()
-		}
+		ok := conn.enqueue(data)
 		u.RUnlock()
-		return
+		return ok
 	}
 	u.RUnlock()
 
@@ -59,11 +57,16 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 		go u.handleConnection(conn, dst)
 	}
 
-	// queue the packet for the reader of the connection, or discard it
-	if !conn.queue.push(data) {
-		errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " original ", conn.dst.NetAddr(), " > queue full 2")
-		data.Release()
+	return conn.enqueue(data)
+}
+
+func (c *udpConn) enqueue(data *buf.Buffer) bool {
+	if c.queue.push(data) {
+		return true
 	}
+	errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", data.UDP.NetAddr(), " original ", c.dst.NetAddr(), " > queue full")
+	data.Release()
+	return false
 }
 
 func (u *udpConnectionHandler) connectionFinished(conn *udpConn) {
@@ -109,6 +112,14 @@ func (c *udpConn) Read(p []byte) (int, error) {
 
 func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	for i, b := range mb {
+		if c.queue.closed.Load() {
+			buf.ReleaseMulti(mb[i:])
+			return io.ErrClosedPipe
+		}
+		if b == nil || b.UDP != nil && b.UDP.Address == nil {
+			buf.ReleaseMulti(mb[i:])
+			return errors.New("invalid UDP reply")
+		}
 		dst := c.dst
 		if b.UDP != nil {
 			if b.UDP.Address.Family().IsDomain() {
@@ -129,6 +140,9 @@ func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 
 // Write returning packets back
 func (c *udpConn) Write(p []byte) (int, error) {
+	if c.queue.closed.Load() {
+		return 0, io.ErrClosedPipe
+	}
 	// sending packets back mean sending payload with source/destination reversed
 	err := c.handler.writePacket(p, c.dst, c.src)
 	if err != nil {
@@ -175,7 +189,7 @@ type packetQueue struct {
 	items  []*buf.Buffer
 	limit  int
 	notify chan struct{}
-	closed bool
+	closed atomic.Bool
 }
 
 func newPacketQueue(limit int) *packetQueue {
@@ -186,7 +200,7 @@ func newPacketQueue(limit int) *packetQueue {
 func (q *packetQueue) push(b *buf.Buffer) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.closed || len(q.items) >= q.limit {
+	if q.closed.Load() || len(q.items) >= q.limit {
 		return false
 	}
 	q.items = append(q.items, b)
@@ -211,7 +225,7 @@ func (q *packetQueue) pop() (*buf.Buffer, bool) {
 			q.mu.Unlock()
 			return b, true
 		}
-		if q.closed {
+		if q.closed.Load() {
 			q.mu.Unlock()
 			return nil, false
 		}
@@ -223,8 +237,7 @@ func (q *packetQueue) pop() (*buf.Buffer, bool) {
 func (q *packetQueue) close() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if !q.closed {
-		q.closed = true
+	if !q.closed.Swap(true) {
 		close(q.notify)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net/http"
 	"net/netip"
 	"os"
 	"sync"
@@ -16,8 +17,13 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet"
+	masquetransport "github.com/xtls/xray-core/transport/internet/masque"
+	"github.com/xtls/xray-core/transport/internet/tls"
 	"golang.zx2c4.com/wireguard/tun"
 )
 
@@ -80,6 +86,7 @@ func (c *fakeTunnelConn) SetReadDeadline(t time.Time) error  { return nil }
 func (c *fakeTunnelConn) SetWriteDeadline(t time.Time) error { return nil }
 
 type fakeDevice struct {
+	closes  atomic.Int32
 	mu      sync.Mutex
 	reads   chan []byte
 	written [][]byte
@@ -111,6 +118,7 @@ func (d *fakeDevice) Write(bufs [][]byte, offset int) (int, error) {
 }
 
 func (d *fakeDevice) Close() error {
+	d.closes.Add(1)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if !d.closed {
@@ -131,6 +139,7 @@ func ipPacket(src, dst string) []byte {
 	if s.Is4() {
 		b := make([]byte, 20)
 		b[0] = 0x45
+		b[3] = byte(len(b))
 		b[8] = 64
 		copy(b[12:16], s.AsSlice())
 		copy(b[16:20], d.AsSlice())
@@ -298,12 +307,15 @@ func TestServerRemoveUserClosesTunnels(t *testing.T) {
 	bob := &protocol.MemoryUser{Email: "b@example.com", Account: &MemoryAccount{Password: "p"}}
 	require.NoError(t, s.AddUser(context.Background(), alice))
 	require.NoError(t, s.AddUser(context.Background(), bob))
-	_, aConn := addUserTunnel(t, s, alice)
+	a, aConn := addUserTunnel(t, s, alice)
 	_, bConn := addUserTunnel(t, s, bob)
 
 	require.NoError(t, s.RemoveUser(context.Background(), "a@example.com"))
 	require.True(t, aConn.isClosed())
 	require.False(t, bConn.isClosed())
+	require.Same(t, a, s.lookup(a.addrs[0]), "lease must survive until the reader exits")
+	s.release(a)
+	require.Nil(t, s.lookup(a.addrs[0]))
 	require.Error(t, s.RemoveUser(context.Background(), "a@example.com"))
 	require.Nil(t, s.validator.get("a@example.com", "p"))
 	require.Equal(t, bob, s.validator.get("b@example.com", "p"))
@@ -312,6 +324,7 @@ func TestServerRemoveUserClosesTunnels(t *testing.T) {
 func TestPacketDestination(t *testing.T) {
 	v4 := make([]byte, 20)
 	v4[0] = 0x45
+	v4[3] = byte(len(v4))
 	copy(v4[16:20], []byte{192, 0, 2, 1})
 	addr, ok := packetDestination(v4)
 	require.True(t, ok)
@@ -328,6 +341,25 @@ func TestPacketDestination(t *testing.T) {
 	for _, b := range [][]byte{nil, v4[:19], v6[:39], {0x50}} {
 		_, ok = packetDestination(b)
 		require.False(t, ok)
+	}
+	for _, tc := range []struct {
+		name   string
+		packet []byte
+		offset int
+		value  byte
+	}{
+		{"short IHL", v4, 0, 0x44},
+		{"missing options", v4, 0, 0x46},
+		{"missing total length", v4, 3, 0},
+		{"truncated IPv4", v4, 3, 21},
+		{"truncated IPv6", v6, 5, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := bytes.Clone(tc.packet)
+			b[tc.offset] = tc.value
+			_, ok := packetDestination(b)
+			require.False(t, ok)
+		})
 	}
 }
 
@@ -382,4 +414,123 @@ func TestServerKeepsConnectionOpenWhenWriterCloses(t *testing.T) {
 	if got := conn.closed.Load(); got != 1 {
 		t.Fatalf("connection closed %d times, want 1", got)
 	}
+}
+
+type testRouting struct{ routing.Dispatcher }
+
+func (testRouting) Type() any { return routing.DispatcherType() }
+
+func testTransportContext(ctx context.Context, instance *core.Instance) context.Context {
+	ctx = context.WithValue(ctx, core.XrayKey(1), instance)
+	return session.ContextWithStreamSettings(ctx, &internet.MemoryStreamConfig{
+		ProtocolSettings: &masquetransport.Config{},
+		SecuritySettings: &tls.Config{},
+	})
+}
+
+func TestServerMissingInputs(t *testing.T) {
+	_, err := NewServer(t.Context(), nil)
+	require.Error(t, err)
+	config := &ServerConfig{Address: []string{"192.0.2.1/30"}}
+	_, err = NewServer(t.Context(), config)
+	require.Error(t, err)
+	_, err = NewServer(testTransportContext(t.Context(), new(core.Instance)), config)
+	require.Error(t, err)
+	var s Server
+	require.Error(t, s.Process(t.Context(), net.Network_TCP, new(masquetransport.ServerConn), nil))
+	require.Error(t, s.Start())
+	require.NoError(t, s.Close())
+	require.NoError(t, s.Close())
+}
+
+func TestServerAuthorizationHeader(t *testing.T) {
+	s := &Server{validator: newValidator()}
+	user := &protocol.MemoryUser{Email: "u@example.org", Account: &MemoryAccount{Password: "p"}}
+	require.NoError(t, s.AddUser(t.Context(), user))
+	r := &http.Request{Header: make(http.Header)}
+	require.Nil(t, s.authenticate(r))
+	r.Header.Set("Authorization", "Basic !")
+	require.Nil(t, s.authenticate(r))
+	r.SetBasicAuth(user.Email, "p")
+	require.Same(t, user, s.authenticate(r))
+	r.Header.Add("Authorization", "Basic !")
+	require.Nil(t, s.authenticate(r))
+}
+
+func TestServerDiagnosticsAndAddressReuse(t *testing.T) {
+	instance := new(core.Instance)
+	require.NoError(t, instance.AddFeature(testRouting{}))
+	ctx, snapshot := WithDiagnostics(testTransportContext(t.Context(), instance))
+	_, isolated := WithDiagnostics(ctx)
+	config := &ServerConfig{Address: []string{"192.0.2.1/30", "fd00::1/126"}}
+	s, err := NewServer(ctx, config)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	require.NoError(t, s.Start())
+	require.NoError(t, s.Start())
+	old, _ := addTunnel(t, s)
+	_, ok := s.pools[0].allocate()
+	require.False(t, ok)
+	want := DiagnosticSnapshot{LeasedAddresses: 2, RunningServers: 1, ActiveServerTunnels: 1, PoolExhaustions: 1}
+	require.Equal(t, want, snapshot())
+	s.release(old)
+	current, conn := addTunnel(t, s)
+	require.Equal(t, old.addrs[0], current.addrs[0])
+	s.release(old)
+	_, ok = s.pools[0].allocate()
+	require.False(t, ok, "stale release freed the new lease")
+	conn.reads <- []byte{0x45}
+	require.NoError(t, conn.Close())
+	require.NoError(t, s.readFromTunnel(current))
+	want.InvalidPackets++
+	want.PoolExhaustions++
+	require.Equal(t, want, snapshot())
+	require.NoError(t, s.Close())
+	require.Equal(t, DiagnosticSnapshot{PoolExhaustions: 2, InvalidPackets: 1}, snapshot())
+	require.Zero(t, isolated())
+}
+
+func TestConcurrentServerShutdown(t *testing.T) {
+	s, dev := newTestServer(t)
+	ctx, snapshot := WithDiagnostics(t.Context())
+	s.diagnostics = diagnosticsFromContext(ctx)
+	for _, p := range s.pools {
+		p.diagnostics = s.diagnostics
+	}
+	tun, conn := addTunnel(t, s)
+	tracked := new(stackConn)
+	require.True(t, tun.track(tracked))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Go(func() {
+			<-start
+			switch i % 4 {
+			case 0:
+				if err := s.Start(); err != nil && err != io.ErrClosedPipe {
+					t.Error(err)
+				}
+			case 1:
+				if err := s.Close(); err != nil {
+					t.Error(err)
+				}
+			case 2:
+				s.release(tun)
+			case 3:
+				b := buf.New()
+				if !tun.send(b) {
+					b.Release()
+				}
+			}
+			_ = snapshot()
+		})
+	}
+	close(start)
+	wg.Wait()
+	require.ErrorIs(t, s.Start(), io.ErrClosedPipe)
+	require.True(t, conn.isClosed())
+	require.Equal(t, int32(1), tracked.closed.Load())
+	require.Equal(t, int32(1), dev.closes.Load())
+	require.Empty(t, tun.queue)
+	require.Zero(t, snapshot())
 }

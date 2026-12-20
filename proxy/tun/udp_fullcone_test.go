@@ -1,12 +1,47 @@
 package tun
 
 import (
+	"io"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 )
+
+func TestUDPReplyAfterClose(t *testing.T) {
+	var writes int
+	u := newUdpConnectionHandler(func(net.Conn, net.Destination) {}, func([]byte, net.Destination, net.Destination) error {
+		writes++
+		return nil
+	})
+	src := net.UDPDestination(net.LocalHostIP, 1234)
+	dst := net.UDPDestination(net.LocalHostIP, 53)
+	u.HandlePacket(src, dst, buf.New())
+	old := u.udpConns[src]
+	if err := old.WriteMultiBuffer(buf.MultiBuffer{nil, buf.New()}); err == nil {
+		t.Fatal("accepted missing UDP buffer")
+	}
+	b := buf.New()
+	b.UDP = &net.Destination{}
+	if err := old.WriteMultiBuffer(buf.MultiBuffer{b, buf.New()}); err == nil {
+		t.Fatal("accepted missing UDP address")
+	}
+	checkClose(t, old)
+	u.HandlePacket(src, dst, buf.New())
+	current := u.udpConns[src]
+	defer checkClose(t, current)
+	checkClose(t, old)
+	if _, err := old.Write(nil); err != io.ErrClosedPipe {
+		t.Fatalf("old flow write returned %v", err)
+	}
+	if err := old.WriteMultiBuffer(buf.MultiBuffer{buf.New()}); err != io.ErrClosedPipe {
+		t.Fatalf("old flow batch returned %v", err)
+	}
+	if _, err := current.Write(nil); err != nil || writes != 1 {
+		t.Fatalf("replacement write returned %v, total writes %d", err, writes)
+	}
+}
 
 // BenchmarkUDPNewSession measures what one new UDP flow costs the
 // inbound while it stays open: QUIC and DNS open many short flows, and each

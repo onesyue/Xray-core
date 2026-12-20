@@ -9,6 +9,8 @@ import (
 
 func TestValidator(t *testing.T) {
 	v := newValidator()
+	require.Error(t, v.add(nil))
+	require.Error(t, v.add(&protocol.MemoryUser{Email: "a@example.org", Account: (*MemoryAccount)(nil)}))
 	user := &protocol.MemoryUser{Email: "U@example.com", Account: &MemoryAccount{Password: "p"}}
 	require.NoError(t, v.add(user))
 	for _, u := range []*protocol.MemoryUser{
@@ -41,9 +43,14 @@ func TestValidator(t *testing.T) {
 }
 
 func TestAccount(t *testing.T) {
+	_, err := (*Account)(nil).AsAccount()
+	require.Error(t, err)
 	account, err := (&Account{Password: "p"}).AsAccount()
 	require.NoError(t, err)
 	require.True(t, account.Equals(&MemoryAccount{Password: "p"}))
 	require.False(t, account.Equals(&MemoryAccount{Password: "x"}))
+	require.False(t, account.Equals((*MemoryAccount)(nil)))
+	require.False(t, (*MemoryAccount)(nil).Equals(account))
+	require.Nil(t, (*MemoryAccount)(nil).ToProto())
 	require.Equal(t, &Account{Password: "p"}, account.ToProto())
 }

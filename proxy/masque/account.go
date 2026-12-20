@@ -11,6 +11,9 @@ import (
 )
 
 func (a *Account) AsAccount() (protocol.Account, error) {
+	if a == nil {
+		return nil, errors.New("missing MASQUE account")
+	}
 	return &MemoryAccount{Password: a.Password}, nil
 }
 
@@ -20,10 +23,13 @@ type MemoryAccount struct {
 
 func (a *MemoryAccount) Equals(other protocol.Account) bool {
 	b, ok := other.(*MemoryAccount)
-	return ok && a.Password == b.Password
+	return ok && a != nil && b != nil && a.Password == b.Password
 }
 
 func (a *MemoryAccount) ToProto() proto.Message {
+	if a == nil {
+		return nil
+	}
 	return &Account{Password: a.Password}
 }
 
@@ -37,8 +43,11 @@ func newValidator() *validator {
 }
 
 func (v *validator) add(user *protocol.MemoryUser) error {
+	if user == nil {
+		return errors.New("missing MASQUE user")
+	}
 	account, ok := user.Account.(*MemoryAccount)
-	if !ok {
+	if !ok || account == nil {
 		return errors.New("not a MASQUE account")
 	}
 	if user.Email == "" || strings.Contains(user.Email, ":") {

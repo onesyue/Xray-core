@@ -44,6 +44,8 @@ func TestAddressPool(t *testing.T) {
 }
 
 func TestAddressPoolRejects(t *testing.T) {
+	_, err := newAddressPool(netip.Prefix{})
+	require.Error(t, err)
 	for _, s := range []string{
 		"10.0.0.0/24",
 		"10.0.0.255/24",
@@ -56,4 +58,14 @@ func TestAddressPoolRejects(t *testing.T) {
 		_, err := newAddressPool(netip.MustParsePrefix(s))
 		require.Error(t, err, s)
 	}
+}
+
+func TestPoolDiagnosticsDisabled(t *testing.T) {
+	p, err := newAddressPool(netip.MustParsePrefix("192.0.2.1/30"))
+	require.NoError(t, err)
+	require.Nil(t, p.diagnostics)
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		addr, _ := p.allocate()
+		p.release(addr)
+	}))
 }

@@ -37,7 +37,9 @@ func TestPacketBounds(t *testing.T) {
 	if p, ok := parsePacket(b, 4); !ok || p.rest != 4 || len(p.payload) != 0 {
 		t.Fatal("valid split payload rejected")
 	}
-	for _, h := range [][]byte{nil, {0x45}, {0x60}, append(b, make([]byte, 9)...)} {
+	options := bytes.Clone(b)
+	options[0] = 0x46
+	for _, h := range [][]byte{nil, {0x45}, {0x60}, options, append(b, make([]byte, 9)...)} {
 		if err := writeFragments(nil, 28, 0, h, []byte{1}); err == nil {
 			t.Fatal("invalid fragment header accepted")
 		}
@@ -82,6 +84,8 @@ func TestPacketDiagnostics(t *testing.T) {
 		{"IP version", change(0, 0x75), packetInvalid},
 		{"IP header length", change(0, 0x44), packetInvalid},
 		{"IP total length", change(3, 19), packetInvalid},
+		{"reserved IPv4 flag", change(6, 0x80), packetInvalid},
+		{"conflicting fragment flags", change(6, 0x60), packetInvalid},
 		{"TCP data offset", change(ipv4HeaderSize+12, 0x40), packetInvalid},
 		{"TCP flags", change(ipv4HeaderSize+13, tcpSyn|tcpFin), packetInvalid},
 		{"short option", p.bytes(p.seq, tcpSyn, []byte{1, 1, 1, 2}, nil), packetInvalid},

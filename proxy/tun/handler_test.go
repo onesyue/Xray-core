@@ -27,6 +27,15 @@ func (l *countedTun) Close() error {
 	return l.link.Close()
 }
 
+func TestHandlerStartWithoutConfig(t *testing.T) {
+	for _, h := range []*Handler{{}, {config: &Config{}}} {
+		if err := h.Start(); err == nil {
+			t.Fatal("uninitialized handler started")
+		}
+		checkClose(t, h)
+	}
+}
+
 func TestHandlerDiagnosticsAndConcurrentClose(t *testing.T) {
 	ctx, snapshot := WithDiagnostics(context.WithValue(context.Background(), core.XrayKey(1), new(core.Instance)))
 	h := new(Handler)

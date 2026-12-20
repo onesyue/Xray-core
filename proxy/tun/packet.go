@@ -81,7 +81,12 @@ func decodePacket(b []byte, rest int) (p packet, status packetStatus) {
 		if size > len(b) || total-len(b) > rest {
 			return p, packetTruncated
 		}
-		if f := binary.BigEndian.Uint16(b[6:]); f&0x3fff != 0 {
+		f := binary.BigEndian.Uint16(b[6:])
+		// The reserved flag must be zero. A fragment cannot also forbid fragmentation.
+		if f&0x8000 != 0 || f&0x4000 != 0 && f&0x3fff != 0 {
+			return p, packetInvalid
+		}
+		if f&0x3fff != 0 {
 			p.fragment, p.more, p.offset, p.id = true, f&0x2000 != 0, int(f&0x1fff)*8, uint32(binary.BigEndian.Uint16(b[4:]))
 		}
 		p.proto = b[9]
@@ -254,7 +259,7 @@ func checksum(s uint64) uint16 {
 // of the packet if it is an IPv6 one
 func writeFragments(tun Tun, mtu int, id uint32, header, payload []byte) error {
 	var b [ipv6HeaderSize + fragmentHeaderSize + udpHeaderSize]byte
-	if len(header) < ipv4HeaderSize || header[0]>>4 != 4 && (header[0]>>4 != 6 || len(header) < ipv6HeaderSize) {
+	if len(header) < ipv4HeaderSize || header[0] != 0x45 && (header[0]>>4 != 6 || len(header) < ipv6HeaderSize) {
 		return errors.New("invalid IP header for fragmentation")
 	}
 	size := ipv4HeaderSize

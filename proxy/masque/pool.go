@@ -1,25 +1,69 @@
 package masque
 
 import (
+	"context"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/common/errors"
 )
 
+// DiagnosticSnapshot aggregates the clients and servers created with one
+// diagnostics context. Dual-stack tunnels count once but lease two addresses.
+type DiagnosticSnapshot struct {
+	LeasedAddresses     int64
+	PoolExhaustions     uint64
+	ActiveClientTunnels int64
+	ClientDialErrors    uint64
+	RunningServers      int64
+	ActiveServerTunnels int64
+	InvalidPackets      uint64
+}
+
+type diagnosticKey struct{}
+
+type diagnostics struct {
+	leases, clientTunnels, servers, serverTunnels atomic.Int64
+	exhaustions, dialErrors, invalidPackets       atomic.Uint64
+}
+
+// WithDiagnostics enables numeric counters for NewClient and NewServer in ctx
+// and its descendants. No addresses, users or packet contents are retained.
+func WithDiagnostics(ctx context.Context) (context.Context, func() DiagnosticSnapshot) {
+	d := new(diagnostics)
+	return context.WithValue(ctx, diagnosticKey{}, d), func() DiagnosticSnapshot {
+		return DiagnosticSnapshot{
+			LeasedAddresses:     d.leases.Load(),
+			PoolExhaustions:     d.exhaustions.Load(),
+			ActiveClientTunnels: d.clientTunnels.Load(),
+			ClientDialErrors:    d.dialErrors.Load(),
+			RunningServers:      d.servers.Load(),
+			ActiveServerTunnels: d.serverTunnels.Load(),
+			InvalidPackets:      d.invalidPackets.Load(),
+		}
+	}
+}
+
+func diagnosticsFromContext(ctx context.Context) *diagnostics {
+	d, _ := ctx.Value(diagnosticKey{}).(*diagnostics)
+	return d
+}
+
 type addressPool struct {
-	mu     sync.Mutex
-	prefix netip.Prefix
-	server netip.Addr
-	first  netip.Addr
-	last   netip.Addr
-	next   netip.Addr
-	used   map[netip.Addr]struct{}
+	diagnostics *diagnostics
+	mu          sync.Mutex
+	prefix      netip.Prefix
+	server      netip.Addr
+	first       netip.Addr
+	last        netip.Addr
+	next        netip.Addr
+	used        map[netip.Addr]struct{}
 }
 
 func newAddressPool(address netip.Prefix) (*addressPool, error) {
 	server := address.Addr()
-	if server.Is4In6() || server.Zone() != "" {
+	if !address.IsValid() || server.Is4In6() || server.Zone() != "" {
 		return nil, errors.New("invalid address ", address)
 	}
 	prefix := address.Masked()
@@ -64,9 +108,15 @@ func (p *addressPool) allocate() (netip.Addr, bool) {
 		if _, found := p.used[addr]; !found && addr != p.server {
 			p.used[addr] = struct{}{}
 			p.next = next
+			if d := p.diagnostics; d != nil {
+				d.leases.Add(1)
+			}
 			return addr, true
 		}
 		if next == p.next {
+			if d := p.diagnostics; d != nil {
+				d.exhaustions.Add(1)
+			}
 			return netip.Addr{}, false
 		}
 		addr = next
@@ -76,5 +126,10 @@ func (p *addressPool) allocate() (netip.Addr, bool) {
 func (p *addressPool) release(addr netip.Addr) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if d := p.diagnostics; d != nil {
+		if _, ok := p.used[addr]; ok {
+			d.leases.Add(-1)
+		}
+	}
 	delete(p.used, addr)
 }

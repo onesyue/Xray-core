@@ -49,19 +49,26 @@ type StackOptions struct {
 // invalid packets are disjoint subsets of drops. Fragments awaiting reassembly
 // are not drops. ActiveSessions counts established TCP connections, inbound UDP
 // flows and locally opened UDP ports (once per port, across address families).
+// StackStarts counts first starts only. StackCloses includes stacks closed
+// before Start. ReadErrors counts unexpected exits of the device reader.
 type DiagnosticSnapshot struct {
 	DroppedPackets   uint64
 	TruncatedPackets uint64
 	InvalidPackets   uint64
 	ActiveSessions   int
+	RunningStacks    int
+	StackStarts      uint64
+	StackCloses      uint64
+	ReadErrors       uint64
 }
 
 type diagnosticKey struct{}
 
 type diagnostics struct {
-	truncated, invalid, other atomic.Uint64
-	mu                        sync.Mutex
-	stacks                    map[*stack]struct{}
+	truncated, invalid, other  atomic.Uint64
+	starts, closes, readErrors atomic.Uint64
+	mu                         sync.Mutex
+	stacks                     map[*stack]struct{}
 }
 
 // WithDiagnostics enables counters for stacks created with the returned context
@@ -96,12 +103,17 @@ func (d *diagnostics) drop(reason packetStatus) {
 func (d *diagnostics) snapshot() DiagnosticSnapshot {
 	result := DiagnosticSnapshot{TruncatedPackets: d.truncated.Load(), InvalidPackets: d.invalid.Load()}
 	result.DroppedPackets = result.TruncatedPackets + result.InvalidPackets + d.other.Load()
+	result.ReadErrors = d.readErrors.Load()
 	// Read session ownership on demand. No per-session statistics updates
 	// are needed when a connection is handed off or closed.
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	result.StackCloses = d.closes.Load()
 	for s := range d.stacks {
 		s.mu.RLock()
+		if s.started && !s.closed.Load() {
+			result.RunningStacks++
+		}
 		result.ActiveSessions += len(s.conns) - int(s.opening.Load())
 		for local := range s.sockets {
 			if local.Addr() == s.addresses[0] {
@@ -115,6 +127,7 @@ func (d *diagnostics) snapshot() DiagnosticSnapshot {
 			s.udp.RUnlock()
 		}
 	}
+	result.StackStarts = d.starts.Load()
 	return result
 }
 
@@ -213,6 +226,9 @@ func (s *stack) Start() error {
 		return errors.New("missing tun")
 	}
 	s.started = true
+	if d := s.diagnostics; d != nil {
+		d.starts.Add(1)
+	}
 	go s.read()
 	return nil
 }
@@ -254,6 +270,7 @@ func (s *stack) shutdown() {
 	if d := s.diagnostics; d != nil {
 		d.mu.Lock()
 		delete(d.stacks, s)
+		d.closes.Add(1)
 		d.mu.Unlock()
 	}
 }
@@ -274,7 +291,11 @@ func (s *stack) read() {
 		}
 	}
 	if !s.closed.Load() {
+		if d := s.diagnostics; d != nil {
+			d.readErrors.Add(1)
+		}
 		errors.LogErrorInner(s.ctx, err, "[tun] failed to read a packet, no more are read")
+		_ = s.Close()
 	}
 }
 
@@ -556,7 +577,10 @@ func (s *stack) handleUDP(p packet, verify bool) {
 			s.diagnostics.drop(packetDropped)
 			b.Release()
 		} else {
-			s.udp.HandlePacket(src, net.UDPDestination(net.IPAddress(p.dst.AsSlice()), net.Port(binary.BigEndian.Uint16(u[2:]))), b)
+			dst := net.UDPDestination(net.IPAddress(p.dst.AsSlice()), net.Port(binary.BigEndian.Uint16(u[2:])))
+			if !s.udp.HandlePacket(src, dst, b) {
+				s.diagnostics.drop(packetDropped)
+			}
 		}
 		s.mu.RUnlock()
 	} else if b.UDP = &src; !socket.queue.push(b) {
@@ -663,6 +687,9 @@ func (u *udpSocket) ReadFrom(p []byte) (int, net.Addr, error) {
 }
 
 func (u *udpSocket) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if u.queue.closed.Load() {
+		return 0, gonet.ErrClosed
+	}
 	to, ok := addr.(*net.UDPAddr)
 	if !ok || to == nil || to.Port < 0 || to.Port > math.MaxUint16 {
 		return 0, errors.New("invalid udp address")
@@ -688,8 +715,8 @@ func (u *udpSocket) Close() error {
 			delete(u.stack.sockets, local)
 		}
 	}
-	u.stack.mu.Unlock()
 	u.queue.close()
+	u.stack.mu.Unlock()
 	return nil
 }
 

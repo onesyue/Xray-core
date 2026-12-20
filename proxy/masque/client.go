@@ -36,6 +36,7 @@ const (
 )
 
 type Client struct {
+	diagnostics   *diagnostics
 	server        *protocol.ServerSpec
 	policyManager policy.Manager
 	remoteDNS     []netip.Addr
@@ -52,22 +53,35 @@ type Client struct {
 
 	tunnelsMu sync.Mutex
 	tunnels   map[*tunnel]struct{}
+	closeOnce sync.Once
 }
 
-func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
-	v := core.MustFromContext(ctx)
-	p := v.GetFeature(policy.ManagerType()).(policy.Manager)
-
-	streamSettings := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
+func transportSettings(ctx context.Context) (*masque.Config, error) {
+	streamSettings, _ := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
+	if streamSettings == nil {
+		return nil, errors.New("missing MASQUE stream settings")
+	}
 	transportConfig, ok := streamSettings.ProtocolSettings.(*masque.Config)
-	if !ok {
+	if !ok || transportConfig == nil {
 		return nil, errors.New("not masque transport")
 	}
 	if tls.ConfigFromStreamSettings(streamSettings) == nil {
 		return nil, errors.New(`MASQUE requires "security": "tls"`)
 	}
-	if config.Server == nil {
-		return nil, errors.New(`no target server found`)
+	return transportConfig, nil
+}
+
+func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
+	if err := config.Validate(); err != nil {
+		return nil, err
+	}
+	transportConfig, err := transportSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	p, ok := core.FromContext(ctx).GetFeature(policy.ManagerType()).(policy.Manager)
+	if !ok {
+		return nil, errors.New("missing MASQUE policy manager")
 	}
 	server, err := protocol.NewServerSpecFromPB(config.Server)
 	if err != nil {
@@ -88,6 +102,7 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 	}
 
 	c := &Client{
+		diagnostics:   diagnosticsFromContext(ctx),
 		server:        server,
 		policyManager: p,
 		remoteDNS:     remoteDNS,
@@ -100,9 +115,18 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 
 func (c *Client) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
-	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() {
+	if len(outbounds) == 0 {
 		return errors.New("target not specified")
+	}
+	ob := outbounds[len(outbounds)-1]
+	if ob == nil || ob.Target.Address == nil || !ob.Target.IsValid() {
+		return errors.New("target not specified")
+	}
+	if ob.Target.Network != net.Network_TCP && ob.Target.Network != net.Network_UDP {
+		return errors.New("unsupported MASQUE target network")
+	}
+	if link == nil || dialer == nil {
+		return errors.New("missing MASQUE link or dialer")
 	}
 	ob.Name = "masque"
 	ob.CanSpliceCopy = 3
@@ -164,8 +188,6 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		}
 		reader = uc
 		writer = uc
-	default:
-		panic(ob.Target.Network)
 	}
 
 	requestFunc := func() error {
@@ -191,7 +213,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 func (c *Client) getTunnel(ctx context.Context, dialer internet.Dialer) (*splithttp.XmuxClient, *tunnel, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.ctx.Err() != nil {
+	if c.ctx == nil || c.ctx.Err() != nil {
 		return nil, nil, errors.New("closed")
 	}
 	if err := ctx.Err(); err != nil {
@@ -227,26 +249,40 @@ func (c *Client) getTunnel(ctx context.Context, dialer internet.Dialer) (*splith
 func (c *Client) newXmuxConn() splithttp.XmuxConn {
 	t, err := c.establish(c.dialCtx, c.dialer)
 	if err != nil {
+		if d := c.diagnostics; d != nil {
+			d.dialErrors.Add(1)
+		}
 		c.lastErr, c.lastErrAt = err, time.Now()
 		return failedTunnel(err)
 	}
 	c.lastErr = nil
-	c.tunnelsMu.Lock()
-	if c.tunnels == nil {
-		c.tunnelsMu.Unlock()
+	if !c.addTunnel(t) {
 		t.close()
 		return failedTunnel(errors.New("closed"))
-	}
-	c.tunnels[t] = struct{}{}
-	c.tunnelsMu.Unlock()
-	if t.IsClosed() {
-		c.removeTunnel(t)
 	}
 	return t
 }
 
+func (c *Client) addTunnel(t *tunnel) bool {
+	c.tunnelsMu.Lock()
+	defer c.tunnelsMu.Unlock()
+	if c.tunnels == nil || t.IsClosed() {
+		return false
+	}
+	c.tunnels[t] = struct{}{}
+	if d := c.diagnostics; d != nil {
+		d.clientTunnels.Add(1)
+	}
+	return true
+}
+
 func (c *Client) removeTunnel(t *tunnel) {
 	c.tunnelsMu.Lock()
+	if d := c.diagnostics; d != nil {
+		if _, ok := c.tunnels[t]; ok {
+			d.clientTunnels.Add(-1)
+		}
+	}
 	delete(c.tunnels, t)
 	c.tunnelsMu.Unlock()
 }
@@ -260,8 +296,10 @@ func (c *Client) establish(ctx context.Context, dialer internet.Dialer) (*tunnel
 		return nil, err
 	}
 	mconn, ok := stat.TryUnwrapStatsConn(conn).(*masque.Conn)
-	if !ok {
-		conn.Close()
+	if !ok || mconn == nil {
+		if !ok && conn != nil {
+			_ = conn.Close()
+		}
 		return nil, errors.New("not a CONNECT-IP connection")
 	}
 	t, err := newTunnel(conn, mconn.LocalAddrs(), c.remoteDNS, c.removeTunnel)
@@ -274,14 +312,21 @@ func (c *Client) establish(ctx context.Context, dialer internet.Dialer) (*tunnel
 }
 
 func (c *Client) Close() error {
-	c.cancel()
-	c.tunnelsMu.Lock()
-	tunnels := c.tunnels
-	c.tunnels = nil
-	c.tunnelsMu.Unlock()
-	for t := range tunnels {
-		t.close()
-	}
+	c.closeOnce.Do(func() {
+		if c.cancel != nil {
+			c.cancel()
+		}
+		c.tunnelsMu.Lock()
+		tunnels := c.tunnels
+		c.tunnels = nil
+		if d := c.diagnostics; d != nil {
+			d.clientTunnels.Add(-int64(len(tunnels)))
+		}
+		c.tunnelsMu.Unlock()
+		for t := range tunnels {
+			t.close()
+		}
+	})
 	return nil
 }
 
@@ -355,16 +400,24 @@ func (t *tunnel) readFromTunnel() {
 			errors.LogInfoInner(context.Background(), err, "MASQUE: tunnel closed")
 			return
 		}
+		if n <= 0 || n > len(b) {
+			continue
+		}
 		t.dev.Write([][]byte{b[:n]}, 0)
 	}
 }
 
 func (t *tunnel) writeToTunnel() {
+	defer t.close()
 	bufs := [][]byte{make([]byte, masque.MinPacketSize)}
 	sizes := []int{0}
 	for {
-		if _, err := t.dev.Read(bufs, sizes, 0); err != nil {
+		n, err := t.dev.Read(bufs, sizes, 0)
+		if err != nil {
 			return
+		}
+		if n != 1 || sizes[0] <= 0 || sizes[0] > len(bufs[0]) {
+			continue
 		}
 		if _, err := t.conn.Write(bufs[0][:sizes[0]]); err != nil {
 			var ptb *masque.PacketTooBigError

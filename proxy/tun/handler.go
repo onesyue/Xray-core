@@ -135,6 +135,12 @@ func (t *Handler) Start() error {
 	if t.stack != nil {
 		return nil
 	}
+	if err := t.config.Validate(); err != nil {
+		return err
+	}
+	if t.policyManager == nil || t.dispatcher == nil {
+		return errors.New("tun handler not initialized")
+	}
 	tunName := t.config.Name
 	tunInterface, err := NewTun(t.config)
 	if err != nil {
@@ -304,6 +310,9 @@ func (t *Handler) Process(ctx context.Context, network net.Network, conn stat.Co
 func init() {
 	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
 		t := &Handler{config: config.(*Config)}
+		if t.config == nil {
+			return nil, errors.New("missing tun config")
+		}
 		err := core.RequireFeatures(ctx, func(pm policy.Manager, dispatcher routing.Dispatcher) error {
 			return t.Init(ctx, pm, dispatcher)
 		})

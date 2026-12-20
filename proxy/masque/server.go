@@ -2,8 +2,10 @@ package masque
 
 import (
 	"context"
+	"encoding/binary"
 	go_errors "errors"
 	"io"
+	"math"
 	stdnet "net"
 	"net/http"
 	"net/netip"
@@ -25,11 +27,9 @@ import (
 	xtun "github.com/xtls/xray-core/proxy/tun"
 	"github.com/xtls/xray-core/proxy/wireguard"
 	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/masque"
 	"github.com/xtls/xray-core/transport/internet/masque/connectip"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
 const (
@@ -38,21 +38,24 @@ const (
 )
 
 type Server struct {
-	validator  *validator
-	dispatcher routing.Dispatcher
-	ctx        context.Context
-	tag        string
-	sniffing   session.SniffingRequest
-	mtu        int
+	diagnostics *diagnostics
+	validator   *validator
+	dispatcher  routing.Dispatcher
+	ctx         context.Context
+	tag         string
+	sniffing    session.SniffingRequest
+	mtu         int
 
 	dev   tun.Device
 	pools []*addressPool
 	local []netip.Addr
 
-	mu      sync.RWMutex
-	tunnels map[netip.Addr]*serverTunnel
-	closed  bool
-	started bool
+	mu        sync.RWMutex
+	tunnels   map[netip.Addr]*serverTunnel
+	closed    bool
+	started   bool
+	closeOnce sync.Once
+	closeErr  error
 }
 
 type serverTunnel struct {
@@ -63,8 +66,10 @@ type serverTunnel struct {
 	queue  chan *buf.Buffer
 	done   chan struct{}
 
-	mu    sync.Mutex
-	conns map[net.Conn]struct{}
+	mu          sync.Mutex
+	conns       map[net.Conn]struct{}
+	connOnce    sync.Once
+	releaseOnce sync.Once
 }
 
 func newServerTunnel(conn stat.Connection, user *protocol.MemoryUser) *serverTunnel {
@@ -78,10 +83,10 @@ func newServerTunnel(conn stat.Connection, user *protocol.MemoryUser) *serverTun
 }
 
 func (t *serverTunnel) send(b *buf.Buffer) bool {
-	select {
-	case <-t.done:
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.conns == nil {
 		return false
-	default:
 	}
 	select {
 	case t.queue <- b:
@@ -101,34 +106,60 @@ func (t *serverTunnel) track(conn net.Conn) bool {
 	return true
 }
 
-func (t *serverTunnel) untrack(conn net.Conn) {
+func (t *serverTunnel) untrack(conn net.Conn) bool {
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, owned := t.conns[conn]
 	delete(t.conns, conn)
-	t.mu.Unlock()
+	return owned
+}
+
+func (t *serverTunnel) closeConn() {
+	t.connOnce.Do(func() {
+		if t.conn != nil {
+			_ = t.conn.Close()
+		}
+	})
 }
 
 func (t *serverTunnel) close() {
 	t.mu.Lock()
 	conns := t.conns
-	if conns != nil {
-		t.conns = nil
-		close(t.done)
+	if conns == nil {
+		t.mu.Unlock()
+		return
 	}
+	t.conns = nil
+	close(t.done)
 	t.mu.Unlock()
+	t.closeConn()
 	for conn := range conns {
 		conn.Close()
+	}
+	// No new send can succeed. The writer may already own one buffer.
+	for {
+		select {
+		case b := <-t.queue:
+			b.Release()
+		default:
+			return
+		}
 	}
 }
 
 func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
-	v := core.MustFromContext(ctx)
-
-	streamSettings := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
-	if _, ok := streamSettings.ProtocolSettings.(*masque.Config); !ok {
-		return nil, errors.New("not masque transport")
+	if config == nil {
+		return nil, errors.New("missing MASQUE server config")
 	}
-	if tls.ConfigFromStreamSettings(streamSettings) == nil {
-		return nil, errors.New(`MASQUE requires "security": "tls"`)
+	if config.Mtu != 0 && (config.Mtu < 1280 || config.Mtu > math.MaxUint16) {
+		return nil, errors.New("invalid MASQUE MTU")
+	}
+	if _, err := transportSettings(ctx); err != nil {
+		return nil, err
+	}
+	dispatcher, ok := core.FromContext(ctx).GetFeature(routing.DispatcherType()).(routing.Dispatcher)
+	if !ok {
+		return nil, errors.New("missing MASQUE dispatcher")
 	}
 
 	users := newValidator()
@@ -142,6 +173,7 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 		}
 	}
 
+	d := diagnosticsFromContext(ctx)
 	var pools []*addressPool
 	var local []netip.Addr
 	for _, s := range config.Address {
@@ -156,6 +188,7 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 		if err != nil {
 			return nil, err
 		}
+		pool.diagnostics = d
 		pools = append(pools, pool)
 		local = append(local, prefix.Addr())
 	}
@@ -168,13 +201,14 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 		mtu = masque.MinPacketSize
 	}
 	s := &Server{
-		validator:  users,
-		dispatcher: v.GetFeature(routing.DispatcherType()).(routing.Dispatcher),
-		ctx:        core.ToBackgroundDetachedContext(ctx),
-		mtu:        mtu,
-		pools:      pools,
-		local:      local,
-		tunnels:    make(map[netip.Addr]*serverTunnel),
+		validator:   users,
+		diagnostics: d,
+		dispatcher:  dispatcher,
+		ctx:         core.ToBackgroundDetachedContext(ctx),
+		mtu:         mtu,
+		pools:       pools,
+		local:       local,
+		tunnels:     make(map[netip.Addr]*serverTunnel),
 	}
 	if inbound := session.InboundFromContext(ctx); inbound != nil {
 		s.tag = inbound.Tag
@@ -193,32 +227,45 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 func (s *Server) Start() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.started || s.closed {
+	if s.closed {
+		return io.ErrClosedPipe
+	}
+	if s.started {
 		return nil
 	}
+	if s.dev == nil {
+		return errors.New("missing MASQUE device")
+	}
 	s.started = true
+	if d := s.diagnostics; d != nil {
+		d.servers.Add(1)
+	}
 	go s.readFromStack()
 	return nil
 }
 
 func (s *Server) Close() error {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return nil
-	}
-	s.closed = true
-	var tunnels []*serverTunnel
-	for _, t := range s.tunnels {
-		if !slices.Contains(tunnels, t) {
-			tunnels = append(tunnels, t)
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		if d := s.diagnostics; d != nil && s.started {
+			d.servers.Add(-1)
 		}
-	}
-	s.mu.Unlock()
-	for _, t := range tunnels {
-		t.conn.Close()
-	}
-	return s.dev.Close()
+		var tunnels []*serverTunnel
+		for addr, t := range s.tunnels {
+			if addr == t.addrs[0] {
+				tunnels = append(tunnels, t)
+			}
+		}
+		s.mu.Unlock()
+		for _, t := range tunnels {
+			s.release(t)
+		}
+		if s.dev != nil {
+			s.closeErr = s.dev.Close()
+		}
+	})
+	return s.closeErr
 }
 
 func (s *Server) AddUser(ctx context.Context, user *protocol.MemoryUser) error {
@@ -231,15 +278,16 @@ func (s *Server) RemoveUser(ctx context.Context, email string) error {
 		return err
 	}
 	s.mu.RLock()
-	var conns []stat.Connection
-	for _, t := range s.tunnels {
-		if t.user == user && !slices.Contains(conns, t.conn) {
-			conns = append(conns, t.conn)
+	var tunnels []*serverTunnel
+	for addr, t := range s.tunnels {
+		if t.user == user && addr == t.addrs[0] {
+			tunnels = append(tunnels, t)
 		}
 	}
 	s.mu.RUnlock()
-	for _, conn := range conns {
-		conn.Close()
+	for _, t := range tunnels {
+		// Process returns the lease once forwarding has stopped.
+		t.closeConn()
 	}
 	return nil
 }
@@ -260,17 +308,36 @@ func (s *Server) Network() []net.Network {
 	return []net.Network{net.Network_TCP}
 }
 
+func (s *Server) authenticate(r *http.Request) *protocol.MemoryUser {
+	if len(r.Header.Values("Authorization")) != 1 {
+		return nil
+	}
+	name, password, ok := r.BasicAuth()
+	if !ok {
+		return nil
+	}
+	return s.validator.get(name, password)
+}
+
 func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher) error {
 	sconn, ok := stat.TryUnwrapStatsConn(conn).(*masque.ServerConn)
-	if !ok {
+	if !ok || sconn == nil || sconn.Request() == nil {
 		return errors.New("not a MASQUE connection")
 	}
 	inbound := session.InboundFromContext(ctx)
+	if inbound == nil {
+		return errors.New("missing MASQUE inbound")
+	}
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
+		return io.ErrClosedPipe
+	}
 	inbound.Name = "masque"
 	inbound.CanSpliceCopy = 3
 
-	name, pass, _ := sconn.Request().BasicAuth()
-	user := s.validator.get(name, pass)
+	user := s.authenticate(sconn.Request())
 	if user == nil {
 		sconn.Reject(http.StatusUnauthorized, http.Header{"WWW-Authenticate": {authenticateHeader}})
 		log.Record(&log.AccessMessage{
@@ -279,7 +346,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 			Status: log.AccessRejected,
 			Reason: errors.New("invalid credentials"),
 		})
-		return errors.New("MASQUE: authentication failed for ", name)
+		return errors.New("MASQUE: authentication failed")
 	}
 	inbound.User = user
 
@@ -304,7 +371,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 		return errors.New("MASQUE: server closed")
 	}
 	if !s.validator.contains(user) {
-		return errors.New("MASQUE: user ", name, " was removed")
+		return errors.New("MASQUE: user was removed")
 	}
 	go s.writeToTunnel(t)
 
@@ -373,31 +440,48 @@ func serveAddressRequests(t *serverTunnel) {
 func (s *Server) register(t *serverTunnel) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed || len(t.addrs) == 0 {
 		return false
 	}
 	for _, addr := range t.addrs {
+		if s.tunnels[addr] != nil {
+			return false
+		}
+	}
+	for _, addr := range t.addrs {
 		s.tunnels[addr] = t
+	}
+	if d := s.diagnostics; d != nil {
+		d.serverTunnels.Add(1)
 	}
 	return true
 }
 
 func (s *Server) release(t *serverTunnel) {
-	s.mu.Lock()
-	for _, addr := range t.addrs {
-		if s.tunnels[addr] == t {
-			delete(s.tunnels, addr)
-		}
-	}
-	s.mu.Unlock()
-	t.close()
-	for _, addr := range t.addrs {
-		for _, pool := range s.pools {
-			if pool.prefix.Contains(addr) {
-				pool.release(addr)
+	// Shutdown and the returning Process may race. A second release could
+	// otherwise free an address already leased to a replacement tunnel.
+	t.releaseOnce.Do(func() {
+		s.mu.Lock()
+		registered := false
+		for _, addr := range t.addrs {
+			if s.tunnels[addr] == t {
+				delete(s.tunnels, addr)
+				registered = true
 			}
 		}
-	}
+		if d := s.diagnostics; d != nil && registered {
+			d.serverTunnels.Add(-1)
+		}
+		s.mu.Unlock()
+		t.close()
+		for _, addr := range t.addrs {
+			for _, pool := range s.pools {
+				if pool.prefix.Contains(addr) {
+					pool.release(addr)
+				}
+			}
+		}
+	})
 }
 
 func (s *Server) lookup(addr netip.Addr) *serverTunnel {
@@ -423,7 +507,7 @@ func (s *Server) readFromTunnel(t *serverTunnel) error {
 			}
 			return err
 		}
-		dst, ok := packetDestination(b[:n])
+		dst, ok := s.destination(b, n)
 		if !ok || dst.IsLinkLocalUnicast() || dst.IsMulticast() {
 			continue
 		}
@@ -445,6 +529,7 @@ func (s *Server) readFromTunnel(t *serverTunnel) error {
 }
 
 func (s *Server) readFromStack() {
+	defer func() { _ = s.Close() }()
 	sizes := []int{0}
 	var b *buf.Buffer
 	for {
@@ -452,15 +537,19 @@ func (s *Server) readFromStack() {
 			b = buf.NewWithSize(int32(s.mtu))
 		}
 		b.Clear()
-		if _, err := s.dev.Read([][]byte{b.Extend(int32(s.mtu))}, sizes, 0); err != nil {
+		n, err := s.dev.Read([][]byte{b.Extend(int32(s.mtu))}, sizes, 0)
+		if err != nil {
 			b.Release()
 			return
 		}
-		b.Resize(0, int32(sizes[0]))
-		dst, ok := packetDestination(b.Bytes())
+		if n != 1 {
+			continue
+		}
+		dst, ok := s.destination(b.Bytes(), sizes[0])
 		if !ok {
 			continue
 		}
+		b.Resize(0, int32(sizes[0]))
 		if t := s.lookup(dst); t != nil && t.send(b) {
 			b = nil
 		}
@@ -482,17 +571,30 @@ func (s *Server) writeToTunnel(t *serverTunnel) {
 	}
 }
 
+func (s *Server) destination(b []byte, n int) (netip.Addr, bool) {
+	if n > 0 && n <= len(b) {
+		if addr, ok := packetDestination(b[:n]); ok {
+			return addr, true
+		}
+	}
+	if d := s.diagnostics; d != nil {
+		d.invalidPackets.Add(1)
+	}
+	return netip.Addr{}, false
+}
+
 func packetDestination(packet []byte) (netip.Addr, bool) {
 	if len(packet) == 0 {
 		return netip.Addr{}, false
 	}
 	switch packet[0] >> 4 {
 	case 4:
-		if len(packet) >= 20 {
+		headerLen := int(packet[0]&15) * 4
+		if headerLen >= 20 && headerLen <= len(packet) && int(binary.BigEndian.Uint16(packet[2:])) == len(packet) {
 			return netip.AddrFrom4([4]byte(packet[16:20])), true
 		}
 	case 6:
-		if len(packet) >= 40 {
+		if len(packet) >= 40 && 40+int(binary.BigEndian.Uint16(packet[4:])) == len(packet) {
 			return netip.AddrFrom16([16]byte(packet[24:40])), true
 		}
 	}
@@ -501,15 +603,19 @@ func packetDestination(packet []byte) (netip.Addr, bool) {
 
 // HandleConnection implements tun.ConnectionHandler
 func (s *Server) HandleConnection(conn net.Conn, dest net.Destination) {
-	defer conn.Close()
 	source := net.DestinationFromAddr(conn.RemoteAddr())
 	addr, _ := netip.AddrFromSlice(source.Address.IP())
 	t := s.lookup(addr.Unmap())
 	if t == nil || !t.track(conn) {
+		_ = conn.Close()
 		errors.LogInfo(s.ctx, "MASQUE: no tunnel for ", source, " to ", dest)
 		return
 	}
-	defer t.untrack(conn)
+	defer func() {
+		if t.untrack(conn) {
+			_ = conn.Close()
+		}
+	}()
 
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
