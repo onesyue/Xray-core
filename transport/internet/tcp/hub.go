@@ -3,7 +3,10 @@ package tcp
 import (
 	"context"
 	gotls "crypto/tls"
+	stderrors "errors"
+	stdnet "net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	goreality "github.com/xtls/reality"
@@ -21,6 +24,7 @@ type Listener struct {
 	fallbackContext context.Context
 	cancelFallback  context.CancelFunc
 	listener        net.Listener
+	closed          atomic.Bool
 	tlsConfig       *gotls.Config
 	realityConfig   *goreality.Config
 	authConfig      internet.ConnectionAuthenticator
@@ -33,14 +37,26 @@ func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSe
 	l := &Listener{
 		addConn: handler,
 	}
-	tcpSettings := streamSettings.ProtocolSettings.(*Config)
-	l.config = tcpSettings
-	if l.config != nil {
-		if streamSettings.SocketSettings == nil {
-			streamSettings.SocketSettings = &internet.SocketConfig{}
-		}
-		streamSettings.SocketSettings.AcceptProxyProtocol = l.config.AcceptProxyProtocol || streamSettings.SocketSettings.AcceptProxyProtocol
+	tcpSettings, ok := streamSettings.ProtocolSettings.(*Config)
+	if !ok || tcpSettings == nil {
+		return nil, errors.New("无效的 TCP 配置")
 	}
+	if tcpSettings.HeaderSettings != nil {
+		headerConfig, err := tcpSettings.HeaderSettings.GetInstance()
+		if err != nil {
+			return nil, errors.New("invalid header settings").Base(err)
+		}
+		auth, err := internet.CreateConnectionAuthenticator(headerConfig)
+		if err != nil {
+			return nil, errors.New("invalid header settings.").Base(err)
+		}
+		l.authConfig = auth
+	}
+	l.config = tcpSettings
+	if streamSettings.SocketSettings == nil {
+		streamSettings.SocketSettings = &internet.SocketConfig{}
+	}
+	streamSettings.SocketSettings.AcceptProxyProtocol = l.config.AcceptProxyProtocol || streamSettings.SocketSettings.AcceptProxyProtocol
 	var listener net.Listener
 	var err error
 	var addr net.Addr
@@ -73,18 +89,6 @@ func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSe
 		go goreality.DetectPostHandshakeRecordsLens(l.realityConfig)
 	}
 
-	if tcpSettings.HeaderSettings != nil {
-		headerConfig, err := tcpSettings.HeaderSettings.GetInstance()
-		if err != nil {
-			return nil, errors.New("invalid header settings").Base(err)
-		}
-		auth, err := internet.CreateConnectionAuthenticator(headerConfig)
-		if err != nil {
-			return nil, errors.New("invalid header settings.").Base(err)
-		}
-		l.authConfig = auth
-	}
-
 	// Default listeners keep their historical lifetime behavior. Only the new
 	// opt-in fallback waits need cancellation while the handler owns the socket.
 	if l.realityConfig != nil && (l.realityConfig.LimitFallbackUpload.BytesPerSec != 0 || l.realityConfig.LimitFallbackDownload.BytesPerSec != 0) {
@@ -98,12 +102,12 @@ func (v *Listener) keepAccepting() {
 	for {
 		conn, err := v.listener.Accept()
 		if err != nil {
-			errStr := err.Error()
-			if strings.Contains(errStr, "closed") {
+			// A mask may return a closed-pipe error for just one peer.
+			if v.closed.Load() || stderrors.Is(err, stdnet.ErrClosed) {
 				break
 			}
 			errors.LogWarningInner(context.Background(), err, "failed to accepted raw connections")
-			if strings.Contains(errStr, "too many") {
+			if strings.Contains(err.Error(), "too many") {
 				time.Sleep(time.Millisecond * 500)
 			}
 			continue
@@ -138,6 +142,7 @@ func (v *Listener) Addr() net.Addr {
 
 // Close implements internet.Listener.Close.
 func (v *Listener) Close() error {
+	v.closed.Store(true)
 	if v.cancelFallback != nil {
 		v.cancelFallback()
 	}
