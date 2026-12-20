@@ -16,6 +16,8 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 )
 
+const defaultQueryTimeout = 4 * time.Second
+
 // Server is the interface for Name Server.
 type Server interface {
 	// Name of the Client.
@@ -136,9 +138,9 @@ func NewClient(
 			}
 		}
 
-		timeoutMs := 4000 * time.Millisecond
+		timeout := defaultQueryTimeout
 		if ns.TimeoutMs > 0 {
-			timeoutMs = time.Duration(ns.TimeoutMs) * time.Millisecond
+			timeout = time.Duration(ns.TimeoutMs) * time.Millisecond
 		}
 
 		checkSystem := ns.QueryStrategy == QueryStrategy_USE_SYS
@@ -150,7 +152,7 @@ func NewClient(
 		client.actPrior = ns.ActPrior
 		client.actUnprior = ns.ActUnprior
 		client.tag = tag
-		client.timeoutMs = timeoutMs
+		client.timeoutMs = timeout
 		client.finalQuery = ns.FinalQuery
 		client.ipOption = &ipOption
 		client.checkSystem = checkSystem

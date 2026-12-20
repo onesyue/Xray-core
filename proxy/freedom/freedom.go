@@ -400,10 +400,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		if destination.Address.Family().IsDomain() {
 			if mayBlock {
 				if strategy := h.resolveStrategy; strategy.HasStrategy() {
-					ips, err := internet.LookupForIP(destination.Address.Domain(), strategy, outGateway)
+					ips, err := internet.LookupForIPContext(ctx, destination.Address.Domain(), strategy, outGateway)
 					if err != nil { // non-force may still dial with system DNS
 						errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", destination.Address.Domain())
-						if strategy.ForceIP() {
+						if ctx.Err() != nil || strategy.ForceIP() {
 							return err
 						}
 					}
@@ -446,11 +446,20 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		if cancelAttempt != nil {
 			defer cancelAttempt()
 		}
+		if err == nil {
+			err = dialCtx.Err()
+		}
 		if err != nil {
+			if rawConn != nil {
+				_ = rawConn.Close()
+			}
 			if bDest, _ := loadBlocked(); bDest != nil || stderrors.Is(err, errBlockedByFinalRule) {
 				return nil
 			}
 			return err
+		}
+		if rawConn == nil {
+			return errors.New("outbound dialer returned no connection")
 		}
 
 		conn = rawConn

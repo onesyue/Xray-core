@@ -40,6 +40,14 @@ func dialerControllers() []func(string, string, syscall.RawConn) error {
 
 // LookupIP implements Client.
 func (c *Client) LookupIP(host string, option dns.IPOption) ([]net.IP, uint32, error) {
+	return c.LookupIPContext(context.Background(), host, option)
+}
+
+// LookupIPContext resolves host within the caller's dial budget.
+func (c *Client) LookupIPContext(ctx context.Context, host string, option dns.IPOption) ([]net.IP, uint32, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	if c == nil {
 		return nil, 0, errors.New("nil local DNS client")
 	}
@@ -53,9 +61,14 @@ func (c *Client) LookupIP(host string, option dns.IPOption) ([]net.IP, uint32, e
 		if c.r == nil {
 			return nil, 0, errors.New("missing local DNS resolver")
 		}
-		ips, err = c.r.LookupIP(context.Background(), "ip", host)
-	} else {
+		ips, err = c.r.LookupIP(ctx, "ip", host)
+	} else if ctx.Done() == nil {
 		ips, err = net.LookupIP(host)
+	} else {
+		ips, err = stdnet.DefaultResolver.LookupIP(ctx, "ip", host)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, 0, ctxErr
 	}
 	if err != nil {
 		return nil, 0, err

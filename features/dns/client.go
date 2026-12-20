@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"context"
 	stderrors "errors"
 	"reflect"
 
@@ -25,6 +26,12 @@ type Client interface {
 
 	// LookupIP returns IP address for the given domain. IPs may contain IPv4 and/or IPv6 addresses.
 	LookupIP(domain string, option IPOption) ([]net.IP, uint32, error)
+}
+
+// ContextClient optionally supports canceling an in-flight DNS lookup.
+type ContextClient interface {
+	Client
+	LookupIPContext(ctx context.Context, domain string, option IPOption) ([]net.IP, uint32, error)
 }
 
 // ClientType returns the type of Client interface. Can be used for implementing common.HasType.

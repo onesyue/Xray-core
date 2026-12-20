@@ -234,6 +234,44 @@ func TestFreedomCanceledContextAbortsRetryBackoffImmediately(t *testing.T) {
 	}
 }
 
+type partialDialConn struct {
+	net.Conn
+	closes int
+}
+
+func (c *partialDialConn) Close() error {
+	c.closes++
+	return nil
+}
+
+func TestFreedomUnclaimedDial(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		dialErr, want error
+	}{
+		{"partial failure", syscall.ECONNREFUSED, syscall.ECONNREFUSED},
+		{"late success", nil, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFreedomHandlerForTest(t, &Config{FinalRules: []*FinalRuleConfig{{Action: RuleAction_Allow}}})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			conn := new(partialDialConn)
+			dialer := &scriptedDialer{fn: func(int32, context.Context, net.Destination) (stat.Connection, error) {
+				if tc.dialErr == nil {
+					cancel()
+				}
+				return conn, tc.dialErr
+			}}
+			ctx = freedomSessionCtx(ctx, "", net.TCPDestination(net.LocalHostIP, 80))
+			err := h.Process(ctx, newClosedPipeLink(), dialer)
+			if !stderrors.Is(err, tc.want) || conn.closes != 1 || dialer.calls.Load() != 1 {
+				t.Fatalf("got %v, %d closes, %d dials", err, conn.closes, dialer.calls.Load())
+			}
+		})
+	}
+}
+
 func TestFreedomPreservesRetriesOnTransientDialFailures(t *testing.T) {
 	h := newFreedomHandlerForTest(t, &Config{
 		FinalRules: []*FinalRuleConfig{{Action: RuleAction_Allow}},
