@@ -16,10 +16,31 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet/masque"
 	"golang.zx2c4.com/wireguard/tun"
 )
+
+func TestServerRejectsIncompleteSession(t *testing.T) {
+	s := new(Server)
+	require.Error(t, s.Process(t.Context(), net.Network_TCP, &masque.ServerConn{}, nil))
+	inbound := new(session.Inbound)
+	ctx := session.ContextWithInbound(t.Context(), inbound)
+	require.Error(t, s.Process(ctx, net.Network_TCP, (*masque.ServerConn)(nil), nil))
+	require.Error(t, s.Process(ctx, net.Network_TCP, &masque.ServerConn{}, nil))
+	require.Empty(t, inbound.Name)
+}
+
+func TestServerRejectsInvalidDestination(t *testing.T) {
+	conn := &stackConn{}
+	s := &Server{ctx: t.Context(), tunnels: map[netip.Addr]*serverTunnel{
+		netip.MustParseAddr("10.13.0.2"): newServerTunnel(nil, &protocol.MemoryUser{}),
+	}}
+	s.HandleConnection(conn, net.TCPDestination(nil, 443))
+	require.EqualValues(t, 1, conn.closed.Load())
+}
 
 type fakeTunnelConn struct {
 	mu      sync.Mutex

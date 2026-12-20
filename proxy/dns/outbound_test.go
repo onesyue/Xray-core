@@ -21,6 +21,22 @@ func (c *countedConn) Close() error {
 	return c.Conn.Close()
 }
 
+func TestOutboundRejectsMissingConnection(t *testing.T) {
+	for _, conn := range []stat.Connection{nil, (*stat.CounterConnection)(nil), &stat.CounterConnection{}} {
+		c := &outboundConn{
+			connReady: make(chan struct{}),
+			dialer:    func() (stat.Connection, error) { return conn, nil },
+		}
+		if _, err := c.Write([]byte{1}); err == nil {
+			t.Fatal("write accepted missing connection")
+		}
+		_ = c.Close()
+		if _, err := c.Read(nil); err != io.EOF {
+			t.Fatalf("read after close returned %v", err)
+		}
+	}
+}
+
 func TestOutboundConcurrentClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := &outboundConn{connReady: make(chan struct{})}

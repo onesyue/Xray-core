@@ -113,8 +113,8 @@ func (l *Loopback) Process(ctx context.Context, link *transport.Link, _ internet
 }
 
 func (l *Loopback) init(config *Config, dispatcherInstance routing.Dispatcher) error {
-	if config == nil {
-		return errors.New("missing loopback config")
+	if err := config.Validate(); err != nil {
+		return err
 	}
 	l.dispatcherInstance = dispatcherInstance
 	l.inboundTag = config.InboundTag
@@ -130,9 +130,13 @@ func (l *Loopback) init(config *Config, dispatcherInstance routing.Dispatcher) e
 
 func init() {
 	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
+		cfg := config.(*Config)
+		if cfg == nil {
+			return nil, errors.New("missing loopback config")
+		}
 		l := new(Loopback)
 		err := core.RequireFeatures(ctx, func(dispatcherInstance routing.Dispatcher) error {
-			return l.init(config.(*Config), dispatcherInstance)
+			return l.init(cfg, dispatcherInstance)
 		})
 		return l, err
 	}))

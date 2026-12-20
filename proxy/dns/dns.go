@@ -68,12 +68,16 @@ func recordResult(err error, success, failure *atomic.Uint64) {
 
 func init() {
 	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
+		cfg := config.(*Config)
+		if cfg == nil {
+			return nil, errors.New("missing DNS config")
+		}
 		h := new(Handler)
 		if err := core.RequireFeatures(ctx, func(dnsClient dns.Client, policyManager policy.Manager) error {
 			core.OptionalFeatures(ctx, func(fdns dns.FakeDNSEngine) {
 				h.fdns = fdns
 			})
-			return h.Init(config.(*Config), dnsClient, policyManager)
+			return h.Init(cfg, dnsClient, policyManager)
 		}); err != nil {
 			return nil, err
 		}
@@ -593,7 +597,8 @@ func (c *outboundConn) dial() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if conn == nil {
+	counter, wrapped := conn.(*stat.CounterConnection)
+	if conn == nil || (wrapped && (counter == nil || counter.Connection == nil)) {
 		return nil, errors.New("missing DNS outbound connection")
 	}
 	c.access.Lock()

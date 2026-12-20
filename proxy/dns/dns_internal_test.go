@@ -15,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	dnsproto "github.com/xtls/xray-core/common/protocol/dns"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
@@ -22,6 +23,12 @@ import (
 	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/net/dns/dnsmessage"
 )
+
+func TestMissingConfigBeforeFeatureResolution(t *testing.T) {
+	obj, err := core.CreateObject(new(core.Instance), (*Config)(nil))
+	require.Error(t, err)
+	require.Nil(t, obj)
+}
 
 func TestParseQuery(t *testing.T) {
 	// A single A question for a. with an empty EDNS record.

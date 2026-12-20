@@ -25,11 +25,9 @@ import (
 	xtun "github.com/xtls/xray-core/proxy/tun"
 	"github.com/xtls/xray-core/proxy/wireguard"
 	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/masque"
 	"github.com/xtls/xray-core/transport/internet/masque/connectip"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
 const (
@@ -121,14 +119,15 @@ func (t *serverTunnel) close() {
 }
 
 func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
-	v := core.MustFromContext(ctx)
-
-	streamSettings := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
-	if _, ok := streamSettings.ProtocolSettings.(*masque.Config); !ok {
-		return nil, errors.New("not masque transport")
+	if config == nil {
+		return nil, errors.New("missing MASQUE server config")
 	}
-	if tls.ConfigFromStreamSettings(streamSettings) == nil {
-		return nil, errors.New(`MASQUE requires "security": "tls"`)
+	if _, err := transportConfigFromContext(ctx); err != nil {
+		return nil, err
+	}
+	dispatcher, ok := core.FromContext(ctx).GetFeature(routing.DispatcherType()).(routing.Dispatcher)
+	if !ok {
+		return nil, errors.New("missing MASQUE dispatcher")
 	}
 
 	users := newValidator()
@@ -169,7 +168,7 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 	}
 	s := &Server{
 		validator:  users,
-		dispatcher: v.GetFeature(routing.DispatcherType()).(routing.Dispatcher),
+		dispatcher: dispatcher,
 		ctx:        core.ToBackgroundDetachedContext(ctx),
 		mtu:        mtu,
 		pools:      pools,
@@ -261,11 +260,14 @@ func (s *Server) Network() []net.Network {
 }
 
 func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher) error {
-	sconn, ok := stat.TryUnwrapStatsConn(conn).(*masque.ServerConn)
-	if !ok {
+	sconn, ok := unwrapConnection(conn).(*masque.ServerConn)
+	if !ok || sconn == nil || sconn.Request() == nil {
 		return errors.New("not a MASQUE connection")
 	}
 	inbound := session.InboundFromContext(ctx)
+	if inbound == nil {
+		return errors.New("missing MASQUE inbound")
+	}
 	inbound.Name = "masque"
 	inbound.CanSpliceCopy = 3
 
@@ -501,8 +503,27 @@ func packetDestination(packet []byte) (netip.Addr, bool) {
 
 // HandleConnection implements tun.ConnectionHandler
 func (s *Server) HandleConnection(conn net.Conn, dest net.Destination) {
+	if conn == nil {
+		return
+	}
 	defer conn.Close()
-	source := net.DestinationFromAddr(conn.RemoteAddr())
+	if !validTarget(dest) {
+		return
+	}
+	remote := conn.RemoteAddr()
+	switch a := remote.(type) {
+	case *net.TCPAddr:
+		if a == nil || !a.AddrPort().Addr().IsValid() {
+			return
+		}
+	case *net.UDPAddr:
+		if a == nil || !a.AddrPort().Addr().IsValid() {
+			return
+		}
+	default:
+		return
+	}
+	source := net.DestinationFromAddr(remote)
 	addr, _ := netip.AddrFromSlice(source.Address.IP())
 	t := s.lookup(addr.Unmap())
 	if t == nil || !t.track(conn) {

@@ -1,6 +1,7 @@
 package masque
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"net/netip"
@@ -8,7 +9,37 @@ import (
 
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/masque"
+	"github.com/xtls/xray-core/transport/internet/tls"
 )
+
+func transportConfigFromContext(ctx context.Context) (*masque.Config, error) {
+	stream, _ := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
+	if stream == nil {
+		return nil, fmt.Errorf("masque: missing stream settings")
+	}
+	config, _ := stream.ProtocolSettings.(*masque.Config)
+	if config == nil {
+		return nil, fmt.Errorf("not masque transport")
+	}
+	if tls.ConfigFromStreamSettings(stream) == nil {
+		return nil, fmt.Errorf(`MASQUE requires "security": "tls"`)
+	}
+	return config, nil
+}
+
+func validTarget(dest net.Destination) bool {
+	if (dest.Network != net.Network_TCP && dest.Network != net.Network_UDP) || dest.Address == nil || dest.Port == 0 {
+		return false
+	}
+	if dest.Address.Family().IsDomain() {
+		host := dest.Address.Domain()
+		return host != "" && !strings.ContainsAny(host, " \t\r\n\x00")
+	}
+	return true
+}
 
 // Validate checks the outbound endpoint and explicit resolvers without dialing.
 func (c *ClientConfig) Validate() error {

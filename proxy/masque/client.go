@@ -27,7 +27,6 @@ import (
 	"github.com/xtls/xray-core/transport/internet/masque"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
 const (
@@ -55,19 +54,16 @@ type Client struct {
 }
 
 func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
-	v := core.MustFromContext(ctx)
-	p := v.GetFeature(policy.ManagerType()).(policy.Manager)
-
-	streamSettings := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
-	transportConfig, ok := streamSettings.ProtocolSettings.(*masque.Config)
+	if err := config.Validate(); err != nil {
+		return nil, err
+	}
+	transportConfig, err := transportConfigFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	p, ok := core.FromContext(ctx).GetFeature(policy.ManagerType()).(policy.Manager)
 	if !ok {
-		return nil, errors.New("not masque transport")
-	}
-	if tls.ConfigFromStreamSettings(streamSettings) == nil {
-		return nil, errors.New(`MASQUE requires "security": "tls"`)
-	}
-	if config.Server == nil {
-		return nil, errors.New(`no target server found`)
+		return nil, errors.New("missing MASQUE policy manager")
 	}
 	server, err := protocol.NewServerSpecFromPB(config.Server)
 	if err != nil {
@@ -100,9 +96,15 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 
 func (c *Client) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
-	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() {
+	if len(outbounds) == 0 {
 		return errors.New("target not specified")
+	}
+	ob := outbounds[len(outbounds)-1]
+	if ob == nil || !validTarget(ob.Target) {
+		return errors.New("target not specified")
+	}
+	if link == nil || link.Reader == nil || link.Writer == nil {
+		return errors.New("invalid MASQUE link")
 	}
 	ob.Name = "masque"
 	ob.CanSpliceCopy = 3
@@ -165,7 +167,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		reader = uc
 		writer = uc
 	default:
-		panic(ob.Target.Network)
+		return errors.New("unsupported MASQUE network")
 	}
 
 	requestFunc := func() error {
@@ -251,7 +253,17 @@ func (c *Client) removeTunnel(t *tunnel) {
 	c.tunnelsMu.Unlock()
 }
 
+func unwrapConnection(conn stat.Connection) net.Conn {
+	if counter, ok := conn.(*stat.CounterConnection); ok && counter == nil {
+		return nil
+	}
+	return stat.TryUnwrapStatsConn(conn)
+}
+
 func (c *Client) establish(ctx context.Context, dialer internet.Dialer) (*tunnel, error) {
+	if dialer == nil {
+		return nil, errors.New("missing MASQUE dialer")
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), establishTimeout)
 	defer cancel()
 	defer context.AfterFunc(c.ctx, cancel)()
@@ -259,7 +271,11 @@ func (c *Client) establish(ctx context.Context, dialer internet.Dialer) (*tunnel
 	if err != nil {
 		return nil, err
 	}
-	mconn, ok := stat.TryUnwrapStatsConn(conn).(*masque.Conn)
+	raw := unwrapConnection(conn)
+	mconn, ok := raw.(*masque.Conn)
+	if raw == nil || (ok && mconn == nil) {
+		return nil, errors.New("missing CONNECT-IP connection")
+	}
 	if !ok {
 		conn.Close()
 		return nil, errors.New("not a CONNECT-IP connection")
