@@ -1,6 +1,7 @@
 package shadowsocks
 
 import (
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -15,10 +16,12 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/proxy/shadowsocks/diagnostics"
 )
 
 const (
-	Version = 1
+	Version     = 1
+	aeadTagSize = 16
 )
 
 var addrParser = protocol.NewAddressParser(
@@ -55,6 +58,10 @@ func (r *FullReader) Read(p []byte) (n int, err error) {
 
 // ReadTCPSession reads a Shadowsocks TCP session from the given reader, returns its header and remaining parts.
 func ReadTCPSession(validator *Validator, reader io.Reader) (*protocol.RequestHeader, buf.Reader, error) {
+	return readTCPSession(validator, reader, nil)
+}
+
+func readTCPSession(validator *Validator, reader io.Reader, d *diagnostics.Counters) (*protocol.RequestHeader, buf.Reader, error) {
 	behaviorSeed := validator.GetBehaviorSeed()
 	drainer, errDrain := drain.NewBehaviorSeedLimitedDrainer(int64(behaviorSeed), 16+38, 3266, 64)
 
@@ -67,18 +74,20 @@ func ReadTCPSession(validator *Validator, reader io.Reader) (*protocol.RequestHe
 	defer buffer.Release()
 
 	if _, err := buffer.ReadFullFrom(reader, 50); err != nil {
+		d.Record(diagnostics.DecodeError)
 		drainer.AcknowledgeReceive(int(buffer.Len()))
 		return nil, nil, drain.WithError(drainer, reader, errors.New("failed to read 50 bytes").Base(err))
 	}
 
 	bs := buffer.Bytes()
-	user, aead, _, ivLen, err := validator.Get(bs, protocol.RequestCommandTCP)
+	user, aead, _, ivLen, err := validator.get(bs, protocol.RequestCommandTCP, d)
 
 	switch err {
 	case ErrNotFound:
 		drainer.AcknowledgeReceive(int(buffer.Len()))
 		return nil, nil, drain.WithError(drainer, reader, errors.New("failed to match an user").Base(err))
 	case ErrIVNotUnique:
+		d.Record(diagnostics.ReplayError)
 		drainer.AcknowledgeReceive(int(buffer.Len()))
 		return nil, nil, drain.WithError(drainer, reader, errors.New("failed iv check").Base(err))
 	default:
@@ -86,6 +95,9 @@ func ReadTCPSession(validator *Validator, reader io.Reader) (*protocol.RequestHe
 		drainer.AcknowledgeReceive(int(ivLen))
 
 		if aead != nil {
+			if d != nil {
+				aead = observedAEAD{aead, d}
+			}
 			auth := &crypto.AEADAuthenticator{
 				AEAD:           aead,
 				NonceGenerator: crypto.GenerateAEADNonceWithSize(aead.NonceSize()),
@@ -115,6 +127,7 @@ func ReadTCPSession(validator *Validator, reader io.Reader) (*protocol.RequestHe
 
 	addr, port, err := addrParser.ReadAddressPort(buffer, br)
 	if err != nil {
+		d.Record(diagnostics.DecodeError)
 		drainer.AcknowledgeReceive(int(buffer.Len()))
 		return nil, nil, drain.WithError(drainer, reader, errors.New("failed to read address").Base(err))
 	}
@@ -123,6 +136,7 @@ func ReadTCPSession(validator *Validator, reader io.Reader) (*protocol.RequestHe
 	request.Port = port
 
 	if request.Address == nil {
+		d.Record(diagnostics.DecodeError)
 		drainer.AcknowledgeReceive(int(buffer.Len()))
 		return nil, nil, drain.WithError(drainer, reader, errors.New("invalid remote address."))
 	}
@@ -152,6 +166,7 @@ func WriteTCPRequest(request *protocol.RequestHeader, writer io.Writer) (buf.Wri
 	header := buf.New()
 
 	if err := addrParser.WriteAddressPort(header, request.Address, request.Port); err != nil {
+		header.Release()
 		return nil, errors.New("failed to write address").Base(err)
 	}
 
@@ -163,6 +178,10 @@ func WriteTCPRequest(request *protocol.RequestHeader, writer io.Writer) (buf.Wri
 }
 
 func ReadTCPResponse(user *protocol.MemoryUser, reader io.Reader) (buf.Reader, error) {
+	return readTCPResponse(user, reader, nil)
+}
+
+func readTCPResponse(user *protocol.MemoryUser, reader io.Reader, d *diagnostics.Counters) (buf.Reader, error) {
 	account := user.Account.(*MemoryAccount)
 
 	hashkdf := hmac.New(sha256.New, []byte("SSBSKDF"))
@@ -185,6 +204,14 @@ func ReadTCPResponse(user *protocol.MemoryUser, reader io.Reader) (buf.Reader, e
 		}
 	}
 
+	if aead, ok := account.Cipher.(*AEADCipher); ok && d != nil {
+		// Decorate a session-local copy. Accounts are shared across connections.
+		observed := *aead
+		observed.AEADAuthCreator = func(key []byte) cipher.AEAD {
+			return observedAEAD{aead.AEADAuthCreator(key), d}
+		}
+		return observed.NewDecryptionReader(account.Key, iv, reader)
+	}
 	return account.Cipher.NewDecryptionReader(account.Key, iv, reader)
 }
 
@@ -215,12 +242,26 @@ func EncodeUDPPacket(request *protocol.RequestHeader, payload []byte) (*buf.Buff
 	}
 
 	if err := addrParser.WriteAddressPort(buffer, request.Address, request.Port); err != nil {
+		buffer.Release()
 		return nil, errors.New("failed to write address").Base(err)
 	}
 
-	buffer.Write(payload)
+	// Reserve space for the authentication tag before the in-place encode.
+	remaining := int(buffer.Cap() - buffer.Len())
+	if account.Cipher.IsAEAD() {
+		remaining -= aeadTagSize
+	}
+	if len(payload) > remaining {
+		buffer.Release()
+		return nil, io.ErrShortBuffer
+	}
+	if _, err := buffer.Write(payload); err != nil {
+		buffer.Release()
+		return nil, err
+	}
 
 	if err := account.Cipher.EncodePacket(account.Key, buffer); err != nil {
+		buffer.Release()
 		return nil, errors.New("failed to encrypt UDP payload").Base(err)
 	}
 
@@ -228,10 +269,18 @@ func EncodeUDPPacket(request *protocol.RequestHeader, payload []byte) (*buf.Buff
 }
 
 func DecodeUDPPacket(validator *Validator, payload *buf.Buffer) (*protocol.RequestHeader, *buf.Buffer, error) {
-	rawPayload := payload.Bytes()
-	user, _, d, _, err := validator.Get(rawPayload, protocol.RequestCommandUDP)
+	return decodeUDPPacket(validator, payload, nil)
+}
+
+func decodeUDPPacket(validator *Validator, payload *buf.Buffer, counters *diagnostics.Counters) (*protocol.RequestHeader, *buf.Buffer, error) {
+	if payload == nil || payload.IsEmpty() {
+		counters.Record(diagnostics.DecodeError)
+		return nil, nil, io.ErrUnexpectedEOF
+	}
+	user, _, d, _, err := validator.get(payload.Bytes(), protocol.RequestCommandUDP, counters)
 
 	if goerrors.Is(err, ErrIVNotUnique) {
+		counters.Record(diagnostics.ReplayError)
 		return nil, nil, errors.New("failed iv check").Base(err)
 	}
 
@@ -252,19 +301,21 @@ func DecodeUDPPacket(validator *Validator, payload *buf.Buffer) (*protocol.Reque
 		payload.Clear()
 		payload.Write(d)
 	} else {
-		if account.Cipher.IVSize() > 0 {
-			iv := make([]byte, account.Cipher.IVSize())
-			copy(iv, payload.BytesTo(account.Cipher.IVSize()))
-		}
 		if err = account.Cipher.DecodePacket(account.Key, payload); err != nil {
+			counters.Record(diagnostics.DecodeError)
 			return nil, nil, errors.New("failed to decrypt UDP payload").Base(err)
 		}
 	}
 
+	if payload.IsEmpty() {
+		counters.Record(diagnostics.DecodeError)
+		return nil, nil, io.ErrUnexpectedEOF
+	}
 	payload.SetByte(0, payload.Byte(0)&0x0F)
 
 	addr, port, err := addrParser.ReadAddressPort(nil, payload)
 	if err != nil {
+		counters.Record(diagnostics.DecodeError)
 		return nil, nil, errors.New("failed to parse address").Base(err)
 	}
 
@@ -285,6 +336,10 @@ type UDPReader struct {
 }
 
 func (v *UDPReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	return v.readMultiBuffer(nil)
+}
+
+func (v *UDPReader) readMultiBuffer(d *diagnostics.Counters) (buf.MultiBuffer, error) {
 	buffer := buf.New()
 	_, err := buffer.ReadFrom(v.Reader)
 	if err != nil {
@@ -294,7 +349,7 @@ func (v *UDPReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	validator := new(Validator)
 	validator.Add(v.User)
 
-	u, payload, err := DecodeUDPPacket(validator, buffer)
+	u, payload, err := decodeUDPPacket(validator, buffer, d)
 	if err != nil {
 		buffer.Release()
 		return nil, err
@@ -330,7 +385,10 @@ func (w *UDPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			buf.ReleaseMulti(mb)
 			return err
 		}
-		_, err = w.Writer.Write(packet.Bytes())
+		n, err := w.Writer.Write(packet.Bytes())
+		if err == nil && n != int(packet.Len()) {
+			err = io.ErrShortWrite
+		}
 		packet.Release()
 		if err != nil {
 			buf.ReleaseMulti(mb)

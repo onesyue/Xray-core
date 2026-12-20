@@ -7,12 +7,15 @@ import (
 	"io"
 	"math"
 	mrand "math/rand/v2"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/proxy/shadowsocks/diagnostics"
 )
 
 type UDPCodec struct {
@@ -50,6 +53,9 @@ func newUDPCodec(method *CipherMethod, psk []byte) (*UDPCodec, error) {
 func NewUDPPacketCodec(method *CipherMethod, pskList [][]byte) (*UDPCodec, error) {
 	if method.IsChaCha && len(pskList) > 1 {
 		return nil, errors.New("multi-key is not supported for chacha20-poly1305")
+	}
+	if len(pskList) == 0 {
+		return nil, ErrBadKey
 	}
 	finalPSK := pskList[len(pskList)-1]
 	c, err := newUDPCodec(method, finalPSK)
@@ -206,7 +212,7 @@ func (c *UDPCodec) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 		ciphertext := data[PacketNonceSize:]
 		plain, err := c.chachaCipher.Open(nil, nonce, ciphertext, nil)
 		if err != nil {
-			return DecodedUDPPacket{}, errors.New("failed to decrypt chacha udp packet").Base(err)
+			return DecodedUDPPacket{}, errors.New("failed to decrypt chacha udp packet").Base(aeadError{err})
 		}
 		if len(plain) < 16+1+8+2 {
 			return DecodedUDPPacket{}, ErrPacketTooShort
@@ -229,7 +235,9 @@ func (c *UDPCodec) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 			return DecodedUDPPacket{}, ErrBadHeaderType
 		}
 
-		sessionItem.AddPacketID(packetID)
+		if err := sessionItem.acceptPacket(packetID, nil, nil, nil); err != nil {
+			return DecodedUDPPacket{}, err
+		}
 		return decoded, nil
 	}
 
@@ -248,8 +256,16 @@ func (c *UDPCodec) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 }
 
 func (s *ServerUDPSession) DecryptAESPayload(method *CipherMethod, psk []byte, sessionID, packetID uint64, rawHeader, bodyCipher []byte) (DecodedUDPPacket, error) {
+	return s.decryptAESPayload(method, psk, sessionID, packetID, rawHeader, bodyCipher, nil)
+}
+
+func (s *ServerUDPSession) decryptAESPayload(method *CipherMethod, psk []byte, sessionID, packetID uint64, rawHeader, bodyCipher []byte, user *protocol.MemoryUser) (DecodedUDPPacket, error) {
+	if len(rawHeader) < AESBlockSize || len(bodyCipher) < AEADTagSize {
+		return DecodedUDPPacket{}, ErrPacketTooShort
+	}
+	s.Lock()
 	bodyAead := s.clientBodyCipher
-	isNewCipher := false
+	s.Unlock()
 	if bodyAead == nil {
 		bodyKey := DeriveSessionSubKey(psk, rawHeader[:8], method.KeySaltLength)
 		var err error
@@ -257,13 +273,13 @@ func (s *ServerUDPSession) DecryptAESPayload(method *CipherMethod, psk []byte, s
 		if err != nil {
 			return DecodedUDPPacket{}, err
 		}
-		isNewCipher = true
+
 	}
 
 	bodyNonce := rawHeader[4:16]
 	bodyPlain, err := bodyAead.Open(nil, bodyNonce, bodyCipher, nil)
 	if err != nil {
-		return DecodedUDPPacket{}, errors.New("failed to decrypt aes udp body").Base(err)
+		return DecodedUDPPacket{}, errors.New("failed to decrypt aes udp body").Base(aeadError{err})
 	}
 
 	decoded, err := parsePlainUDPPacket(sessionID, packetID, bodyPlain)
@@ -275,10 +291,8 @@ func (s *ServerUDPSession) DecryptAESPayload(method *CipherMethod, psk []byte, s
 		return DecodedUDPPacket{}, ErrBadHeaderType
 	}
 
-	s.AddPacketID(packetID)
-
-	if isNewCipher {
-		s.clientBodyCipher = bodyAead
+	if err := s.acceptPacket(packetID, bodyAead, user, psk); err != nil {
+		return DecodedUDPPacket{}, err
 	}
 
 	return decoded, nil
@@ -346,6 +360,9 @@ func (s *ServerUDPSession) EncodeServerPacket(method *CipherMethod, clientSessio
 		if err := WriteAddressPort(plainBuf, dest); err != nil {
 			return nil, err
 		}
+		if len(payload) > int(plainBuf.Cap()-plainBuf.Len()) {
+			return nil, ErrPacketTooLarge
+		}
 		plainBuf.Write(payload)
 
 		sealed := s.serverChaCha.Seal(nil, nonce[:], plainBuf.Bytes(), nil)
@@ -375,6 +392,9 @@ func (s *ServerUDPSession) EncodeServerPacket(method *CipherMethod, clientSessio
 
 	if err := WriteAddressPort(bodyBuf, dest); err != nil {
 		return nil, err
+	}
+	if len(payload) > int(bodyBuf.Cap()-bodyBuf.Len()) {
+		return nil, ErrPacketTooLarge
 	}
 	bodyBuf.Write(payload)
 
@@ -413,6 +433,7 @@ func (st *serverSessionState) add(packetID uint64) {
 }
 
 type ClientUDPSession struct {
+	receiveMu        sync.Mutex // Protect session rotation and its replay windows.
 	codec            *UDPCodec
 	clientSessionID  uint64
 	nextPacketID     atomic.Uint64
@@ -616,6 +637,8 @@ func (s *ClientUDPSession) EncodePacket(dest net.Destination, payload []byte) (*
 }
 
 func (s *ClientUDPSession) DecodePacket(data []byte) (DecodedUDPPacket, error) {
+	s.receiveMu.Lock()
+	defer s.receiveMu.Unlock()
 	if len(data) < PacketMinimalHeaderSize {
 		return DecodedUDPPacket{}, ErrPacketTooShort
 	}
@@ -628,7 +651,7 @@ func (s *ClientUDPSession) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 		ciphertext := data[PacketNonceSize:]
 		plain, err := s.codec.chachaCipher.Open(nil, nonce, ciphertext, nil)
 		if err != nil {
-			return DecodedUDPPacket{}, errors.New("failed to decrypt chacha udp packet").Base(err)
+			return DecodedUDPPacket{}, errors.New("failed to decrypt chacha udp packet").Base(aeadError{err})
 		}
 		if len(plain) < 16+1+8+2 {
 			return DecodedUDPPacket{}, ErrPacketTooShort
@@ -655,7 +678,7 @@ func (s *ClientUDPSession) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 			return DecodedUDPPacket{}, ErrBadHeaderType
 		}
 		if decoded.ClientSessionID != s.clientSessionID {
-			return DecodedUDPPacket{}, errors.New("client session ID mismatch")
+			return DecodedUDPPacket{}, errSessionMismatch
 		}
 
 		st.add(packetID)
@@ -684,7 +707,7 @@ func (s *ClientUDPSession) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 	bodyCipher := data[16:]
 	bodyPlain, err := bodyAead.Open(nil, bodyNonce, bodyCipher, nil)
 	if err != nil {
-		return DecodedUDPPacket{}, errors.New("failed to decrypt aes udp body").Base(err)
+		return DecodedUDPPacket{}, errors.New("failed to decrypt aes udp body").Base(aeadError{err})
 	}
 
 	decoded, err := parsePlainUDPPacket(sessionID, packetID, bodyPlain)
@@ -696,7 +719,7 @@ func (s *ClientUDPSession) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 		return DecodedUDPPacket{}, ErrBadHeaderType
 	}
 	if decoded.ClientSessionID != s.clientSessionID {
-		return DecodedUDPPacket{}, errors.New("client session ID mismatch")
+		return DecodedUDPPacket{}, errSessionMismatch
 	}
 
 	st.add(packetID)
@@ -728,7 +751,10 @@ func (w *UDPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			buf.ReleaseMulti(mb)
 			return err
 		}
-		_, writeErr := w.Writer.Write(pktBuf.Bytes())
+		n, writeErr := w.Writer.Write(pktBuf.Bytes())
+		if writeErr == nil && n != int(pktBuf.Len()) {
+			writeErr = io.ErrShortWrite
+		}
 		pktBuf.Release()
 		if writeErr != nil {
 			buf.ReleaseMulti(mb)
@@ -744,6 +770,10 @@ type UDPReader struct {
 }
 
 func (r *UDPReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	return r.readMultiBuffer(nil)
+}
+
+func (r *UDPReader) readMultiBuffer(d *diagnostics.Counters) (buf.MultiBuffer, error) {
 	for {
 		buffer := buf.New()
 		_, err := buffer.ReadFrom(r.Reader)
@@ -754,6 +784,7 @@ func (r *UDPReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 
 		decoded, err := r.Session.DecodePacket(buffer.Bytes())
 		if err != nil {
+			recordDecodeError(d, err)
 			buffer.Release()
 			continue
 		}

@@ -15,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
+	"github.com/xtls/xray-core/proxy/shadowsocks/diagnostics"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -70,7 +71,16 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Outbound, error) {
 	}, nil
 }
 
-func (o *Outbound) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+func initialBuffers(reader buf.TimeoutReader) (buf.MultiBuffer, *buf.Buffer) {
+	mb, err := reader.ReadMultiBufferTimeout(0)
+	if err != nil || mb.IsEmpty() {
+		buf.ReleaseMulti(mb)
+		return nil, nil
+	}
+	return buf.SplitFirst(mb)
+}
+
+func (o *Outbound) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) (result error) {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
@@ -80,6 +90,8 @@ func (o *Outbound) Process(ctx context.Context, link *transport.Link, dialer int
 	ob.CanSpliceCopy = 3
 	destination := ob.Target
 	network := destination.Network
+	d := diagnosticsFromContext(ctx)
+	defer func() { d.Closed(network, result) }()
 
 	errors.LogInfo(ctx, "tunneling request to ", destination, " via ", o.server.NetAddr())
 
@@ -134,8 +146,8 @@ func (o *Outbound) Process(ctx context.Context, link *transport.Link, dialer int
 			var firstBuf *buf.Buffer
 			var remainingMB buf.MultiBuffer
 			if timeoutReader, ok := link.Reader.(buf.TimeoutReader); ok {
-				if mb, err := timeoutReader.ReadMultiBufferTimeout(0); err == nil && !mb.IsEmpty() {
-					remainingMB, firstBuf = buf.SplitFirst(mb)
+				remainingMB, firstBuf = initialBuffers(timeoutReader)
+				if firstBuf != nil {
 					initialPayload = firstBuf.Bytes()
 				}
 			}
@@ -149,7 +161,7 @@ func (o *Outbound) Process(ctx context.Context, link *transport.Link, dialer int
 				return errors.New("failed to write request").Base(err)
 			}
 
-			if !remainingMB.IsEmpty() {
+			if len(remainingMB) != 0 {
 				if err := bodyWriter.WriteMultiBuffer(remainingMB); err != nil {
 					return err
 				}
@@ -163,10 +175,13 @@ func (o *Outbound) Process(ctx context.Context, link *transport.Link, dialer int
 
 			responseReader, err := ReadTCPResponse(conn, o.method, o.finalPSK, clientSaltSlice)
 			if err != nil {
+				recordDecodeError(d, err)
 				return err
 			}
 
-			return buf.Copy(responseReader, link.Writer, buf.UpdateActivity(timer))
+			err = buf.Copy(responseReader, link.Writer, buf.UpdateActivity(timer))
+			recordStreamError(d, err)
+			return err
 		}
 
 		responseDonePost := task.OnSuccess(responseDone, task.Close(link.Writer))
@@ -206,7 +221,8 @@ func (o *Outbound) Process(ctx context.Context, link *transport.Link, dialer int
 				Session: session,
 			}
 
-			if err := buf.Copy(reader, link.Writer, buf.UpdateActivity(timer)); err != nil {
+			read := diagnostics.ReaderFunc(func() (buf.MultiBuffer, error) { return reader.readMultiBuffer(d) })
+			if err := buf.Copy(read, link.Writer, buf.UpdateActivity(timer)); err != nil {
 				return errors.New("failed to transport all UDP response").Base(err)
 			}
 			return nil
