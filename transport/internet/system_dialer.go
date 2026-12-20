@@ -2,6 +2,7 @@ package internet
 
 import (
 	"context"
+	stdnet "net"
 	"slices"
 	"strings"
 	"sync"
@@ -72,6 +73,47 @@ func resolveSrcAddr(network net.Network, src net.Address) net.Addr {
 	}
 }
 
+func resolveUDPAddr(ctx context.Context, src net.Address, dest net.Destination) (*net.UDPAddr, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if dest.Address.Family().IsIP() {
+		return &net.UDPAddr{IP: dest.Address.IP(), Port: int(dest.Port)}, nil
+	}
+	addrs, err := stdnet.DefaultResolver.LookupIPAddr(ctx, dest.Address.Domain())
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if err != nil {
+		return nil, err
+	}
+	// Preserve ResolveUDPAddr's IPv4 preference unless bound to a family.
+	return selectUDPAddr(src, addrs, dest.Port)
+}
+
+func selectUDPAddr(src net.Address, addrs []net.IPAddr, port net.Port) (*net.UDPAddr, error) {
+	var first *net.UDPAddr
+	for _, addr := range addrs {
+		v4 := addr.IP.To4() != nil
+		if !v4 && len(addr.IP) != net.IPv6len {
+			continue
+		}
+		if src != nil && src != net.AnyIP && src.Family().IsIPv4() != v4 {
+			continue
+		}
+		if first == nil || v4 {
+			first = &net.UDPAddr{IP: addr.IP, Zone: addr.Zone, Port: int(port)}
+		}
+		if v4 {
+			break
+		}
+	}
+	if first == nil {
+		return nil, dns.ErrEmptyResponse
+	}
+	return first, nil
+}
+
 func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
 	errors.LogDebug(ctx, "dialing to "+dest.String())
 
@@ -82,12 +124,15 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 
 	validator := PreConnectAddrValidatorFromContext(ctx)
 	if dest.Network == net.Network_UDP {
-		destAddr, err := net.ResolveUDPAddr("udp", dest.NetAddr())
+		destAddr, err := resolveUDPAddr(ctx, src, dest)
 		if err != nil {
 			return nil, err
 		}
-		if validator != nil && destAddr != nil {
+		if validator != nil {
 			if err := validator(net.Network_UDP, destAddr.IP, net.Port(destAddr.Port)); err != nil {
+				return nil, err
+			}
+			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
@@ -230,6 +275,14 @@ func WithAdapter(dialer SystemDialerAdapter) SystemDialer {
 }
 
 func (v *SimpleSystemDialer) Dial(ctx context.Context, src net.Address, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if d, ok := v.adapter.(interface {
+		DialContext(context.Context, string, string) (net.Conn, error)
+	}); ok {
+		return d.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+	}
 	return v.adapter.Dial(dest.Network.SystemString(), dest.NetAddr())
 }
 

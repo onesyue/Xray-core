@@ -4,6 +4,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -95,6 +96,10 @@ func RegisterTransportDialer(protocol string, dialer dialFunc) error {
 
 // Dial dials a internet connection towards the given destination.
 func Dial(ctx context.Context, dest net.Destination, streamSettings *MemoryStreamConfig) (stat.Connection, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var dialer dialFunc
 	if dest.Network == net.Network_TCP {
 		if streamSettings == nil {
 			s, err := ToMemoryStreamConfig(nil)
@@ -105,22 +110,21 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *MemoryStrea
 		}
 
 		protocol := streamSettings.ProtocolName
-		dialer := transportDialerCache[protocol]
+		dialer = transportDialerCache[protocol]
 		if dialer == nil {
 			return nil, errors.New(protocol, " dialer not registered")
 		}
-		return dialer(ctx, dest, streamSettings)
-	}
-
-	if dest.Network == net.Network_UDP {
-		udpDialer := transportDialerCache["udp"]
-		if udpDialer == nil {
+	} else if dest.Network == net.Network_UDP {
+		dialer = transportDialerCache["udp"]
+		if dialer == nil {
 			return nil, errors.New("UDP dialer not registered")
 		}
-		return udpDialer(ctx, dest, streamSettings)
+	} else {
+		return nil, errors.New("unknown network ", dest.Network)
 	}
 
-	return nil, errors.New("unknown network ", dest.Network)
+	conn, err := dialer(ctx, dest, streamSettings)
+	return checkDialResult(ctx, conn, err)
 }
 
 // DestIpAddress returns the ip of proxy server. It is useful in case of Android client, which prepare an IP before proxy connection is established
@@ -134,27 +138,61 @@ var (
 )
 
 func LookupForIP(domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
+	return LookupForIPContext(context.Background(), domain, strategy, localAddr)
+}
+
+// LookupForIPContext uses the caller's budget for both address families.
+func LookupForIPContext(ctx context.Context, domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
 	if dnsClient == nil {
 		return nil, errors.New("DNS client not initialized")
 	}
 
-	ips, _, err := dnsClient.LookupIP(domain, dns.IPOption{
+	ips, err := lookupFamily(ctx, domain, dns.IPOption{
 		IPv4Enable: (localAddr == nil && strategy.PreferIP4()) || (localAddr != nil && localAddr.Family().IsIPv4() && (strategy.PreferIP4() || strategy.FallbackIP4())),
 		IPv6Enable: (localAddr == nil && strategy.PreferIP6()) || (localAddr != nil && localAddr.Family().IsIPv6() && (strategy.PreferIP6() || strategy.FallbackIP6())),
 	})
-	{ // Resolve fallback
-		if (len(ips) == 0 || err != nil) && strategy.HasFallback() && localAddr == nil {
-			ips, _, err = dnsClient.LookupIP(domain, dns.IPOption{
-				IPv4Enable: strategy.FallbackIP4(),
-				IPv6Enable: strategy.FallbackIP6(),
-			})
-		}
-	}
-
-	if err == nil && len(ips) == 0 {
-		return nil, dns.ErrEmptyResponse
+	if err != nil && strategy.HasFallback() && localAddr == nil {
+		return lookupFamily(ctx, domain, dns.IPOption{
+			IPv4Enable: strategy.FallbackIP4(),
+			IPv6Enable: strategy.FallbackIP6(),
+		})
 	}
 	return ips, err
+}
+
+func lookupFamily(ctx context.Context, domain string, opt dns.IPOption) ([]net.IP, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var ips []net.IP
+	var err error
+	if client, ok := dnsClient.(dns.ContextClient); ok {
+		ips, _, err = client.LookupIPContext(ctx, domain, opt)
+	} else {
+		ips, _, err = dnsClient.LookupIP(domain, opt)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// A resolver may return cached slices. Only allocate if filtering is
+	// necessary, and never compact a shared answer in place.
+	unusable := func(ip net.IP) bool {
+		if ip.To4() != nil {
+			return !opt.IPv4Enable
+		}
+		return len(ip) != net.IPv6len || !opt.IPv6Enable
+	}
+	if slices.ContainsFunc(ips, unusable) {
+		ips = slices.DeleteFunc(slices.Clone(ips), unusable)
+	}
+	if len(ips) == 0 {
+		return nil, dns.ErrEmptyResponse
+	}
+	return ips, nil
 }
 
 func redirect(ctx context.Context, dst net.Destination, obt string, h outbound.Handler) net.Conn {
@@ -285,15 +323,19 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 	return conn, err
 }
 
-// A SystemDialer adapter may ignore cancellation or return a connection
-// alongside an error. Only hand off a live, successful result.
 func dialSystemOnce(ctx context.Context, dialer SystemDialer, src net.Address, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	conn, err := dialer.Dial(ctx, src, dest, sockopt)
-	if err == nil {
-		err = ctx.Err()
+	return checkDialResult(ctx, conn, err)
+}
+
+// Both socket creation and transport setup can finish after cancellation
+// or return a partial connection. Only hand off a live, successful result.
+func checkDialResult(ctx context.Context, conn net.Conn, err error) (net.Conn, error) {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
 	}
 	if err != nil {
 		if conn != nil {
@@ -302,7 +344,7 @@ func dialSystemOnce(ctx context.Context, dialer SystemDialer, src net.Address, d
 		return nil, err
 	}
 	if conn == nil {
-		return nil, errors.New("系统拨号器未返回连接")
+		return nil, errors.New("拨号器未返回连接")
 	}
 	return conn, nil
 }
@@ -343,7 +385,7 @@ func dialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 		if outboundName == "freedom" && dest.Network == net.Network_UDP && origTargetAddr != nil && src == nil {
 			finalStrategy = finalStrategy.GetDynamicStrategy(origTargetAddr.Family())
 		}
-		ips, err := LookupForIP(dest.Address.Domain(), finalStrategy, src)
+		ips, err := LookupForIPContext(ctx, dest.Address.Domain(), finalStrategy, src)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}

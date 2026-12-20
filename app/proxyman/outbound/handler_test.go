@@ -2,6 +2,7 @@ package outbound_test
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	_ "github.com/xtls/xray-core/transport/internet/tcp"
 )
 
 func TestInterfaces(t *testing.T) {
@@ -24,6 +26,32 @@ func TestInterfaces(t *testing.T) {
 }
 
 const xrayKey core.XrayKey = 1
+
+func checkOutboundDial(t *testing.T, ctx context.Context, h *Handler, wantCounter bool) {
+	t.Helper()
+	server, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.LocalHostIP.IP()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = server.Close() }()
+	dest := net.TCPDestination(net.LocalHostIP, net.Port(server.Addr().(*net.TCPAddr).Port))
+	conn, err := h.Dial(ctx, dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, ok := conn.(*stat.CounterConnection); ok != wantCounter {
+		t.Errorf("got %T, want counter %t", conn, wantCounter)
+	}
+	expired, cancel := context.WithTimeout(ctx, 0)
+	defer cancel()
+	if conn, err := h.Dial(expired, dest); conn != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expired dial returned %T, %v", conn, err)
+	}
+	if conn, err := h.Dial(ctx, net.Destination{}); conn != nil || err == nil {
+		t.Errorf("failed dial returned %T, %v", conn, err)
+	}
+}
 
 func TestOutboundWithoutStatCounter(t *testing.T) {
 	config := &core.Config{
@@ -47,11 +75,7 @@ func TestOutboundWithoutStatCounter(t *testing.T) {
 		Tag:           "tag",
 		ProxySettings: serial.ToTypedMessage(&freedom.Config{FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}}}),
 	})
-	conn, _ := h.(*Handler).Dial(ctx, net.TCPDestination(net.DomainAddress("localhost"), 13146))
-	_, ok := conn.(*stat.CounterConnection)
-	if ok {
-		t.Errorf("Expected conn to not be CounterConnection")
-	}
+	checkOutboundDial(t, ctx, h.(*Handler), false)
 }
 
 func TestOutboundWithStatCounter(t *testing.T) {
@@ -77,11 +101,7 @@ func TestOutboundWithStatCounter(t *testing.T) {
 		Tag:           "tag",
 		ProxySettings: serial.ToTypedMessage(&freedom.Config{FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}}}),
 	})
-	conn, _ := h.(*Handler).Dial(ctx, net.TCPDestination(net.DomainAddress("localhost"), 13146))
-	_, ok := conn.(*stat.CounterConnection)
-	if !ok {
-		t.Errorf("Expected conn to be CounterConnection")
-	}
+	checkOutboundDial(t, ctx, h.(*Handler), true)
 }
 
 func TestTagsCache(t *testing.T) {
