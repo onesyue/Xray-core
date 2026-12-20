@@ -65,6 +65,36 @@ func cloneIPs(ips []net.IP) []net.IP {
 	return out
 }
 
+// lookupIP returns a borrowed result. Use the same instant for eligibility
+// and both TTLs so a lookup cannot cross from a hit to a stale serve mid-read.
+func (c *CacheController) lookupIP(fqdn string, option dns.IPOption) ([]net.IP, int64, error) {
+	rec := c.findRecords(fqdn)
+	d := c.diagnostics.Load()
+	if rec != nil {
+		now := time.Now()
+		if (!option.IPv4Enable || c.usable(rec.A, now)) && (!option.IPv6Enable || c.usable(rec.AAAA, now)) {
+			ips, ttl, err := mergeAt(option, rec.A, rec.AAAA, now)
+			if ttl > 0 {
+				c.stats.hits.Add(1)
+				if d != nil {
+					d.hits.Add(1)
+				}
+			} else {
+				c.stats.staleServes.Add(1)
+				if d != nil {
+					d.staleServes.Add(1)
+				}
+			}
+			return ips, ttl, err
+		}
+	}
+	c.stats.misses.Add(1)
+	if d != nil {
+		d.misses.Add(1)
+	}
+	return nil, 0, errRecordNotFound
+}
+
 func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
 	fqdn := Fqdn(domain)
 
@@ -73,24 +103,17 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
 		return nil, 0, dns.ErrEmptyResponse
 	}
 	if !cache.disableCache {
-		if rec := cache.findRecords(fqdn); rec != nil {
-			ips, ttl, err := merge(option, rec.A, rec.AAAA)
-			now := time.Now()
-			if (!option.IPv4Enable || cache.usable(rec.A, now)) && (!option.IPv6Enable || cache.usable(rec.AAAA, now)) {
-				if ttl > 0 {
-					cache.stats.hits.Add(1)
-					errors.LogDebugInner(ctx, err, cache.name, " cache HIT ", fqdn)
-					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheHit, Error: err})
-					return cloneIPs(ips), uint32(ttl), err
-				}
-				cache.stats.staleServes.Add(1)
-				errors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn)
-				log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheOptimiste, Error: err})
-				go pull(ctx, s, fqdn, option)
-				return cloneIPs(ips), 1, err
+		if ips, ttl, err := cache.lookupIP(fqdn, option); err != errRecordNotFound {
+			if ttl > 0 {
+				errors.LogDebugInner(ctx, err, cache.name, " cache HIT ", fqdn)
+				log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheHit, Error: err})
+				return cloneIPs(ips), uint32(ttl), err
 			}
+			errors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn)
+			log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheOptimiste, Error: err})
+			go pull(ctx, s, fqdn, option)
+			return cloneIPs(ips), 1, err
 		}
-		cache.stats.misses.Add(1)
 	}
 
 	return fetch(ctx, s, fqdn, option)
@@ -204,17 +227,21 @@ func doFetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IP
 }
 
 func merge(option dns.IPOption, rec4, rec6 *IPRecord) ([]net.IP, int64, error) {
+	return mergeAt(option, rec4, rec6, time.Now())
+}
+
+func mergeAt(option dns.IPOption, rec4, rec6 *IPRecord, now time.Time) ([]net.IP, int64, error) {
 	if !option.IPv6Enable {
-		return rec4.getIPs()
+		return rec4.getIPsAt(now)
 	}
 	if !option.IPv4Enable {
-		return rec6.getIPs()
+		return rec6.getIPsAt(now)
 	}
 	if rec4 == nil || rec6 == nil {
 		return nil, 0, errRecordNotFound
 	}
-	ips4, ttl4, err4 := rec4.getIPs()
-	ips6, ttl6, err6 := rec6.getIPs()
+	ips4, ttl4, err4 := rec4.getIPsAt(now)
+	ips6, ttl6, err6 := rec6.getIPsAt(now)
 	// An uncacheable negative answer or a transient error has no TTL
 	// to contribute to the other family's successful result.
 	if err4 != nil && rec4.Expire.IsZero() && err6 == nil {

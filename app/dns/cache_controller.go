@@ -33,6 +33,46 @@ type cacheCounters struct {
 	hits, misses, staleServes, upstreamErrors atomic.Uint64
 }
 
+// Diagnostics collects numeric events from the resolvers and hosts tables
+// that explicitly opt in. Its zero value is ready to use.
+type Diagnostics struct {
+	hits, misses, staleServes, evictions, hostsMatches atomic.Uint64
+}
+
+// DiagnosticSnapshot counts lookups as in CacheStats. Evictions count removed
+// A and AAAA records individually, including zero-lifetime invalidations.
+// HostsMatches counts matching top-level lookups, including empty answers.
+type DiagnosticSnapshot struct {
+	Hits, Misses, StaleServes, Evictions, HostsMatches uint64
+}
+
+// Snapshot samples the counters independently.
+func (d *Diagnostics) Snapshot() DiagnosticSnapshot {
+	return DiagnosticSnapshot{
+		Hits:         d.hits.Load(),
+		Misses:       d.misses.Load(),
+		StaleServes:  d.staleServes.Load(),
+		Evictions:    d.evictions.Load(),
+		HostsMatches: d.hostsMatches.Load(),
+	}
+}
+
+// SetDiagnostics attaches d to the running DNS server's static hosts and
+// cached resolvers. Pass nil to detach it without clearing its counters.
+func (s *DNS) SetDiagnostics(d *Diagnostics) {
+	// Serialize competing switches without locking the lookup paths.
+	s.Lock()
+	defer s.Unlock()
+	if s.hosts != nil {
+		s.hosts.SetDiagnostics(d)
+	}
+	for _, client := range s.clients {
+		if server, ok := client.server.(CachedNameserver); ok {
+			server.getCacheController().SetDiagnostics(d)
+		}
+	}
+}
+
 type CacheController struct {
 	name            string
 	disableCache    bool
@@ -47,6 +87,19 @@ type CacheController struct {
 	highWatermark int
 	requestGroup  singleflight.Group
 	stats         cacheCounters
+	diagnostics   atomic.Pointer[Diagnostics]
+}
+
+// SetDiagnostics enables optional counters for this cache. Nil disables them.
+// The resolver's existing Stats are independent of this setting.
+func (c *CacheController) SetDiagnostics(d *Diagnostics) {
+	c.diagnostics.Store(d)
+}
+
+func (c *CacheController) recordEvictions(n uint64) {
+	if d := c.diagnostics.Load(); d != nil {
+		d.evictions.Add(n)
+	}
 }
 
 // Stats returns a read-only snapshot. Counters are sampled independently.
@@ -118,7 +171,7 @@ func (c *CacheController) collectExpiredKeys() ([]string, error) {
 	expiredKeys := make([]string, 0, len(c.ips)/4) // pre-allocate
 
 	for domain, rec := range c.ips {
-		if (rec.A == nil && rec.AAAA == nil) ||
+		if rec == nil || (rec.A == nil && rec.AAAA == nil) ||
 			(rec.A != nil && !c.usable(rec.A, now)) ||
 			(rec.AAAA != nil && !c.usable(rec.AAAA, now)) {
 			expiredKeys = append(expiredKeys, domain)
@@ -144,24 +197,31 @@ func (c *CacheController) writeAndShrink(expiredKeys []string) {
 
 	now := time.Now()
 
+	var evicted uint64
 	for _, domain := range expiredKeys {
 		rec := c.ips[domain]
 		if rec == nil {
+			delete(c.ips, domain) // Discard migration tombstones.
 			continue
 		}
 		// Readers retain records after releasing RLock. Never mutate them.
 		next := *rec
-		if !c.usable(next.A, now) {
+		if next.A != nil && !c.usable(next.A, now) {
 			next.A = nil
+			evicted++
 		}
-		if !c.usable(next.AAAA, now) {
+		if next.AAAA != nil && !c.usable(next.AAAA, now) {
 			next.AAAA = nil
+			evicted++
 		}
 		if next.A == nil && next.AAAA == nil {
 			delete(c.ips, domain)
-		} else {
+		} else if next != *rec {
 			c.ips[domain] = &next
 		}
+	}
+	if evicted > 0 {
+		c.recordEvictions(evicted)
 	}
 
 	lenAfter := len(c.ips)
@@ -254,7 +314,7 @@ func (c *CacheController) flush(batch []migrationEntry) {
 	for _, dirty := range batch {
 		// Writers already copy both families from the old map. A missing
 		// family in the new map can be an intentional invalidation.
-		if c.ips[dirty.key] == nil {
+		if _, exists := c.ips[dirty.key]; !exists {
 			c.ips[dirty.key] = dirty.value
 		}
 	}
@@ -270,24 +330,39 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 	if old := c.lookupLocked(req.domain); old != nil {
 		next = *old
 	}
-	// A zero lifetime invalidates the previous answer for this family,
-	// but still goes to the caller that triggered this resolution.
-	if rep.Expire.IsZero() {
-		rep = nil
-	}
+	var family **IPRecord
 	switch req.reqType {
 	case dnsmessage.TypeA:
-		next.A = rep
+		family = &next.A
 	case dnsmessage.TypeAAAA:
-		next.AAAA = rep
-	}
-	empty := next.A == nil && next.AAAA == nil
-	if empty && c.dirtyips[req.domain] == nil {
-		delete(c.ips, req.domain)
+		family = &next.AAAA
+	default:
 		c.Unlock()
 		return
 	}
-	c.ips[req.domain] = &next
+	// A zero lifetime invalidates only this family. The original response
+	// still goes to the caller that triggered the resolution.
+	if !c.usable(rep, time.Now()) {
+		if *family == nil {
+			c.Unlock()
+			return
+		}
+		rep = nil
+		c.recordEvictions(1)
+	}
+	*family = rep
+	empty := next.A == nil && next.AAAA == nil
+	if empty {
+		if c.dirtyips[req.domain] == nil {
+			delete(c.ips, req.domain)
+			c.Unlock()
+			return
+		}
+		// Hide the old entry from both readers and migration until cleanup.
+		c.ips[req.domain] = nil
+	} else {
+		c.ips[req.domain] = &next
+	}
 	c.Unlock()
 
 	if empty || !c.serveStale || c.serveExpiredTTL != 0 || (rep != nil && len(rep.IP) == 0) {
@@ -297,7 +372,7 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 }
 
 func (c *CacheController) lookupLocked(domain string) *record {
-	if rec := c.ips[domain]; rec != nil {
+	if rec, exists := c.ips[domain]; exists {
 		return rec
 	}
 	return c.dirtyips[domain]

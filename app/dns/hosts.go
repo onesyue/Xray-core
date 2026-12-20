@@ -1,9 +1,9 @@
 package dns
 
 import (
-	"context"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
@@ -13,8 +13,20 @@ import (
 
 // StaticHosts represents static domain-ip mapping in DNS server.
 type StaticHosts struct {
-	responses [][]net.Address
-	matcher   geodata.DomainMatcher
+	responses   [][]net.Address
+	matcher     geodata.DomainMatcher
+	diagnostics atomic.Pointer[Diagnostics]
+}
+
+// SetDiagnostics enables optional match counts. Nil disables them.
+func (h *StaticHosts) SetDiagnostics(d *Diagnostics) {
+	h.diagnostics.Store(d)
+}
+
+func (h *StaticHosts) recordMatch() {
+	if d := h.diagnostics.Load(); d != nil {
+		d.hostsMatches.Add(1)
+	}
 }
 
 // NewStaticHosts creates a new StaticHosts instance.
@@ -23,26 +35,40 @@ func NewStaticHosts(hosts []*Config_HostMapping) (*StaticHosts, error) {
 	rules := make([]*geodata.DomainRule, 0, len(hosts))
 
 	for _, mapping := range hosts {
+		// The matcher dereferences each rule. Skip incomplete mappings before
+		// assigning indices so that responses and rules remain aligned.
+		switch rule := mapping.GetDomain().GetValue().(type) {
+		case *geodata.DomainRule_Custom:
+			if rule == nil || strings.TrimSpace(rule.Custom.GetValue()) == "" {
+				continue
+			}
+		case *geodata.DomainRule_Geosite:
+			if rule == nil || strings.TrimSpace(rule.Geosite.GetFile()) == "" || strings.TrimSpace(rule.Geosite.GetCode()) == "" {
+				continue
+			}
+		default:
+			continue
+		}
 		rep := make([]net.Address, 0, len(mapping.Ip))
 		switch {
 		case len(mapping.ProxiedDomain) > 0:
 			if mapping.ProxiedDomain[0] == '#' {
-				rcode, err := strconv.Atoi(mapping.ProxiedDomain[1:])
+				rcode, err := strconv.ParseUint(mapping.ProxiedDomain[1:], 10, 16)
 				if err != nil {
-					return nil, err
+					return nil, errors.New("invalid static hosts response code")
 				}
 				rep = append(rep, dns.RCodeError(rcode))
+			} else if strings.TrimSpace(mapping.ProxiedDomain) == "" {
+				return nil, errors.New("empty static hosts target")
 			} else {
 				rep = append(rep, net.DomainAddress(mapping.ProxiedDomain))
 			}
 		case len(mapping.Ip) > 0:
 			for _, ip := range mapping.Ip {
-				addr := net.IPAddress(ip)
-				if addr == nil {
-					errors.LogError(context.Background(), "invalid IP address in static hosts: ", ip, ", ignore this ip for rule: ", mapping.Domain)
+				if len(ip) != net.IPv4len && len(ip) != net.IPv6len {
 					continue
 				}
-				rep = append(rep, addr)
+				rep = append(rep, net.IPAddress(ip))
 			}
 		}
 		reps = append(reps, rep)
@@ -104,7 +130,6 @@ func (h *StaticHosts) lookup(domain string, option dns.IPOption, maxDepth int) (
 	case len(addrs) == 0: // Domain recorded, but no valid IP returned
 		return addrs, nil
 	case len(addrs) == 1 && addrs[0].Family().IsDomain(): // Try to unwrap domain
-		errors.LogDebug(context.Background(), "found replaced domain: ", domain, " -> ", addrs[0].Domain(), ". Try to unwrap it")
 		if maxDepth > 0 {
 			unwrapped, err := h.lookup(addrs[0].Domain(), option, maxDepth-1)
 			if err != nil {
@@ -122,8 +147,12 @@ func (h *StaticHosts) lookup(domain string, option dns.IPOption, maxDepth int) (
 
 // Lookup returns IP addresses or proxied domain for the given domain, if exists in this StaticHosts.
 func (h *StaticHosts) Lookup(domain string, option dns.IPOption) ([]net.Address, error) {
-	if h.matcher == nil {
+	if h == nil || h.matcher == nil || domain == "" {
 		return nil, nil
 	}
-	return h.lookup(domain, option, 5)
+	addrs, err := h.lookup(domain, option, 5)
+	if addrs != nil || err != nil {
+		h.recordMatch()
+	}
+	return addrs, err
 }

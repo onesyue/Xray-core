@@ -44,13 +44,18 @@ type IPRecord struct {
 }
 
 func (r *IPRecord) getIPs() ([]net.IP, int64, error) {
+	return r.getIPsAt(time.Now())
+}
+
+func (r *IPRecord) getIPsAt(now time.Time) ([]net.IP, int64, error) {
 	if r == nil {
 		return nil, 0, errRecordNotFound
 	}
 
 	var ttl int64
-	if !r.Expire.IsZero() {
-		ttl = int64(math.Ceil(time.Until(r.Expire).Seconds()))
+	if remaining := r.Expire.Sub(now); remaining > 0 {
+		// Round up partial seconds without overflowing or reporting negative TTLs.
+		ttl = 1 + int64((remaining-1)/time.Second)
 	}
 
 	if r.RCode != dnsmessage.RCodeSuccess {

@@ -69,6 +69,8 @@ func TestCacheExpiry(t *testing.T) {
 
 func TestCacheCleanupSnapshot(t *testing.T) {
 	c := testCache(t, false, 0)
+	d := new(Diagnostics)
+	c.SetDiagnostics(d)
 	old := &record{A: testAnswer(time.Now().Add(-time.Hour)), AAAA: testAnswer(time.Now().Add(time.Hour))}
 	c.ips[testDomain] = old
 	snapshot := c.findRecords(testDomain)
@@ -91,6 +93,9 @@ func TestCacheCleanupSnapshot(t *testing.T) {
 	if c.findRecords(testDomain).A != newA {
 		t.Fatal("fresh replacement was deleted")
 	}
+	if got := d.Snapshot().Evictions; got != 1 {
+		t.Fatalf("evictions = %d, want only the expired family", got)
+	}
 }
 
 func TestCacheUpdateDuringMigration(t *testing.T) {
@@ -109,6 +114,83 @@ func TestCacheUpdateDuringMigration(t *testing.T) {
 	c.migrate()
 	if got := c.findRecords(testDomain); got.A != nil || got.AAAA != old.AAAA {
 		t.Fatal("migration resurrected invalidated data")
+	}
+}
+
+func TestCacheInvalidateLastFamilyDuringMigration(t *testing.T) {
+	c := testCache(t, true, 0)
+	d := new(Diagnostics)
+	c.SetDiagnostics(d)
+	old := &record{AAAA: testAnswer(time.Now().Add(time.Hour))}
+	c.dirtyips = map[string]*record{testDomain: old}
+	req := &dnsRequest{domain: testDomain, reqType: dnsmessage.TypeAAAA}
+	c.updateRecord(req, testAnswer(time.Time{}))
+	if c.findRecords(testDomain) != nil {
+		t.Fatal("zero TTL did not hide the old entry immediately")
+	}
+	c.updateRecord(req, testAnswer(time.Time{}))
+	c.migrate()
+	if c.findRecords(testDomain) != nil {
+		t.Fatal("migration restored an invalidated entry")
+	}
+	if err := c.CacheCleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.ips) != 0 || d.Snapshot().Evictions != 1 {
+		t.Fatal("cleanup retained or double-counted an invalidated entry")
+	}
+}
+
+func TestCacheConcurrentEviction(t *testing.T) {
+	c := testCache(t, false, 0)
+	d := new(Diagnostics)
+	c.SetDiagnostics(d)
+	fresh := testAnswer(time.Now().Add(time.Hour))
+	old := &record{A: testAnswer(time.Now().Add(-time.Hour)), AAAA: fresh}
+	c.ips[testDomain] = old
+	req := &dnsRequest{domain: testDomain, reqType: dnsmessage.TypeA}
+	zero := testAnswer(time.Time{})
+	const rounds = 256
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		// Cleanup and invalidation compete to remove the initial A record.
+		c.updateRecord(req, zero)
+		for range rounds {
+			c.updateRecord(req, fresh)
+			c.updateRecord(req, zero)
+		}
+	})
+	wg.Go(func() {
+		for range rounds {
+			if err := c.CacheCleanup(); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	})
+	for range 4 {
+		wg.Go(func() {
+			for range rounds {
+				if rec := c.findRecords(testDomain); rec == nil || rec.AAAA != fresh {
+					t.Error("live sibling lost")
+					return
+				}
+				ips, ttl, err := c.lookupIP(testDomain, dns.IPOption{IPv4Enable: true})
+				if err != errRecordNotFound && (err != nil || len(ips) != 1 || ttl <= 0) {
+					t.Error("invalid answer during eviction")
+					return
+				}
+				_ = d.Snapshot()
+			}
+		})
+	}
+	wg.Wait()
+	got := d.Snapshot()
+	if got.Evictions != rounds+1 || got.Hits+got.Misses != 4*rounds || got.StaleServes != 0 {
+		t.Fatalf("incorrect concurrent totals: %+v", got)
+	}
+	if old.A == nil || c.findRecords(testDomain).A != nil {
+		t.Fatal("eviction modified a snapshot or left a removed answer visible")
 	}
 }
 
@@ -281,8 +363,43 @@ func TestLegacyFakeDNSFamilies(t *testing.T) {
 	}
 }
 
+func TestDNSDiagnosticsDisabledAllocations(t *testing.T) {
+	c := testCache(t, true, 0)
+	s := &DNS{hosts: &StaticHosts{}, clients: []*Client{{server: &TCPNameServer{cacheController: c}}}}
+	c.ips[testDomain] = &record{
+		A:    testAnswer(time.Now().Add(time.Hour)),
+		AAAA: testAnswer(time.Now().Add(-time.Hour)),
+	}
+	if c.diagnostics.Load() != nil || s.hosts.diagnostics.Load() != nil {
+		t.Fatal("diagnostics enabled by default")
+	}
+	// Measure the cache read and the hooks separately from DNS logging,
+	// caller-owned result copies and the hosts matcher's result slice.
+	events := func() {
+		_, _, _ = c.lookupIP(testDomain, dns.IPOption{IPv4Enable: true})
+		_, _, _ = c.lookupIP(testDomain, dns.IPOption{IPv6Enable: true})
+		_, _, _ = c.lookupIP("missing.test.", dns.IPOption{IPv4Enable: true})
+		c.recordEvictions(1)
+		s.hosts.recordMatch()
+	}
+	if n := testing.AllocsPerRun(1000, events); n != 0 {
+		t.Fatalf("disabled diagnostics allocated %v times per run", n)
+	}
+	d := new(Diagnostics)
+	s.SetDiagnostics(d)
+	events()
+	s.SetDiagnostics(nil)
+	events()
+	want := DiagnosticSnapshot{Hits: 1, Misses: 1, StaleServes: 1, Evictions: 1, HostsMatches: 1}
+	if got := d.Snapshot(); got != want {
+		t.Fatalf("diagnostics after detach = %+v, want %+v", got, want)
+	}
+}
+
 func TestCacheStats(t *testing.T) {
 	c := testCache(t, true, 90)
+	d := new(Diagnostics)
+	c.SetDiagnostics(d)
 	v4 := dns.IPOption{IPv4Enable: true}
 	initial := c.Stats()
 	negative := &IPRecord{RCode: dnsmessage.RCodeNameError, Expire: time.Now().Add(time.Hour)}
@@ -312,17 +429,22 @@ func TestCacheStats(t *testing.T) {
 	if initial != (CacheStats{}) || c.Stats() != (CacheStats{Hits: 1, Misses: 1, StaleServes: 1, UpstreamErrors: 2}) {
 		t.Fatal("incorrect snapshot")
 	}
+	if got := d.Snapshot(); got != (DiagnosticSnapshot{Hits: 1, Misses: 1, StaleServes: 1}) {
+		t.Fatalf("incorrect lookup diagnostics: %+v", got)
+	}
 }
 
 func TestCacheStatsBypass(t *testing.T) {
 	c := NewCacheController("test", true, false, 0)
+	d := new(Diagnostics)
+	c.SetDiagnostics(d)
 	s := stubResolver{c, func(_ context.Context, out chan<- dnsResponse) error {
 		out <- dnsResponse{dnsmessage.TypeA, &IPRecord{RCode: dnsmessage.RCodeNameError}, nil}
 		out <- dnsResponse{dnsmessage.TypeAAAA, &IPRecord{}, nil}
 		return nil
 	}}
 	_, _, _ = queryIP(t.Context(), s, testDomain, dns.IPOption{IPv4Enable: true, IPv6Enable: true})
-	if c.Stats() != (CacheStats{}) {
+	if c.Stats() != (CacheStats{}) || d.Snapshot() != (DiagnosticSnapshot{}) {
 		t.Fatal("bypass or negative answer counted as a miss or failure")
 	}
 }
@@ -331,7 +453,17 @@ func TestCacheStatsConcurrent(t *testing.T) {
 	c := testCache(t, false, 0)
 	c.ips[testDomain] = &record{A: testAnswer(time.Now().Add(time.Hour))}
 	s := stubResolver{cache: c}
+	server := &DNS{hosts: &StaticHosts{}, clients: []*Client{{server: &TCPNameServer{cacheController: c}}}}
+	var first, second Diagnostics
+	server.SetDiagnostics(&first)
 	var wg sync.WaitGroup
+	for _, d := range []*Diagnostics{&first, &second} {
+		wg.Go(func() {
+			for range 100 {
+				server.SetDiagnostics(d)
+			}
+		})
+	}
 	for range 32 {
 		wg.Go(func() {
 			_, _, _ = queryIP(t.Context(), s, testDomain, dns.IPOption{IPv4Enable: true})
@@ -341,6 +473,9 @@ func TestCacheStatsConcurrent(t *testing.T) {
 	wg.Wait()
 	if c.Stats() != (CacheStats{Hits: 32}) {
 		t.Fatal("concurrent hits lost")
+	}
+	if first.Snapshot().Hits+second.Snapshot().Hits != 32 || c.diagnostics.Load() != server.hosts.diagnostics.Load() {
+		t.Fatal("concurrent diagnostics switches lost hits or split the server's counters")
 	}
 }
 

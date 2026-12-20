@@ -14,6 +14,33 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
+func TestRecordTTLBoundaries(t *testing.T) {
+	now := time.Unix(100, 0)
+	for _, tc := range []struct {
+		name   string
+		expiry time.Time
+		want   int64
+	}{
+		{"zero lifetime", time.Time{}, 0},
+		{"expired", now.Add(-2 * time.Second), 0},
+		{"exact expiry", now, 0},
+		{"just fresh", now.Add(time.Nanosecond), 1},
+		{"whole second", now.Add(time.Second), 1},
+		{"fractional second", now.Add(time.Second + time.Nanosecond), 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := testAnswer(tc.expiry)
+			if ips, ttl, err := rec.getIPsAt(now); err != nil || len(ips) != 1 || ttl != tc.want {
+				t.Fatalf("positive TTL = %d, want %d", ttl, tc.want)
+			}
+			rec.IP = nil
+			if _, ttl, err := rec.getIPsAt(now); err != dns_feature.ErrEmptyResponse || ttl != tc.want {
+				t.Fatalf("negative answer TTL = %d, want %d", ttl, tc.want)
+			}
+		})
+	}
+}
+
 func Test_parseResponse(t *testing.T) {
 	var p [][]byte
 
