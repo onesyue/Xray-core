@@ -45,6 +45,9 @@ func (h *HealthPingRTTS) Get() *HealthPingStats {
 // Make sure use Mutex.Lock() before calling it, RWMutex.RLock()
 // is not an option since it writes cache
 func (h *HealthPingRTTS) GetWithCache() *HealthPingStats {
+	if len(h.rtts) == 0 {
+		return h.Get()
+	}
 	lastPutAt := h.rtts[h.idx].time
 	now := time.Now()
 	if h.stats == nil || h.lastUpdateAt.Before(lastPutAt) || h.findOutdated(now) >= 0 {
@@ -56,6 +59,10 @@ func (h *HealthPingRTTS) GetWithCache() *HealthPingStats {
 
 // Put puts a new rtt to the HealthPingResult
 func (h *HealthPingRTTS) Put(d time.Duration) {
+	if h.cap <= 0 {
+		return
+	}
+	h.stats = nil
 	if h.rtts == nil {
 		h.rtts = make([]*pingRTT, h.cap)
 		for i := 0; i < h.cap; i++ {
@@ -86,9 +93,10 @@ func (h *HealthPingRTTS) getStatistics() *HealthPingStats {
 	sum := time.Duration(0)
 	cnt := 0
 	validRTTs := make([]time.Duration, 0)
+	now := time.Now()
 	for _, rtt := range h.rtts {
 		switch {
-		case rtt.value == rttUntested || time.Since(rtt.time) > h.validity:
+		case rtt.value == rttUntested || now.Sub(rtt.time) > h.validity:
 			continue
 		case rtt.value == rttFailed:
 			stats.Fail++

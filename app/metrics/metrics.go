@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/pprof"
 	"strings"
+	"sync"
 
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/common"
@@ -27,6 +28,8 @@ type MetricsHandler struct {
 	ctx          context.Context
 	tag          string
 	listen       string
+	mu           sync.Mutex
+	server       *http.Server
 	tcpListener  xnet.Listener
 	listener     *OutboundListener
 }
@@ -50,7 +53,12 @@ func (p *MetricsHandler) Type() interface{} {
 }
 
 func (p *MetricsHandler) Start() error {
-	handler := p.httpHandler()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.server != nil {
+		return nil
+	}
+	server := &http.Server{Handler: p.httpHandler()}
 
 	// direct listen a port if listen is set
 	if p.listen != "" {
@@ -61,7 +69,8 @@ func (p *MetricsHandler) Start() error {
 		p.tcpListener = TCPlistener
 		errors.LogInfo(context.Background(), "Metrics server listening on ", p.listen)
 
-		go p.serve(TCPlistener, handler)
+		p.server = server
+		go p.serve(TCPlistener, server)
 	}
 
 	if p.tag == "" {
@@ -77,7 +86,8 @@ func (p *MetricsHandler) Start() error {
 	}
 	p.listener = listener
 
-	go p.serve(listener, handler)
+	p.server = server
+	go p.serve(listener, server)
 
 	if err := p.ohm.RemoveHandler(context.Background(), p.tag); err != nil {
 		errors.LogInfo(context.Background(), "failed to remove existing handler")
@@ -87,7 +97,7 @@ func (p *MetricsHandler) Start() error {
 		tag:      p.tag,
 		listener: listener,
 	}); err != nil {
-		if closeErr := p.Close(); closeErr != nil {
+		if closeErr := p.closeLocked(); closeErr != nil {
 			errors.LogErrorInner(context.Background(), closeErr, "failed to close metrics server after start failure")
 		}
 		return err
@@ -97,9 +107,26 @@ func (p *MetricsHandler) Start() error {
 }
 
 func (p *MetricsHandler) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closeLocked()
+}
+
+func (p *MetricsHandler) closeLocked() error {
+	if p.server == nil {
+		return nil
+	}
 	var errs []error
+	// Close active connections as well as listeners. Serve may not yet
+	// have registered either listener, so close both explicitly too.
+	if err := p.server.Close(); !isClosedListenerError(err) {
+		errs = append(errs, err)
+	}
+	p.server = nil
 	if p.tcpListener != nil {
-		errs = append(errs, p.tcpListener.Close())
+		if err := p.tcpListener.Close(); !isClosedListenerError(err) {
+			errs = append(errs, err)
+		}
 		p.tcpListener = nil
 	}
 	if p.listener != nil {
@@ -114,8 +141,8 @@ func (p *MetricsHandler) Close() error {
 	return errors.Combine(errs...)
 }
 
-func (p *MetricsHandler) serve(listener xnet.Listener, handler http.Handler) {
-	if err := http.Serve(listener, handler); err != nil && !isClosedListenerError(err) {
+func (p *MetricsHandler) serve(listener xnet.Listener, server *http.Server) {
+	if err := server.Serve(listener); err != nil && !isClosedListenerError(err) {
 		errors.LogErrorInner(context.Background(), err, "failed to start metrics server")
 	}
 }
@@ -154,7 +181,7 @@ func (p *MetricsHandler) handleDebugVars(w http.ResponseWriter, r *http.Request)
 		vars[kv.Key] = value
 	})
 	vars["stats"] = marshalJSON(p.stats())
-	vars["observatory"] = marshalJSON(p.observatoryStatus())
+	vars["observatory"] = marshalJSON(p.observatoryStatus(r.Context()))
 
 	payload, err := json.Marshal(vars)
 	if err != nil {
@@ -180,7 +207,7 @@ func (p *MetricsHandler) stats() map[string]map[string]map[string]int64 {
 	}
 	p.statsManager.VisitCounters(func(name string, counter feature_stats.Counter) bool {
 		nameSplit := strings.Split(name, ">>>")
-		if len(nameSplit) < 4 {
+		if len(nameSplit) < 4 || counter == nil {
 			return true
 		}
 		typeName, tagOrUser, direction := nameSplit[0], nameSplit[1], nameSplit[3]
@@ -201,17 +228,27 @@ func (p *MetricsHandler) stats() map[string]map[string]map[string]int64 {
 	return resp
 }
 
-func (p *MetricsHandler) observatoryStatus() interface{} {
+func (p *MetricsHandler) observatoryStatus(ctx context.Context) interface{} {
 	feature := core.MustFromContext(p.ctx).GetFeature(extension.ObservatoryType())
-	if feature == nil {
+	observer, ok := feature.(extension.Observatory)
+	if !ok {
 		return nil
 	}
-	observatoryFeature := feature.(extension.Observatory)
-	resp := map[string]*observatory.OutboundStatus{}
-	if o, err := observatoryFeature.GetObservation(context.Background()); err != nil {
+	return readObservation(ctx, observer)
+}
+
+func readObservation(ctx context.Context, observer extension.Observatory) interface{} {
+	msg, err := observer.GetObservation(ctx)
+	if err != nil {
 		return err
-	} else {
-		for _, x := range o.(*observatory.ObservationResult).GetStatus() {
+	}
+	result, ok := msg.(*observatory.ObservationResult)
+	if !ok {
+		return nil
+	}
+	resp := map[string]*observatory.OutboundStatus{}
+	for _, x := range result.GetStatus() {
+		if x != nil {
 			resp[x.OutboundTag] = x
 		}
 	}

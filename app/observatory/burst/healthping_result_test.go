@@ -4,6 +4,7 @@ import (
 	"math"
 	reflect "reflect"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/xtls/xray-core/app/observatory/burst"
@@ -52,12 +53,16 @@ func TestHealthPingResults(t *testing.T) {
 }
 
 func TestHealthPingResultsIgnoreOutdated(t *testing.T) {
+	synctest.Test(t, checkOutdated)
+}
+
+func checkOutdated(t *testing.T) {
 	rtts := []int64{60, 140, 60, 140}
 	hr := burst.NewHealthPingResult(4, time.Duration(10)*time.Millisecond)
 	for i, rtt := range rtts {
 		if i == 2 {
 			// wait for previous 2 outdated
-			time.Sleep(time.Duration(10) * time.Millisecond)
+			<-time.After(11 * time.Millisecond)
 		}
 		hr.Put(time.Duration(rtt))
 	}
@@ -75,7 +80,7 @@ func TestHealthPingResultsIgnoreOutdated(t *testing.T) {
 		t.Errorf("failed 'half-outdated' test, expected: %v, actual: %v", expected, actual)
 	}
 	// wait for all outdated
-	time.Sleep(time.Duration(10) * time.Millisecond)
+	<-time.After(11 * time.Millisecond)
 	expected = &burst.HealthPingStats{
 		All:       0,
 		Fail:      0,

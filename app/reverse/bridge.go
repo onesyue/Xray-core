@@ -2,8 +2,11 @@ package reverse
 
 import (
 	"context"
+	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
@@ -21,6 +24,9 @@ type Bridge struct {
 	dispatcher  routing.Dispatcher
 	tag         string
 	domain      string
+	mu          sync.Mutex
+	ctx         context.Context
+	cancel      context.CancelFunc
 	workers     []*BridgeWorker
 	monitorTask *task.Periodic
 }
@@ -46,59 +52,77 @@ func NewBridge(config *BridgeConfig, dispatcher routing.Dispatcher) (*Bridge, er
 	return b, nil
 }
 
-func (b *Bridge) cleanup() {
-	var activeWorkers []*BridgeWorker
-
-	for _, w := range b.workers {
-		if w.IsActive() {
-			activeWorkers = append(activeWorkers, w)
-		}
-		if w.Closed() {
-			if w.Timer != nil {
-				w.Timer.SetTimeout(0)
-			}
-		}
-	}
-
-	if len(activeWorkers) != len(b.workers) {
-		b.workers = activeWorkers
-	}
-}
-
 func (b *Bridge) monitor() error {
-	b.cleanup()
-
-	var numConnections uint32
-	var numWorker uint32
-
+	b.mu.Lock()
+	ctx := b.ctx
+	if ctx == nil {
+		// Close may have run between Start unlocking and starting the task.
+		defer b.mu.Unlock()
+		return b.monitorTask.Close()
+	}
+	var connections, active uint64
+	live := b.workers[:0]
 	for _, w := range b.workers {
+		if w.Closed() {
+			w.Close()
+			continue
+		}
+		// Draining workers no longer count towards capacity, but remain
+		// owned by the bridge until they finish or the bridge shuts down.
+		live = append(live, w)
 		if w.IsActive() {
-			numConnections += w.Connections()
-			numWorker++
+			connections += uint64(w.Connections())
+			active++
 		}
 	}
+	clear(b.workers[len(live):])
+	b.workers = live
+	b.mu.Unlock()
 
-	if numWorker == 0 || numConnections/numWorker > 16 {
-		worker, err := NewBridgeWorker(b.domain, b.tag, b.dispatcher)
+	if active == 0 || connections/active > 16 {
+		worker, err := newBridgeWorker(ctx, b.domain, b.tag, b.dispatcher)
 		if err != nil {
-			errors.LogWarningInner(context.Background(), err, "failed to create bridge worker")
+			if ctx.Err() == nil {
+				errors.LogWarningInner(context.Background(), err, "failed to create bridge worker")
+			}
 			return nil
 		}
-		b.workers = append(b.workers, worker)
+		b.mu.Lock()
+		if ctx.Err() == nil {
+			b.workers = append(b.workers, worker)
+		} else {
+			worker.Close()
+		}
+		b.mu.Unlock()
 	}
-
 	return nil
 }
 
 func (b *Bridge) Start() error {
+	b.mu.Lock()
+	if b.ctx == nil {
+		b.ctx, b.cancel = context.WithCancel(context.Background())
+	}
+	b.mu.Unlock()
 	return b.monitorTask.Start()
 }
 
 func (b *Bridge) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel != nil {
+		b.cancel()
+		b.ctx, b.cancel = nil, nil
+	}
+	for _, w := range b.workers {
+		w.Close()
+	}
+	b.workers = nil
 	return b.monitorTask.Close()
 }
 
 type BridgeWorker struct {
+	mu         sync.RWMutex
 	Tag        string
 	Worker     *mux.ServerWorker
 	Dispatcher routing.Dispatcher
@@ -107,11 +131,14 @@ type BridgeWorker struct {
 }
 
 func NewBridgeWorker(domain string, tag string, d routing.Dispatcher) (*BridgeWorker, error) {
-	ctx := context.Background()
-	ctx = session.ContextWithInbound(ctx, &session.Inbound{
+	return newBridgeWorker(context.Background(), domain, tag, d)
+}
+
+func newBridgeWorker(ctx context.Context, domain string, tag string, d routing.Dispatcher) (*BridgeWorker, error) {
+	dispatchCtx := session.ContextWithInbound(ctx, &session.Inbound{
 		Tag: tag,
 	})
-	link, err := d.Dispatch(ctx, net.Destination{
+	link, err := d.Dispatch(dispatchCtx, net.Destination{
 		Network: net.Network_TCP,
 		Address: net.DomainAddress(domain),
 		Port:    0,
@@ -125,7 +152,10 @@ func NewBridgeWorker(domain string, tag string, d routing.Dispatcher) (*BridgeWo
 		Tag:        tag,
 	}
 
-	worker, err := mux.NewServerWorker(context.Background(), w, link)
+	// The mux reader can dispatch a control frame before construction returns.
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	worker, err := mux.NewServerWorker(ctx, w, link)
 	if err != nil {
 		return nil, err
 	}
@@ -147,11 +177,19 @@ func (w *BridgeWorker) Start() error {
 }
 
 func (w *BridgeWorker) Close() error {
+	if w.Timer != nil {
+		w.Timer.SetTimeout(0)
+	}
+	if w.Worker != nil {
+		return w.Worker.Close()
+	}
 	return nil
 }
 
 func (w *BridgeWorker) IsActive() bool {
-	return w.State == Control_ACTIVE && !w.Worker.Closed()
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.State == Control_ACTIVE && w.Worker != nil && !w.Worker.Closed()
 }
 
 func (w *BridgeWorker) Closed() bool {
@@ -162,35 +200,48 @@ func (w *BridgeWorker) Connections() uint32 {
 	return w.Worker.ActiveConnections()
 }
 
-func (w *BridgeWorker) handleInternalConn(link *transport.Link) {
-	reader := link.Reader
+func (w *BridgeWorker) applyControl(mb buf.MultiBuffer) error {
+	defer buf.ReleaseMulti(mb)
+	for _, b := range mb {
+		var ctl Control
+		if err := proto.Unmarshal(b.Bytes(), &ctl); err != nil {
+			return err
+		}
+		w.mu.Lock()
+		w.State = ctl.State
+		w.mu.Unlock()
+	}
+	return nil
+}
+
+func (w *BridgeWorker) handleInternalConn(ctx context.Context, link *transport.Link) {
+	w.mu.RLock()
+	timer := w.Timer
+	w.mu.RUnlock()
+	stop := context.AfterFunc(ctx, func() { common.Interrupt(link.Reader) })
+	defer stop()
 	for {
-		mb, err := reader.ReadMultiBuffer()
+		mb, err := link.Reader.ReadMultiBuffer()
+		// A reader may return a final batch together with EOF.
+		if parseErr := w.applyControl(mb); parseErr != nil {
+			errors.LogInfoInner(context.Background(), parseErr, "failed to parse proto message")
+			if timer != nil {
+				timer.SetTimeout(0)
+			}
+			return
+		}
 		if err != nil {
-			if w.Timer != nil {
+			if timer != nil {
 				if w.Closed() {
-					w.Timer.SetTimeout(0)
+					timer.SetTimeout(0)
 				} else {
-					w.Timer.SetTimeout(24 * time.Hour)
+					timer.SetTimeout(24 * time.Hour)
 				}
 			}
 			return
 		}
-		if w.Timer != nil {
-			w.Timer.Update()
-		}
-		for _, b := range mb {
-			var ctl Control
-			if err := proto.Unmarshal(b.Bytes(), &ctl); err != nil {
-				errors.LogInfoInner(context.Background(), err, "failed to parse proto message")
-				if w.Timer != nil {
-					w.Timer.SetTimeout(0)
-				}
-				return
-			}
-			if ctl.State != w.State {
-				w.State = ctl.State
-			}
+		if timer != nil {
+			timer.Update()
 		}
 	}
 }
@@ -209,10 +260,10 @@ func (w *BridgeWorker) Dispatch(ctx context.Context, dest net.Destination) (*tra
 	uplinkReader, uplinkWriter := pipe.New(opt...)
 	downlinkReader, downlinkWriter := pipe.New(opt...)
 
-	go w.handleInternalConn(&transport.Link{
-		Reader: downlinkReader,
-		Writer: uplinkWriter,
-	})
+	go func() {
+		defer uplinkWriter.Close()
+		w.handleInternalConn(ctx, &transport.Link{Reader: downlinkReader, Writer: uplinkWriter})
+	}()
 
 	return &transport.Link{
 		Reader: uplinkReader,
@@ -229,7 +280,7 @@ func (w *BridgeWorker) DispatchLink(ctx context.Context, dest net.Destination, l
 		}
 		return w.Dispatcher.DispatchLink(ctx, dest, link)
 	}
-	w.handleInternalConn(link)
+	w.handleInternalConn(ctx, link)
 
 	return nil
 }

@@ -3,9 +3,9 @@ package burst
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/dice"
@@ -25,12 +25,11 @@ type HealthPingSettings struct {
 
 // HealthPing is the health checker for balancers
 type HealthPing struct {
-	ctx           context.Context
-	cancelCtx     context.CancelFunc
-	cancelPending atomic.Pointer[context.CancelFunc]
-	dispatcher    routing.Dispatcher
-	access        sync.Mutex
-	ticker        *time.Ticker
+	ctx        context.Context
+	cancelCtx  context.CancelFunc
+	dispatcher routing.Dispatcher
+	access     sync.Mutex
+	ticker     *time.Ticker
 
 	Settings *HealthPingSettings
 	Results  map[string]*HealthPingRTTS
@@ -87,12 +86,28 @@ func NewHealthPing(ctx context.Context, dispatcher routing.Dispatcher, config *H
 	}
 }
 
+// Avoid wrapping a valid positive duration into a negative ticker interval.
+func samplingPeriod(interval time.Duration, count int) time.Duration {
+	if count <= 0 || interval <= 0 {
+		return 0
+	}
+	if interval > math.MaxInt64/time.Duration(count) {
+		return math.MaxInt64
+	}
+	return interval * time.Duration(count)
+}
+
 // StartScheduler implements the HealthChecker
 func (h *HealthPing) StartScheduler(selector func() ([]string, error)) {
-	if h.ticker != nil {
+	h.access.Lock()
+	defer h.access.Unlock()
+	if h.ticker != nil || h.ctx.Err() != nil {
 		return
 	}
-	interval := h.Settings.Interval * time.Duration(h.Settings.SamplingCount)
+	interval := samplingPeriod(h.Settings.Interval, h.Settings.SamplingCount)
+	if interval == 0 {
+		return
+	}
 	ticker := time.NewTicker(interval)
 	h.ticker = ticker
 
@@ -107,26 +122,32 @@ func (h *HealthPing) StartScheduler(selector func() ([]string, error)) {
 	}()
 
 	go func() {
-		for {
+		defer ticker.Stop()
+		var previous context.CancelFunc
+		for h.ctx.Err() == nil {
+			// Establish ownership before starting selection. A slow selector
+			// must not cancel or prune a newer round.
+			h.access.Lock()
+			if previous != nil {
+				previous()
+			}
+			ctx, cancel := context.WithCancel(h.ctx)
+			previous = cancel
+			h.access.Unlock()
 			go func() {
+				defer cancel()
 				tags, err := selector()
 				if err != nil {
 					errors.LogWarning(h.ctx, "error select outbounds for scheduled health check: ", err)
 					return
 				}
-				subCtx, cancel := context.WithCancel(h.ctx)
-				old := h.cancelPending.Swap(&cancel)
-				if old != nil {
-					errors.LogDebug(h.ctx, "scheduled health check not finished before next round, canceling previous one")
-					(*old)()
-				}
-				h.doCheck(subCtx, tags, interval, h.Settings.SamplingCount)
-				h.cancelPending.CompareAndSwap(&cancel, nil)
-				h.Cleanup(tags)
+				// A slow round may run until the next tick. Prune while this
+				// selection is current, even if its probes never finish.
+				h.cleanup(ctx, tags)
+				h.doCheck(ctx, tags, interval, h.Settings.SamplingCount)
 			}()
 			select {
 			case <-ticker.C:
-				continue
 			case <-h.ctx.Done():
 				return
 			}
@@ -136,17 +157,18 @@ func (h *HealthPing) StartScheduler(selector func() ([]string, error)) {
 
 // StopScheduler implements the HealthChecker
 func (h *HealthPing) StopScheduler() {
-	if h.ticker == nil {
-		return
-	}
-	h.ticker.Stop()
-	h.ticker = nil
+	h.access.Lock()
+	defer h.access.Unlock()
 	h.cancelCtx()
+	if h.ticker != nil {
+		h.ticker.Stop()
+		h.ticker = nil
+	}
 }
 
 // Check implements the HealthChecker
 func (h *HealthPing) Check(tags []string) error {
-	if len(tags) == 0 {
+	if len(tags) == 0 || h.ctx.Err() != nil {
 		return nil
 	}
 	errors.LogInfo(h.ctx, "perform one-time health check for tags ", tags)
@@ -163,16 +185,16 @@ type rtt struct {
 // sure all tags are valid for current balancer
 // cancel ctx will stop all pending checks
 func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.Duration, rounds int) {
-	count := len(tags) * rounds
-	if count == 0 {
+	if ctx.Err() != nil || rounds <= 0 || len(tags) == 0 || rounds > math.MaxInt/len(tags) {
 		return
 	}
+	count := len(tags) * rounds
 	ch := make(chan *rtt, count)
 	timers := make([]*time.Timer, 0, count)
 	for _, tag := range tags {
 		handler := tag
 		client := newPingClient(
-			h.ctx,
+			ctx,
 			h.dispatcher,
 			h.Settings.Destination,
 			h.Settings.Timeout,
@@ -184,8 +206,11 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
 				delay = time.Duration(dice.RollInt63n(int64(duration)))
 			}
 			timers = append(timers, time.AfterFunc(delay, func() {
+				if ctx.Err() != nil {
+					return
+				}
 				errors.LogDebug(h.ctx, "checking ", handler)
-				delay, err := client.MeasureDelay(h.Settings.HttpMethod)
+				delay, err := client.MeasureDelay(ctx, h.Settings.HttpMethod)
 				if err == nil {
 					ch <- &rtt{
 						handler: handler,
@@ -193,7 +218,10 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
 					}
 					return
 				}
-				if !h.checkConnectivity() {
+				if ctx.Err() != nil {
+					return
+				}
+				if !h.checkConnectivity(ctx) {
 					errors.LogWarning(h.ctx, "network is down")
 					ch <- &rtt{
 						handler: handler,
@@ -219,7 +247,7 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
 		case rtt := <-ch:
 			if rtt.value > 0 {
 				// should not put results when network is down
-				h.PutResult(rtt.handler, rtt.value)
+				h.putResult(ctx, rtt.handler, rtt.value)
 			}
 		case <-ctx.Done():
 			for _, timer := range timers {
@@ -232,8 +260,15 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
 
 // PutResult put a ping rtt to results
 func (h *HealthPing) PutResult(tag string, rtt time.Duration) {
+	h.putResult(context.Background(), tag, rtt)
+}
+
+func (h *HealthPing) putResult(ctx context.Context, tag string, rtt time.Duration) {
 	h.access.Lock()
 	defer h.access.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 	if h.Results == nil {
 		h.Results = make(map[string]*HealthPingRTTS)
 	}
@@ -243,7 +278,7 @@ func (h *HealthPing) PutResult(tag string, rtt time.Duration) {
 		// distributed in the time line randomly, in extreme cases,
 		// Previous checks are distributed on the left, and later ones
 		// on the right
-		validity := h.Settings.Interval * time.Duration(h.Settings.SamplingCount) * 2
+		validity := samplingPeriod(samplingPeriod(h.Settings.Interval, h.Settings.SamplingCount), 2)
 		r = NewHealthPingResult(h.Settings.SamplingCount, validity)
 		h.Results[tag] = r
 	}
@@ -253,8 +288,15 @@ func (h *HealthPing) PutResult(tag string, rtt time.Duration) {
 // Cleanup removes results of removed handlers,
 // tags should be all valid tags of the Balancer now
 func (h *HealthPing) Cleanup(tags []string) {
+	h.cleanup(context.Background(), tags)
+}
+
+func (h *HealthPing) cleanup(ctx context.Context, tags []string) {
 	h.access.Lock()
 	defer h.access.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 	for tag := range h.Results {
 		found := false
 		for _, v := range tags {
@@ -271,7 +313,7 @@ func (h *HealthPing) Cleanup(tags []string) {
 
 // checkConnectivity checks the network connectivity, it returns
 // true if network is good or "connectivity check url" not set
-func (h *HealthPing) checkConnectivity() bool {
+func (h *HealthPing) checkConnectivity(ctx context.Context) bool {
 	if h.Settings.Connectivity == "" {
 		return true
 	}
@@ -279,7 +321,7 @@ func (h *HealthPing) checkConnectivity() bool {
 		h.Settings.Connectivity,
 		h.Settings.Timeout,
 	)
-	if _, err := tester.MeasureDelay(h.Settings.HttpMethod); err != nil {
+	if _, err := tester.MeasureDelay(ctx, h.Settings.HttpMethod); err != nil {
 		return false
 	}
 	return true
