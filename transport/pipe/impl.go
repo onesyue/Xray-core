@@ -46,11 +46,10 @@ var (
 )
 
 func (p *pipe) Len() int32 {
-	data := p.data
-	if data == nil {
-		return 0
-	}
-	return data.Len()
+	p.Lock()
+	defer p.Unlock()
+
+	return p.data.Len()
 }
 
 func (p *pipe) getState(forRead bool) error {

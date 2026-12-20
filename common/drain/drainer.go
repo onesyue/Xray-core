@@ -2,6 +2,7 @@ package drain
 
 import (
 	"io"
+	"math"
 
 	"github.com/xtls/xray-core/common/dice"
 	"github.com/xtls/xray-core/common/errors"
@@ -11,7 +12,16 @@ type BehaviorSeedLimitedDrainer struct {
 	DrainSize int
 }
 
+// NewBehaviorSeedLimitedDrainer adds two bounded random offsets to a nonnegative
+// foundation. Both bounds are exclusive and must be positive. Use 1 for a zero offset.
 func NewBehaviorSeedLimitedDrainer(behaviorSeed int64, drainFoundation, maxBaseDrainSize, maxRandDrain int) (Drainer, error) {
+	if drainFoundation < 0 || maxBaseDrainSize <= 0 || maxRandDrain <= 0 {
+		return nil, errors.New("invalid drain size or bounds")
+	}
+	if drainFoundation > math.MaxInt-(maxBaseDrainSize-1)-(maxRandDrain-1) {
+		return nil, errors.New("maximum drain size overflows int")
+	}
+
 	behaviorRand := dice.NewDeterministicDice(behaviorSeed)
 	BaseDrainSize := behaviorRand.Roll(maxBaseDrainSize)
 	RandDrainMax := behaviorRand.Roll(maxRandDrain) + 1
@@ -21,6 +31,13 @@ func NewBehaviorSeedLimitedDrainer(behaviorSeed int64, drainFoundation, maxBaseD
 }
 
 func (d *BehaviorSeedLimitedDrainer) AcknowledgeReceive(size int) {
+	if size <= 0 {
+		return
+	}
+	if size >= d.DrainSize {
+		d.DrainSize = 0
+		return
+	}
 	d.DrainSize -= size
 }
 
