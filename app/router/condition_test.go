@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	. "github.com/xtls/xray-core/app/router"
@@ -32,6 +33,87 @@ func withInbound(inbound *session.Inbound) routing.Context {
 
 func withContent(content *session.Content) routing.Context {
 	return &routing_session.Context{Content: content}
+}
+
+type probeCondition func(routing.Context) bool
+
+func (p probeCondition) Apply(ctx routing.Context) bool { return p(ctx) }
+
+func TestEvaluateCondition(t *testing.T) {
+	ctx := withBackground()
+	calls := 0
+	probe := probeCondition(func(got routing.Context) bool {
+		calls++
+		return got == ctx
+	})
+	stop := probeCondition(func(routing.Context) bool { return false })
+	for _, tc := range []struct {
+		name string
+		cond Condition
+		want ConditionSnapshot
+		hits int
+	}{
+		{"empty", NewConditionChan(), ConditionSnapshot{Matched: true}, 0},
+		{"single", probe, ConditionSnapshot{Total: 1, Evaluated: 1, Matched: true}, 1},
+		{"all", &ConditionChan{probe, probe}, ConditionSnapshot{Total: 2, Evaluated: 2, Matched: true}, 2},
+		{"short circuit", &ConditionChan{probe, stop, probe}, ConditionSnapshot{Total: 3, Evaluated: 2}, 1},
+		{"nil", nil, ConditionSnapshot{Total: 1, Missing: true}, 0},
+		{"nil chain", (*ConditionChan)(nil), ConditionSnapshot{Missing: true}, 0},
+		{"nil entry", NewConditionChan().Add(probe).Add(nil).Add(probe), ConditionSnapshot{Total: 3, Evaluated: 1, Missing: true}, 1},
+		{"typed nil", &ConditionChan{probeCondition(nil), probe}, ConditionSnapshot{Total: 2, Missing: true}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls = 0
+			if got := EvaluateCondition(tc.cond, ctx); got != tc.want || calls != tc.hits {
+				t.Fatalf("snapshot = %+v, calls = %d, want %+v, %d", got, calls, tc.want, tc.hits)
+			}
+			calls = 0
+			if got := (&Rule{Condition: tc.cond}).Apply(ctx); got != tc.want.Matched || calls != tc.hits {
+				t.Fatalf("Apply = %v, calls = %d, want %v, %d", got, calls, tc.want.Matched, tc.hits)
+			}
+		})
+	}
+}
+
+func TestNilMatchers(t *testing.T) {
+	ctx := withOutbound(&session.Outbound{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)})
+	for _, cond := range []Condition{
+		(*DomainMatcher)(nil), (*IPMatcher)(nil), (*PortMatcher)(nil), (*UserMatcher)(nil),
+		(*InboundTagMatcher)(nil), (*ProtocolMatcher)(nil), (*AttributeMatcher)(nil),
+		(*ProcessNameMatcher)(nil), (*LocalOSMatcher)(nil), &DomainMatcher{}, &IPMatcher{},
+		NewPortMatcher(nil, MatcherAsType_Target),
+	} {
+		if cond.Apply(ctx) || EvaluateCondition(cond, ctx).Matched {
+			t.Errorf("unexpected match for %T", cond)
+		}
+	}
+	if (&DomainMatcher{}).ApplyDomain("example.com") || (*DomainMatcher)(nil).ApplyDomain("example.com") {
+		t.Fatal("missing domain matcher matched")
+	}
+}
+
+func TestConcurrentConditionSnapshots(t *testing.T) {
+	cond, err := (&RoutingRule{LocalOs: []string{runtime.GOOS}, InboundTag: []string{"in"}, Protocol: []string{"http"}}).BuildCondition()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for _, tag := range []string{"in", "other"} {
+		wg.Go(func() {
+			ctx := &routing_session.Context{Inbound: &session.Inbound{Tag: tag}, Content: &session.Content{Protocol: "http"}}
+			want := ConditionSnapshot{Total: 3, Evaluated: 2}
+			if tag == "in" {
+				want.Evaluated, want.Matched = 3, true
+			}
+			for range 500 {
+				if got := EvaluateCondition(cond, ctx); got != want || cond.Apply(ctx) != want.Matched {
+					t.Errorf("snapshot = %+v, want %+v", got, want)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestRoutingRule(t *testing.T) {

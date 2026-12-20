@@ -2,7 +2,8 @@ package router
 
 import (
 	"context"
-	sync "sync"
+	"slices"
+	"sync"
 
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/common"
@@ -101,10 +102,8 @@ func (b *Balancer) PickOutbound() (string, error) {
 		}
 		return "", err
 	}
-	var tag string
-	if o := b.override.Get(); o != "" {
-		tag = o
-	} else {
+	tag := b.override.Get()
+	if tag == "" && b.strategy != nil && len(candidates) != 0 {
 		tag = b.strategy.PickOutbound(candidates)
 	}
 	if tag == "" {
@@ -126,42 +125,70 @@ func (b *Balancer) InjectContext(ctx context.Context) {
 
 // SelectOutbounds select outbounds with selectors of the Balancer
 func (b *Balancer) SelectOutbounds() ([]string, error) {
+	if len(b.selectors) == 0 {
+		return nil, errors.New("no outbound selectors")
+	}
 	hs, ok := b.ohm.(outbound.HandlerSelector)
 	if !ok {
 		return nil, errors.New("outbound.Manager is not a HandlerSelector")
 	}
 	tags := hs.Select(b.selectors)
+	// An empty result tag is never routable. Do not modify the selector's slice.
+	if slices.Contains(tags, "") {
+		tags = slices.DeleteFunc(slices.Clone(tags), func(tag string) bool { return tag == "" })
+	}
 	return tags, nil
 }
 
-// GetPrincipleTarget implements routing.BalancerPrincipleTarget
-func (r *Router) GetPrincipleTarget(tag string) ([]string, error) {
-	if b, ok := (*r.balancers.Load())[tag]; ok {
-		if s, ok := b.strategy.(BalancingPrincipleTarget); ok {
-			candidates, err := b.SelectOutbounds()
-			if err != nil {
-				return nil, errors.New("unable to select outbounds").Base(err)
+func (r *Router) lookupBalancer(tag string) (*Balancer, error) {
+	if r != nil && tag != "" {
+		if balancers := r.balancers.Load(); balancers != nil {
+			if b := (*balancers)[tag]; b != nil {
+				return b, nil
 			}
-			return s.GetPrincipleTarget(candidates), nil
 		}
-		return nil, errors.New("unsupported GetPrincipleTarget")
 	}
 	return nil, errors.New("cannot find tag")
 }
 
+// GetPrincipleTarget implements routing.BalancerPrincipleTarget
+func (r *Router) GetPrincipleTarget(tag string) ([]string, error) {
+	b, err := r.lookupBalancer(tag)
+	if err != nil {
+		return nil, err
+	}
+	s, ok := b.strategy.(BalancingPrincipleTarget)
+	if !ok {
+		return nil, errors.New("unsupported GetPrincipleTarget")
+	}
+	candidates, err := b.SelectOutbounds()
+	if err != nil {
+		return nil, errors.New("unable to select outbounds").Base(err)
+	}
+	return s.GetPrincipleTarget(candidates), nil
+}
+
 // SetOverrideTarget implements routing.BalancerOverrider
 func (r *Router) SetOverrideTarget(tag, target string) error {
-	if b, ok := (*r.balancers.Load())[tag]; ok {
-		b.override.Put(target)
-		return nil
+	if r == nil {
+		return errors.New("cannot find tag")
 	}
-	return errors.New("cannot find tag")
+	// Keep ReloadRules from replacing the balancer between lookup and update.
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b, err := r.lookupBalancer(tag)
+	if err != nil {
+		return err
+	}
+	b.override.Put(target)
+	return nil
 }
 
 // GetOverrideTarget implements routing.BalancerOverrider
 func (r *Router) GetOverrideTarget(tag string) (string, error) {
-	if b, ok := (*r.balancers.Load())[tag]; ok {
-		return b.override.Get(), nil
+	b, err := r.lookupBalancer(tag)
+	if err != nil {
+		return "", err
 	}
-	return "", errors.New("cannot find tag")
+	return b.override.Get(), nil
 }
