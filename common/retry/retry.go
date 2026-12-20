@@ -79,13 +79,14 @@ func (r *retryer) OnContext(ctx context.Context, shouldRetry func(error) bool, m
 			return ctxErr
 		}
 		if shouldRetry != nil {
-			if !shouldRetry(err) {
-				return err
-			}
-			// A predicate can cancel the context even on the last attempt.
+			retry := shouldRetry(err)
+			// Cancellation takes precedence even when the predicate rejects.
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				diagnostics.canceled.Add(1)
 				return ctxErr
+			}
+			if !retry {
+				return err
 			}
 		}
 		numErrors := len(accumulatedError)
@@ -98,6 +99,11 @@ func (r *retryer) OnContext(ctx context.Context, shouldRetry func(error) bool, m
 		delay := time.Duration(r.nextDelay(attempt)) * time.Millisecond
 		if delay <= 0 {
 			continue
+		}
+		// Comparing errors can run caller code. Don't start or count a wait
+		// if it canceled the context.
+		if ctx.Err() != nil {
+			break
 		}
 		diagnostics.waits.Add(1)
 		if timer == nil {

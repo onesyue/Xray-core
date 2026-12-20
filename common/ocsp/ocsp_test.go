@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/x509"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +13,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/xtls/xray-core/common/platform/filesystem"
 )
 
 func (ca testIssuer) chain(t *testing.T, url string, serial int64) [][]byte {
@@ -61,8 +65,9 @@ func TestGetOCSPStaplingRefresh(t *testing.T) {
 	}{
 		{"无缓存", nil},
 		{"已过期", ca.response(t, now.Add(-2*time.Hour), now.Add(-time.Hour))},
+		{"更新但尚未生效", ca.response(t, now.Add(time.Minute), now.Add(time.Hour))},
 		{"格式错误", []byte("无效响应")},
-		{"错误签名", newTestIssuer(t).response(t, now.Add(-time.Minute), now.Add(time.Hour))},
+		{"错误签名", newTestIssuer(t).response(t, now.Add(-time.Second), now.Add(time.Hour))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "cache")
@@ -133,6 +138,74 @@ func TestInvalidOCSPResponsePreservesCache(t *testing.T) {
 	}
 }
 
+func TestLateRefreshKeepsNewerCache(t *testing.T) {
+	ca := newTestIssuer(t)
+	now := time.Now()
+	older := ca.response(t, now.Add(-time.Hour), now.Add(2*time.Hour))
+	newer := ca.response(t, now.Add(-time.Minute), now.Add(time.Hour))
+	started, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-release:
+			w.Write(older)
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	chain := ca.chain(t, server.URL, 2)
+	path := filepath.Join(t.TempDir(), "cache")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		got, err := GetOCSPStapling(chain, path)
+		if err != nil || !bytes.Equal(got, newer) {
+			t.Errorf("late refresh returned stale data or failed: %v", err)
+		}
+	}()
+	select {
+	case <-started:
+	case <-done:
+		t.Fatal("refresh returned before contacting the responder")
+	}
+	// A different refresh wins while this request is still in flight.
+	err := os.WriteFile(path, newer, 0o600)
+	close(release)
+	<-done
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, newer) {
+		t.Fatalf("late refresh replaced the newer cache: %v", err)
+	}
+}
+
+func TestExpiryDuringCacheReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ca := newTestIssuer(t)
+		now := time.Now()
+		data := ca.response(t, now.Add(-time.Minute), now.Add(time.Second))
+		path := filepath.Join(t.TempDir(), "cache")
+		original := []byte("previous")
+		if err := os.WriteFile(path, original, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Advance the clock to nextUpdate during the final cache read.
+		open := filesystem.NewFileReader
+		defer func() { filesystem.NewFileReader = open }()
+		filesystem.NewFileReader = func(path string) (io.ReadCloser, error) {
+			time.Sleep(time.Second)
+			return open(path)
+		}
+		if got, err := writeCache(path, data, nil, ca.cert); err == nil || got != nil {
+			t.Fatal("published a response at nextUpdate")
+		}
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
+			t.Fatalf("expired response replaced the previous file: %v", err)
+		}
+	})
+}
+
 func TestConcurrentCacheReplacement(t *testing.T) {
 	ca := newTestIssuer(t)
 	now := time.Now()
@@ -151,7 +224,7 @@ func TestConcurrentCacheReplacement(t *testing.T) {
 	for _, response := range [][]byte{a, b} {
 		wg.Go(func() {
 			for range 20 {
-				if err := writeCache(path, response); err != nil {
+				if _, err := writeCache(path, response, nil, ca.cert); err != nil {
 					t.Error(err)
 					return
 				}
@@ -181,7 +254,7 @@ func TestConcurrentCacheReplacement(t *testing.T) {
 	if err := os.Mkdir(target, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeCache(target, a); err == nil {
+	if _, err := writeCache(target, a, nil, ca.cert); err == nil {
 		t.Fatal("替换目录应返回错误")
 	}
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 2 {

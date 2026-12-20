@@ -21,6 +21,10 @@ import (
 // reader prevents a rename. Never hold this lock across an OCSP request.
 var cacheFiles sync.RWMutex
 
+// Serialize the final comparison and replacement without blocking cache hits
+// while the competing response is being verified.
+var cachePublish sync.Mutex
+
 func readCacheFile(path string) ([]byte, error) {
 	cacheFiles.RLock()
 	defer cacheFiles.RUnlock()
@@ -42,12 +46,20 @@ func readCache(path string, leaf, issuer *x509.Certificate) ([]byte, error) {
 }
 
 func validateResponse(data []byte, leaf, issuer *x509.Certificate) ([]byte, error) {
-	state := inspectResponse(data, leaf, issuer, time.Now()).State
-	// nextUpdate is optional. Preserve responses without an explicit expiry.
-	if state != CacheFresh && state != CacheNoNextUpdate {
-		return nil, errors.New("OCSP 响应校验失败，", string(state))
+	s := parseResponse(data, leaf, issuer)
+	if err := s.validateAt(time.Now()); err != nil {
+		return nil, err
 	}
 	return data, nil
+}
+
+func (s CacheSnapshot) validateAt(now time.Time) error {
+	state := s.stateAt(now)
+	// nextUpdate is optional. Preserve responses without an explicit expiry.
+	if state != CacheFresh && state != CacheNoNextUpdate {
+		return errors.New("OCSP 响应校验失败，", string(state))
+	}
+	return nil
 }
 
 func CheckOCSPFileIsNotExist(path string) bool {
@@ -71,19 +83,16 @@ func GetOCSPStapling(cert [][]byte, path string) ([]byte, error) {
 	if data, err := readCache(path, leaf, issuer); err == nil {
 		return data, nil
 	}
-	data, err := fetchResponse(leaf, issuer)
-	if err != nil {
-		return nil, err
-	}
-	if err := writeCache(path, data); err != nil {
-		return nil, err
-	}
-	return data, nil
+	return fetchResponse(leaf, issuer, &path)
 }
 
 // Publish only complete responses. Readers can keep using the previous file
 // while a refresh is in progress, even if the write or rename fails.
-func writeCache(path string, data []byte) error {
+func writeCache(path string, data []byte, leaf, issuer *x509.Certificate) ([]byte, error) {
+	incoming := parseResponse(data, leaf, issuer)
+	if err := incoming.validateAt(time.Now()); err != nil {
+		return nil, err
+	}
 	// Match os.Create for new files and respect tighter existing permissions.
 	mode := os.FileMode(0o666)
 	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
@@ -92,20 +101,37 @@ func writeCache(path string, data []byte) error {
 	tmp := filepath.Join(filepath.Dir(path), ".ocsp-"+rand.Text())
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer os.Remove(tmp)
 	_, writeErr := f.Write(data)
 	closeErr := f.Close()
 	if writeErr != nil {
-		return writeErr
+		return nil, writeErr
 	}
 	if closeErr != nil {
-		return closeErr
+		return nil, closeErr
 	}
+	cachePublish.Lock()
+	defer cachePublish.Unlock()
+	// Another refresh may have finished during the request. Compare signed
+	// update times, not file timestamps or the length of the validity window.
+	if cached, err := readCacheFile(path); err == nil {
+		current := parseResponse(cached, leaf, issuer)
+		if current.ThisUpdate.After(incoming.ThisUpdate) && current.validateAt(time.Now()) == nil {
+			return cached, nil
+		}
+	}
+	// Staging the file and waiting for the lock can cross nextUpdate.
 	cacheFiles.Lock()
 	defer cacheFiles.Unlock()
-	return os.Rename(tmp, path)
+	if err := incoming.validateAt(time.Now()); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 func GetOCSPForCert(cert [][]byte) ([]byte, error) {
@@ -113,7 +139,7 @@ func GetOCSPForCert(cert [][]byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return fetchResponse(leaf, issuer)
+	return fetchResponse(leaf, issuer, nil)
 }
 
 func parseChain(cert [][]byte) (leaf, issuer *x509.Certificate, err error) {
@@ -134,7 +160,7 @@ func parseChain(cert [][]byte) (leaf, issuer *x509.Certificate, err error) {
 	return certificates[0], issuer, nil
 }
 
-func fetchResponse(issuedCert, issuerCert *x509.Certificate) ([]byte, error) {
+func fetchResponse(issuedCert, issuerCert *x509.Certificate, cachePath *string) ([]byte, error) {
 	if len(issuedCert.OCSPServer) == 0 {
 		return nil, errors.New("证书未指定 OCSP 服务器")
 	}
@@ -178,6 +204,9 @@ func fetchResponse(issuedCert, issuerCert *x509.Certificate) ([]byte, error) {
 	ocspResBytes, err := io.ReadAll(req.Body)
 	if err != nil {
 		return nil, errors.New(err)
+	}
+	if cachePath != nil {
+		return writeCache(*cachePath, ocspResBytes, issuedCert, issuerCert)
 	}
 	return validateResponse(ocspResBytes, issuedCert, issuerCert)
 }

@@ -40,26 +40,33 @@ func SnapshotCache(path string, now time.Time) CacheSnapshot {
 	if err != nil {
 		return CacheSnapshot{State: CacheUnreadable}
 	}
-	return inspectResponse(data, nil, nil, now)
+	s := parseResponse(data, nil, nil)
+	s.State = s.stateAt(now)
+	return s
 }
 
-func inspectResponse(data []byte, leaf, issuer *x509.Certificate, now time.Time) CacheSnapshot {
-	s := CacheSnapshot{SizeBytes: len(data), State: CacheMalformed}
+func parseResponse(data []byte, leaf, issuer *x509.Certificate) CacheSnapshot {
+	s := CacheSnapshot{SizeBytes: len(data)}
 	resp, err := ocsp.ParseResponseForCert(data, leaf, issuer)
 	if err != nil || len(resp.Signature) == 0 || resp.ThisUpdate.IsZero() ||
 		(!resp.NextUpdate.IsZero() && !resp.NextUpdate.After(resp.ThisUpdate)) {
 		return s
 	}
 	s.ThisUpdate, s.NextUpdate = resp.ThisUpdate, resp.NextUpdate
-	switch {
-	case now.Before(resp.ThisUpdate):
-		s.State = CacheNotYetValid
-	case resp.NextUpdate.IsZero():
-		s.State = CacheNoNextUpdate
-	case !now.Before(resp.NextUpdate):
-		s.State = CacheExpired
-	default:
-		s.State = CacheFresh
-	}
 	return s
+}
+
+func (s CacheSnapshot) stateAt(now time.Time) CacheState {
+	switch {
+	case s.ThisUpdate.IsZero():
+		return CacheMalformed
+	case now.Before(s.ThisUpdate):
+		return CacheNotYetValid
+	case s.NextUpdate.IsZero():
+		return CacheNoNextUpdate
+	case !now.Before(s.NextUpdate):
+		return CacheExpired
+	default:
+		return CacheFresh
+	}
 }
