@@ -301,7 +301,6 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		prefix = nil
 	}
 	userSentID, request, requestAddons, isfb, err := encoding.DecodeRequestHeader(napfb != nil, prefix, reader, h.validator)
-
 	if err != nil {
 		if isfb {
 			if err := connection.SetReadDeadline(time.Time{}); err != nil {

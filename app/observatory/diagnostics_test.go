@@ -8,7 +8,10 @@ import (
 
 func TestProbeDiagnosticSnapshot(t *testing.T) {
 	r := &ObservationResult{Status: []*OutboundStatus{
-		nil, {}, {Alive: true, OutboundTag: "sample"}, {LastTryTime: 1},
+		nil,
+		{},
+		{Alive: true, OutboundTag: "sample"},
+		{LastTryTime: 1},
 		{HealthPing: &HealthPingMeasurementResult{}},
 		{HealthPing: &HealthPingMeasurementResult{All: 2, Fail: 2}},
 		{Alive: true, HealthPing: &HealthPingMeasurementResult{All: 2, Fail: 1}},

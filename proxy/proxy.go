@@ -555,7 +555,7 @@ func XtlsPadding(b *buf.Buffer, command byte, userUUID *[]byte, longPadding bool
 				}
 			}
 		}
-		limit := ^uint32(0) - (^uint32(0)%upper + 1)%upper
+		limit := ^uint32(0) - (^uint32(0)%upper+1)%upper
 		var rnd [4]byte
 		for {
 			if _, err := rand.Read(rnd[:]); err != nil {

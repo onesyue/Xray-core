@@ -33,7 +33,9 @@ func TestValidatorDeleteKeepsReplacement(t *testing.T) {
 func TestValidatorInvalidAddIsAtomic(t *testing.T) {
 	var v MemoryValidator
 	for _, u := range []*protocol.MemoryUser{
-		nil, {Email: "test"}, {Email: "test", Account: (*MemoryAccount)(nil)},
+		nil,
+		{Email: "test"},
+		{Email: "test", Account: (*MemoryAccount)(nil)},
 		{Email: "test", Account: &MemoryAccount{}},
 	} {
 		if v.Add(u) == nil || v.GetCount() != 0 || v.GetByEmail("test") != nil {

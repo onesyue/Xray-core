@@ -22,6 +22,7 @@ func (h *probeHandler) Handle(clog.Message) {
 		h.onHandle()
 	}
 }
+
 func (h *probeHandler) Close() error {
 	h.closes++
 	if h.onClose != nil {

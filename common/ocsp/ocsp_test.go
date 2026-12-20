@@ -67,7 +67,7 @@ func TestGetOCSPStaplingRefresh(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "cache")
 			if tc.data != nil {
-				if err := os.WriteFile(path, tc.data, 0600); err != nil {
+				if err := os.WriteFile(path, tc.data, 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -117,7 +117,7 @@ func TestInvalidOCSPResponsePreservesCache(t *testing.T) {
 			defer server.Close()
 			chain := ca.chain(t, server.URL, tc.serial)
 			path := filepath.Join(t.TempDir(), "cache")
-			if err := os.WriteFile(path, expired, 0600); err != nil {
+			if err := os.WriteFile(path, expired, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			if got, err := GetOCSPForFile(path); err == nil || got != nil {
@@ -140,7 +140,7 @@ func TestConcurrentCacheReplacement(t *testing.T) {
 	b := ca.response(t, now.Add(-time.Minute), now.Add(2*time.Hour))
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cache")
-	if err := os.WriteFile(path, a, 0600); err != nil {
+	if err := os.WriteFile(path, a, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	before, err := os.Stat(path)
@@ -178,7 +178,7 @@ func TestConcurrentCacheReplacement(t *testing.T) {
 	}
 	// A directory cannot be replaced by a file, even when running as root.
 	target := filepath.Join(dir, "directory")
-	if err := os.Mkdir(target, 0700); err != nil {
+	if err := os.Mkdir(target, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeCache(target, a); err == nil {

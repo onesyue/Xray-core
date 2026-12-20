@@ -86,7 +86,7 @@ func TestSnapshotCache(t *testing.T) {
 		{"未指定下次更新时间", ca.response(t, start, time.Time{}), end, CacheNoNextUpdate},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := os.WriteFile(path, tc.data, 0600); err != nil {
+			if err := os.WriteFile(path, tc.data, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			got := SnapshotCache(path, tc.now)

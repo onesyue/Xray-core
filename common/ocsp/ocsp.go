@@ -85,7 +85,7 @@ func GetOCSPStapling(cert [][]byte, path string) ([]byte, error) {
 // while a refresh is in progress, even if the write or rename fails.
 func writeCache(path string, data []byte) error {
 	// Match os.Create for new files and respect tighter existing permissions.
-	mode := os.FileMode(0666)
+	mode := os.FileMode(0o666)
 	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
 		mode = info.Mode().Perm()
 	}

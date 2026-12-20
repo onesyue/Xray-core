@@ -23,6 +23,7 @@ func (f *testFeature) Start() error {
 	}
 	return nil
 }
+
 func (f *testFeature) Close() error {
 	if f.close != nil {
 		f.close()

@@ -31,8 +31,10 @@ func TestSnapshotLevel(t *testing.T) {
 		}
 	}
 
-	p := Session{Timeouts: Timeout{Handshake: -1, ConnectionIdle: time.Minute},
-		Buffer: Buffer{PerConnection: -2}, Stats: Stats{UserUplink: true}}
+	p := Session{
+		Timeouts: Timeout{Handshake: -1, ConnectionIdle: time.Minute},
+		Buffer:   Buffer{PerConnection: -2}, Stats: Stats{UserUplink: true},
+	}
 	m := &levelManager{policy: p}
 	got := SnapshotLevel(m, 42)
 	if got.Level != 42 || got.Session != p.Bounded() || m.policy != p {

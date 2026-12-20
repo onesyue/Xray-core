@@ -286,8 +286,8 @@ func BenchmarkIsCompleteRecord(b *testing.B) {
 
 type benchWarnLogHandler struct{}
 
-func (benchWarnLogHandler) Handle(log.Message)       {}
-func (benchWarnLogHandler) Severity() log.Severity   { return log.Severity_Warning }
+func (benchWarnLogHandler) Handle(log.Message)     {}
+func (benchWarnLogHandler) Severity() log.Severity { return log.Severity_Warning }
 
 func BenchmarkXtlsPadding(b *testing.B) {
 	log.RegisterHandler(benchWarnLogHandler{})

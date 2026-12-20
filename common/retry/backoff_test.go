@@ -59,8 +59,17 @@ func TestBackoffReuse(t *testing.T) {
 func TestRetryDiagnostics(t *testing.T) {
 	want := SnapshotDiagnostics()
 	for _, tc := range []struct{ attempts, bucket int }{
-		{-1, 0}, {0, 0}, {1, 1}, {2, 2}, {3, 2}, {4, 3}, {7, 3},
-		{8, 4}, {15, 4}, {16, 5}, {32, 5},
+		{-1, 0},
+		{0, 0},
+		{1, 1},
+		{2, 2},
+		{3, 2},
+		{4, 3},
+		{7, 3},
+		{8, 4},
+		{15, 4},
+		{16, 5},
+		{32, 5},
 	} {
 		s := Timed(tc.attempts, 0)
 		calls := 0

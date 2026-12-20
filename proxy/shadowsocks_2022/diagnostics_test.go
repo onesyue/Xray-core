@@ -287,6 +287,7 @@ func (l *failureLink) ReadMultiBuffer() (buf.MultiBuffer, error) { return l.mb, 
 func (l *failureLink) ReadMultiBufferTimeout(time.Duration) (buf.MultiBuffer, error) {
 	return l.ReadMultiBuffer()
 }
+
 func (l *failureLink) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	buf.ReleaseMulti(mb)
 	return io.ErrClosedPipe
