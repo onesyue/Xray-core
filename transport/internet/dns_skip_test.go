@@ -32,3 +32,46 @@ func TestSkipDNSServers(t *testing.T) {
 		t.Errorf("跳过命中次数为 %d，预期 %d", got.DNSSkipHits, wantStats.DNSSkipHits)
 	}
 }
+
+func TestSkipDNSServerBoundaries(t *testing.T) {
+	t.Cleanup(func() { internet.SkipDNSServers(nil) })
+	servers := []netip.Addr{{}, netip.MustParseAddr("192.0.2.53"), netip.MustParseAddr("fe80::1%en0")}
+	internet.SkipDNSServers(servers)
+	servers[1] = netip.MustParseAddr("192.0.2.54")
+
+	for _, tc := range []struct {
+		name, address string
+		want          bool
+	}{
+		{"minimum port", "192.0.2.53:1", true},
+		{"maximum port and mapped IPv4", "[::ffff:192.0.2.53]:65535", true},
+		{"zero port", "192.0.2.53:0", false},
+		{"overflow port", "192.0.2.53:65536", false},
+		{"missing port", "192.0.2.53", false},
+		{"malformed IPv6", "fe80::1%en0:53", false},
+		{"matching zone", "[fe80::1%en0]:53", true},
+		{"different zone", "[fe80::1%en1]:53", false},
+		{"mutated input", "192.0.2.54:53", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantHits := internet.GetDialerStats().DNSSkipHits
+			if tc.want {
+				wantHits++
+			}
+			if got := internet.IsSkippedDNSServer(tc.address); got != tc.want {
+				t.Errorf("skipped = %v, want %v", got, tc.want)
+			}
+			if got := internet.GetDialerStats().DNSSkipHits; got != wantHits {
+				t.Errorf("hits = %d, want %d", got, wantHits)
+			}
+		})
+	}
+	internet.SkipDNSServers(servers)
+	if internet.IsSkippedDNSServer("192.0.2.53:53") || !internet.IsSkippedDNSServer("192.0.2.54:53") {
+		t.Error("replacement did not take effect")
+	}
+	internet.SkipDNSServers([]netip.Addr{{}})
+	if internet.IsSkippedDNSServer("192.0.2.54:53") {
+		t.Error("invalid list did not clear previous entries")
+	}
+}

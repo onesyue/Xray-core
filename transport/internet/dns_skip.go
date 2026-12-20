@@ -13,9 +13,15 @@ var skippedDNSServers atomic.Pointer[[]netip.Addr]
 // servers of a TUN are only meant for what goes through it: queried by Xray
 // itself they lead back into it, or nowhere.
 func SkipDNSServers(servers []netip.Addr) {
-	skipped := make([]netip.Addr, len(servers))
-	for i, server := range servers {
-		skipped[i] = server.Unmap()
+	skipped := make([]netip.Addr, 0, len(servers))
+	for _, server := range servers {
+		if server.IsValid() {
+			skipped = append(skipped, server.Unmap())
+		}
+	}
+	if len(skipped) == 0 {
+		skippedDNSServers.Store(nil)
+		return
 	}
 	skippedDNSServers.Store(&skipped)
 }
@@ -28,7 +34,7 @@ func IsSkippedDNSServer(address string) bool {
 		return false
 	}
 	server, err := netip.ParseAddrPort(address)
-	if err != nil || !slices.Contains(*skipped, server.Addr().Unmap()) {
+	if err != nil || server.Port() == 0 || !slices.Contains(*skipped, server.Addr().Unmap()) {
 		return false
 	}
 	dialerCounters.dnsSkipHits.Add(1)

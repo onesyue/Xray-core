@@ -230,7 +230,7 @@ func checkAddressPortStrategy(ctx context.Context, dest net.Destination, sockopt
 		if len(parts) != 3 {
 			return nil, errors.New("invalid address format", dest.Address.String())
 		}
-		_, srvRecords, err := net.DefaultResolver.LookupSRV(context.Background(), parts[0][1:], parts[1][1:], parts[2])
+		_, srvRecords, err := net.DefaultResolver.LookupSRV(ctx, parts[0][1:], parts[1][1:], parts[2])
 		if err != nil {
 			return nil, errors.New("failed to lookup SRV record").Base(err)
 		}
@@ -285,6 +285,28 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 	return conn, err
 }
 
+// A SystemDialer adapter may ignore cancellation or return a connection
+// alongside an error. Only hand off a live, successful result.
+func dialSystemOnce(ctx context.Context, dialer SystemDialer, src net.Address, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	conn, err := dialer.Dial(ctx, src, dest, sockopt)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		if conn != nil {
+			conn.Close()
+		}
+		return nil, err
+	}
+	if conn == nil {
+		return nil, errors.New("系统拨号器未返回连接")
+	}
+	return conn, nil
+}
+
 func dialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
 	var src net.Address
 	outbounds := session.OutboundsFromContext(ctx)
@@ -302,12 +324,18 @@ func dialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 		}
 	}
 	if sockopt == nil {
-		return effectiveSystemDialer.Dial(ctx, src, dest, sockopt)
+		return dialSystemOnce(ctx, effectiveSystemDialer, src, dest, sockopt)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if newDest, err := checkAddressPortStrategy(ctx, dest, sockopt); err == nil && newDest != nil {
 		errors.LogInfo(ctx, "replace destination with "+newDest.String())
 		dest = *newDest
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	if sockopt.DomainStrategy.HasStrategy() && dest.Address.Family().IsDomain() {
@@ -316,6 +344,9 @@ func dialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 			finalStrategy = finalStrategy.GetDynamicStrategy(origTargetAddr.Family())
 		}
 		ips, err := LookupForIP(dest.Address.Domain(), finalStrategy, src)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if err != nil {
 			errors.LogErrorInner(ctx, err, "failed to resolve ip")
 			if sockopt.DomainStrategy.ForceIP() {
@@ -340,7 +371,7 @@ func dialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 		return redirect(ctx, dest, sockopt.DialerProxy, h), nil
 	}
 
-	return effectiveSystemDialer.Dial(ctx, src, dest, sockopt)
+	return dialSystemOnce(ctx, effectiveSystemDialer, src, dest, sockopt)
 }
 
 func InitSystemDialer(dc dns.Client, om outbound.Manager) {
