@@ -163,6 +163,11 @@ func (c *CacheController) collectExpiredKeys() ([]string, error) {
 		return nil, nil
 	}
 	if len(c.ips) == 0 {
+		// Stop while writers are still excluded. Otherwise a new entry can
+		// call Start on the dying task and lose its next cleanup.
+		if c.cacheCleanup != nil {
+			_ = c.cacheCleanup.Close()
+		}
 		return nil, errors.New("nothing to do. stopping...")
 	}
 

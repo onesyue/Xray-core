@@ -17,13 +17,13 @@ const testDomain = "cache.test."
 
 type stubResolver struct {
 	cache *CacheController
-	send  func(context.Context, chan<- dnsResponse) error
+	send  func(context.Context, chan<- dnsResponse, dns.IPOption) error
 }
 
 func (s stubResolver) getCacheController() *CacheController { return s.cache }
 
-func (s stubResolver) sendQuery(ctx context.Context, responses chan<- dnsResponse, _ string, _ dns.IPOption) error {
-	return s.send(ctx, responses)
+func (s stubResolver) sendQuery(ctx context.Context, responses chan<- dnsResponse, _ string, opt dns.IPOption) error {
+	return s.send(ctx, responses, opt)
 }
 
 func testCache(t *testing.T, stale bool, window uint32) *CacheController {
@@ -199,7 +199,7 @@ func TestCacheQueryIsolation(t *testing.T) {
 	rec := testAnswer(time.Now().Add(time.Hour))
 	c.ips[testDomain] = &record{A: rec}
 	failure := errors.New("transport")
-	s := stubResolver{c, func(context.Context, chan<- dnsResponse) error { return failure }}
+	s := stubResolver{c, func(context.Context, chan<- dnsResponse, dns.IPOption) error { return failure }}
 	v4 := dns.IPOption{IPv4Enable: true}
 	ips, _, err := queryIP(t.Context(), s, testDomain, v4)
 	if err != nil || len(ips) != 1 {
@@ -220,8 +220,20 @@ func TestCacheQueryIsolation(t *testing.T) {
 	}
 }
 
+// Answer only the questions dispatched to this transport. A and AAAA may
+// belong to different flights when a concurrent caller needs only one.
+func replyResolver(c *CacheController, replies ...dnsResponse) stubResolver {
+	return stubResolver{c, func(_ context.Context, out chan<- dnsResponse, opt dns.IPOption) error {
+		for _, reply := range replies {
+			if (opt.IPv4Enable && reply.qtype == dnsmessage.TypeA) || (opt.IPv6Enable && reply.qtype == dnsmessage.TypeAAAA) {
+				out <- reply
+			}
+		}
+		return nil
+	}}
+}
+
 func TestFetchFamilyErrors(t *testing.T) {
-	c := testCache(t, false, 0)
 	failure := errors.New("transport")
 	dual := dns.IPOption{IPv4Enable: true, IPv6Enable: true}
 	for _, tc := range []struct {
@@ -231,16 +243,14 @@ func TestFetchFamilyErrors(t *testing.T) {
 	}{
 		{"AAAA fails first", dnsResponse{dnsmessage.TypeAAAA, nil, failure}, dnsResponse{dnsmessage.TypeA, testAnswer(time.Now().Add(time.Hour)), nil}, nil},
 		{"A fails last", dnsResponse{dnsmessage.TypeAAAA, testAnswer(time.Now().Add(time.Hour)), nil}, dnsResponse{dnsmessage.TypeA, nil, failure}, nil},
+		{"missing record", dnsResponse{qtype: dnsmessage.TypeAAAA}, dnsResponse{dnsmessage.TypeA, testAnswer(time.Now().Add(time.Hour)), nil}, nil},
+		{"both missing", dnsResponse{qtype: dnsmessage.TypeA}, dnsResponse{qtype: dnsmessage.TypeAAAA}, dns.ErrEmptyResponse},
 		{"both fail", dnsResponse{dnsmessage.TypeAAAA, nil, failure}, dnsResponse{dnsmessage.TypeA, nil, failure}, failure},
 		{"failure and NODATA", dnsResponse{dnsmessage.TypeAAAA, &IPRecord{}, nil}, dnsResponse{dnsmessage.TypeA, &IPRecord{RCode: dnsmessage.RCodeServerFailure}, nil}, dns.RCodeError(dnsmessage.RCodeServerFailure)},
 		{"two NODATA", dnsResponse{dnsmessage.TypeAAAA, &IPRecord{}, nil}, dnsResponse{dnsmessage.TypeA, &IPRecord{}, nil}, dns.ErrEmptyResponse},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := stubResolver{c, func(_ context.Context, out chan<- dnsResponse) error {
-				out <- tc.first
-				out <- tc.second
-				return nil
-			}}
+			s := replyResolver(testCache(t, false, 0), tc.first, tc.second)
 			ips, _, err := queryIP(t.Context(), s, testDomain, dual)
 			if !errors.Is(err, tc.want) || (len(ips) > 0) != (tc.want == nil) {
 				t.Fatal("incorrect dual-stack result")
@@ -267,7 +277,7 @@ func TestFetchCanceled(t *testing.T) {
 		t.Run(who, func(t *testing.T) {
 			c := testCache(t, false, 0)
 			calls := make(chan chan<- dnsResponse, 2)
-			s := stubResolver{c, func(_ context.Context, out chan<- dnsResponse) error {
+			s := stubResolver{c, func(_ context.Context, out chan<- dnsResponse, _ dns.IPOption) error {
 				calls <- out
 				return nil
 			}}
@@ -404,7 +414,7 @@ func TestCacheStats(t *testing.T) {
 	initial := c.Stats()
 	negative := &IPRecord{RCode: dnsmessage.RCodeNameError, Expire: time.Now().Add(time.Hour)}
 	c.ips[testDomain] = &record{A: negative}
-	s := stubResolver{c, func(_ context.Context, out chan<- dnsResponse) error {
+	s := stubResolver{c, func(_ context.Context, out chan<- dnsResponse, _ dns.IPOption) error {
 		out <- dnsResponse{dnsmessage.TypeA, &IPRecord{RCode: dnsmessage.RCodeServerFailure}, nil}
 		return nil
 	}}
@@ -416,7 +426,7 @@ func TestCacheStats(t *testing.T) {
 		t.Fatal("served stale negative")
 	}
 	refresh := make(chan context.Context, 1)
-	s.send = func(ctx context.Context, out chan<- dnsResponse) error {
+	s.send = func(ctx context.Context, out chan<- dnsResponse, _ dns.IPOption) error {
 		refresh <- ctx
 		out <- dnsResponse{dnsmessage.TypeA, nil, errors.New("transport")}
 		return nil
@@ -438,11 +448,10 @@ func TestCacheStatsBypass(t *testing.T) {
 	c := NewCacheController("test", true, false, 0)
 	d := new(Diagnostics)
 	c.SetDiagnostics(d)
-	s := stubResolver{c, func(_ context.Context, out chan<- dnsResponse) error {
-		out <- dnsResponse{dnsmessage.TypeA, &IPRecord{RCode: dnsmessage.RCodeNameError}, nil}
-		out <- dnsResponse{dnsmessage.TypeAAAA, &IPRecord{}, nil}
-		return nil
-	}}
+	s := replyResolver(c,
+		dnsResponse{dnsmessage.TypeA, &IPRecord{RCode: dnsmessage.RCodeNameError}, nil},
+		dnsResponse{dnsmessage.TypeAAAA, &IPRecord{}, nil},
+	)
 	_, _, _ = queryIP(t.Context(), s, testDomain, dns.IPOption{IPv4Enable: true, IPv6Enable: true})
 	if c.Stats() != (CacheStats{}) || d.Snapshot() != (DiagnosticSnapshot{}) {
 		t.Fatal("bypass or negative answer counted as a miss or failure")

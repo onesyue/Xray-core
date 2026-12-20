@@ -252,8 +252,12 @@ func parseResponse(payload []byte, req *dnsRequest) (*IPRecord, error) {
 		if err != nil {
 			return nil, err
 		}
-		ttl = min(ttl, recordTTL(ah.TTL))
 		if ah.Type != q.Type || ah.Class != q.Class || h.RCode != dnsmessage.RCodeSuccess {
+			// Aliases bound both positive and negative lifetimes. Ignored
+			// families and classes must not shorten the queried record's TTL.
+			if ah.Class == q.Class && ah.Type == dnsmessage.TypeCNAME {
+				ttl = min(ttl, recordTTL(ah.TTL))
+			}
 			if err := parser.SkipAnswer(); err != nil {
 				return nil, err
 			}
@@ -279,8 +283,11 @@ func parseResponse(payload []byte, req *dnsRequest) (*IPRecord, error) {
 			}
 			if ip := net.IPAddress(ans.AAAA[:]).IP(); len(ip) == net.IPv6len {
 				rec.IP = append(rec.IP, ip)
+			} else {
+				continue
 			}
 		}
+		ttl = min(ttl, recordTTL(ah.TTL))
 	}
 
 	if len(rec.IP) == 0 {

@@ -138,9 +138,6 @@ func (s *ClassicNameServer) HandleResponse(ctx context.Context, packet *udp_prot
 		s.dispatch(&retry)
 		return
 	}
-	if err == nil {
-		s.cacheController.updateRecord(&req.dnsRequest, rec)
-	}
 	req.responses <- dnsResponse{req.reqType, rec, err}
 }
 

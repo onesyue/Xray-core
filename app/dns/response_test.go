@@ -131,3 +131,40 @@ func TestResponseIntegrity(t *testing.T) {
 		t.Fatal("partial answer accepted")
 	}
 }
+
+func TestResponseTTLFiltering(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		req := testRequest(t)
+		m := testReply(req)
+		a := m.Answers[0]
+		h := a.Header
+		h.TTL = 0
+		otherFamily := dnsmessage.Resource{Header: h, Body: &dnsmessage.AAAAResource{}}
+		otherClass := dnsmessage.Resource{Header: h, Body: a.Body}
+		otherClass.Header.Class++
+		h.TTL = 5
+		alias := dnsmessage.Resource{Header: h, Body: &dnsmessage.CNAMEResource{CNAME: dnsmessage.MustNewName("target.test.")}}
+		target := a
+		target.Header.Name = dnsmessage.MustNewName("target.test.")
+		m.Authorities = []dnsmessage.Resource{{Header: a.Header, Body: &dnsmessage.SOAResource{NS: h.Name, MBox: h.Name, MinTTL: 10}}}
+		for _, tc := range []struct {
+			name    string
+			answers []dnsmessage.Resource
+			wantTTL int64
+			wantErr error
+		}{
+			{"A", []dnsmessage.Resource{a, otherFamily, otherClass}, 60, nil},
+			{"NODATA", []dnsmessage.Resource{otherFamily, otherClass}, 10, dns.ErrEmptyResponse},
+			{"alias", []dnsmessage.Resource{alias, target, otherFamily}, 5, nil},
+		} {
+			m.Answers = tc.answers
+			rec, err := parseResponse(packReply(t, m), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ttl, err := rec.getIPs(); ttl != tc.wantTTL || !errors.Is(err, tc.wantErr) {
+				t.Errorf("%s: got TTL %d, error %v; want %d, %v", tc.name, ttl, err, tc.wantTTL, tc.wantErr)
+			}
+		}
+	})
+}
