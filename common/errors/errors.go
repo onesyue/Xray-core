@@ -3,6 +3,7 @@ package errors // import "github.com/xtls/xray-core/common/errors"
 
 import (
 	"context"
+	"reflect"
 	"runtime"
 	"strings"
 
@@ -28,6 +29,9 @@ type Error struct {
 
 // Error implements error.Error().
 func (err *Error) Error() string {
+	if err == nil {
+		return ""
+	}
 	builder := strings.Builder{}
 	for _, prefix := range err.prefix {
 		builder.WriteByte('[')
@@ -53,13 +57,16 @@ func (err *Error) Error() string {
 
 // Unwrap implements hasInnerError.Unwrap()
 func (err *Error) Unwrap() error {
-	if err.inner == nil {
+	if err == nil {
 		return nil
 	}
 	return err.inner
 }
 
 func (err *Error) Base(e error) *Error {
+	if err == nil {
+		return nil
+	}
 	err.inner = e
 	return err
 }
@@ -154,22 +161,41 @@ func doLog(ctx context.Context, inner error, severity log.Severity, msg ...inter
 	})
 }
 
-// Cause returns the root cause of this error.
+func nilError(err error) bool {
+	v := reflect.ValueOf(err)
+	return err == nil || v.Kind() == reflect.Pointer && v.IsNil()
+}
+
+// Cause follows single-error wrappers and stops at a repeated wrapper in a cycle.
+// For wrappers that cannot be tracked by equality, limit traversal to 1024 of
+// those wrappers. Ordinary comparable chains have no depth limit.
 func Cause(err error) error {
-	if err == nil {
+	if nilError(err) {
 		return nil
 	}
-L:
+	seen := make(map[error]struct{})
+	untracked := 0
 	for {
-		switch inner := err.(type) {
-		case hasInnerError:
-			if inner.Unwrap() == nil {
-				break L
-			}
-			err = inner.Unwrap()
-		default:
-			break L
+		wrapper, ok := err.(hasInnerError)
+		if !ok {
+			return err
 		}
+		// Even comparable values containing NaN cannot be found again in a map.
+		if reflect.ValueOf(err).Comparable() && err == err {
+			if _, repeated := seen[err]; repeated {
+				return err
+			}
+			seen[err] = struct{}{}
+		} else {
+			if untracked == 1024 {
+				return err
+			}
+			untracked++
+		}
+		next := wrapper.Unwrap()
+		if nilError(next) {
+			return err
+		}
+		err = next
 	}
-	return err
 }
