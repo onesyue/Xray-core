@@ -253,6 +253,9 @@ func (s *DNS) MayUseSystemResolver() bool {
 
 // LookupIP implements dns.Client.
 func (s *DNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+	if err := s.ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	// Normalize the FQDN form query
 	domain = strings.TrimSuffix(domain, ".")
 	if domain == "" {
@@ -383,35 +386,57 @@ func mergeQueryErrors(domain string, errs []error) error {
 		return dns.ErrEmptyResponse
 	}
 
-	var noRNF error
+	// Prefer actual DNS answers over failed transports. Keep conflicting
+	// answers distinct, and preserve the cause if no server responded.
+	var answer, failure error
+	var mixedFailures bool
 	for _, err := range errs {
-		if go_errors.Is(err, errRecordNotFound) {
-			continue // server no response, ignore
-		} else if noRNF == nil {
-			noRNF = err
-		} else if !go_errors.Is(err, noRNF) {
-			return errors.New("returning nil for domain ", domain).Base(errors.Combine(errs...))
+		switch {
+		case go_errors.Is(err, errRecordNotFound):
+			continue
+		case go_errors.Is(err, dns.ErrEmptyResponse), dns.RCodeFromError(err) != 0:
+			if answer == nil {
+				answer = err
+			} else if !go_errors.Is(err, answer) {
+				return errors.New("returning nil for domain ", domain).Base(errors.Combine(errs...))
+			}
+		case failure == nil:
+			failure = err
+		case !go_errors.Is(err, failure):
+			mixedFailures = true
 		}
 	}
-	if go_errors.Is(noRNF, dns.ErrEmptyResponse) {
+	if go_errors.Is(answer, dns.ErrEmptyResponse) {
 		return dns.ErrEmptyResponse
 	}
-	if noRNF == nil {
-		noRNF = errRecordNotFound
+	if answer == nil {
+		switch {
+		case mixedFailures:
+			answer = errors.Combine(errs...)
+		case failure != nil:
+			answer = failure
+		default:
+			answer = errRecordNotFound
+		}
 	}
-	return errors.New("returning nil for domain ", domain).Base(noRNF)
+	return errors.New("returning nil for domain ", domain).Base(answer)
 }
 
 func (s *DNS) serialQuery(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
 	var errs []error
 	for _, client := range s.sortClients(domain) {
+		if err := s.ctx.Err(); err != nil {
+			return nil, 0, err
+		}
 		if !option.FakeEnable && strings.EqualFold(client.Name(), "FakeDNS") {
 			errors.LogDebug(s.ctx, "skip DNS resolution for domain ", domain, " at server ", client.Name())
 			continue
 		}
 
 		ips, ttl, err := client.QueryIP(s.ctx, domain, option)
-
+		if err := s.ctx.Err(); err != nil {
+			return nil, 0, err
+		}
 		if len(ips) > 0 {
 			return ips, ttl, nil
 		}
@@ -426,13 +451,22 @@ func (s *DNS) serialQuery(domain string, option dns.IPOption) ([]net.IP, uint32,
 }
 
 func (s *DNS) parallelQuery(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
-	var errs []error
+	if err := s.ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	defer cancel()
 	clients := s.sortClients(domain)
 
-	resultsChan := asyncQueryAll(domain, option, clients, s.ctx)
+	resultsChan := asyncQueryAll(domain, option, clients, ctx)
+	return collectResults(ctx, domain, clients, resultsChan)
+}
 
-	groups, groupOf := makeGroups( /*s.ctx,*/ clients)
-	results := make([]*queryResult, len(clients))
+func collectResults(ctx context.Context, domain string, clients []*Client, resultsChan <-chan queryResult) ([]net.IP, uint32, error) {
+	var errs []error
+	groups, groupOf := makeGroups(clients)
+	failures := make([]error, len(clients))
+	winners := make([]*queryResult, len(groups))
 	pending := make([]int, len(groups))
 	for gi, g := range groups {
 		pending[gi] = g.end - g.start + 1
@@ -440,21 +474,29 @@ func (s *DNS) parallelQuery(domain string, option dns.IPOption) ([]net.IP, uint3
 
 	nextGroup := 0
 	for range clients {
-		result := <-resultsChan
-		results[result.index] = &result
+		var result queryResult
+		select {
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		case result = <-resultsChan:
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+		}
 
 		gi := groupOf[result.index]
 		pending[gi]--
+		// Remember the first success even while a higher-priority group is pending.
+		if result.err == nil && len(result.ips) > 0 && winners[gi] == nil {
+			winners[gi] = &result
+		}
+		failures[result.index] = result.err
 
 		for nextGroup < len(groups) {
 			g := groups[nextGroup]
 
-			// group race, minimum rtt -> return
-			for j := g.start; j <= g.end; j++ {
-				r := results[j]
-				if r != nil && r.err == nil && len(r.ips) > 0 {
-					return r.ips, r.ttl, nil
-				}
+			if r := winners[nextGroup]; r != nil {
+				return r.ips, r.ttl, nil
 			}
 
 			// current group is incomplete and no one success -> continue pending
@@ -464,12 +506,11 @@ func (s *DNS) parallelQuery(domain string, option dns.IPOption) ([]net.IP, uint3
 
 			// all failed -> log and continue next group
 			for j := g.start; j <= g.end; j++ {
-				r := results[j]
-				e := r.err
+				e := failures[j]
 				if e == nil {
-					e = dns.ErrEmptyResponse
+					continue // skipped FakeDNS client
 				}
-				errors.LogInfoInner(s.ctx, e, "failed to lookup ip for domain ", domain, " at server ", clients[j].Name(), " in parallel query mode")
+				errors.LogInfoInner(ctx, e, "failed to lookup ip for domain ", domain, " at server ", clients[j].Name(), " in parallel query mode")
 				errs = append(errs, e)
 			}
 			nextGroup++
@@ -487,30 +528,22 @@ type queryResult struct {
 }
 
 func asyncQueryAll(domain string, option dns.IPOption, clients []*Client, ctx context.Context) chan queryResult {
-	if len(clients) == 0 {
-		ch := make(chan queryResult)
-		close(ch)
-		return ch
-	}
-
+	// Each worker can finish its single send even if the caller already returned.
 	ch := make(chan queryResult, len(clients))
 	for i, client := range clients {
+		if ctx.Err() != nil {
+			break
+		}
 		if !option.FakeEnable && strings.EqualFold(client.Name(), "FakeDNS") {
 			errors.LogDebug(ctx, "skip DNS resolution for domain ", domain, " at server ", client.Name())
-			ch <- queryResult{err: dns.ErrEmptyResponse, index: i}
+			ch <- queryResult{index: i}
 			continue
 		}
 
-		go func(i int, c *Client) {
-			qctx := ctx
-			if !c.server.IsDisableCache() {
-				nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.timeoutMs*2)
-				qctx = nctx
-				defer cancel()
-			}
-			ips, ttl, err := c.QueryIP(qctx, domain, option)
+		go func() {
+			ips, ttl, err := client.QueryIP(ctx, domain, option)
 			ch <- queryResult{ips: ips, ttl: ttl, err: err, index: i}
-		}(i, client)
+		}()
 	}
 	return ch
 }

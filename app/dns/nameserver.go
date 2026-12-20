@@ -16,6 +16,8 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 )
 
+const defaultQueryTimeout = 4 * time.Second
+
 // Server is the interface for Name Server.
 type Server interface {
 	// Name of the Client.
@@ -136,9 +138,9 @@ func NewClient(
 			}
 		}
 
-		timeoutMs := 4000 * time.Millisecond
+		timeout := defaultQueryTimeout
 		if ns.TimeoutMs > 0 {
-			timeoutMs = time.Duration(ns.TimeoutMs) * time.Millisecond
+			timeout = time.Duration(ns.TimeoutMs) * time.Millisecond
 		}
 
 		checkSystem := ns.QueryStrategy == QueryStrategy_USE_SYS
@@ -150,7 +152,7 @@ func NewClient(
 		client.actPrior = ns.ActPrior
 		client.actUnprior = ns.ActUnprior
 		client.tag = tag
-		client.timeoutMs = timeoutMs
+		client.timeoutMs = timeout
 		client.finalQuery = ns.FinalQuery
 		client.ipOption = &ipOption
 		client.checkSystem = checkSystem
@@ -167,6 +169,9 @@ func (c *Client) Name() string {
 
 // QueryIP sends DNS query to the name server with the client's IP.
 func (c *Client) QueryIP(ctx context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	if c.checkSystem {
 		supportIPv4, supportIPv6 := utils.CheckRoutes()
 		option.IPv4Enable = option.IPv4Enable && supportIPv4
@@ -181,10 +186,12 @@ func (c *Client) QueryIP(ctx context.Context, domain string, option dns.IPOption
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, c.timeoutMs)
+	defer cancel()
 	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: c.tag})
 	ips, ttl, err := c.server.QueryIP(ctx, domain, option)
-	cancel()
-
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	if err != nil {
 		return nil, 0, err
 	}

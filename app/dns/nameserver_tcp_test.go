@@ -7,19 +7,42 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/miekg/dns"
 	. "github.com/xtls/xray-core/app/dns"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
 	dns_feature "github.com/xtls/xray-core/features/dns"
 )
 
+func newTestTCPLocalNameServer(t *testing.T) *TCPNameServer {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &dns.Server{Listener: listener, Handler: &staticHandler{}}
+	done := make(chan error, 1)
+	go func() { done <- server.ActivateAndServe() }()
+	t.Cleanup(func() {
+		if err := server.Shutdown(); err != nil {
+			t.Error(err)
+		}
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	addr := &url.URL{Scheme: "tcp+local", Host: listener.Addr().String()}
+	s, err := NewTCPLocalNameServer(addr, false, false, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
 func TestTCPLocalNameServer(t *testing.T) {
-	url, err := url.Parse("tcp+local://8.8.8.8")
-	common.Must(err)
-	s, err := NewTCPLocalNameServer(url, false, false, 0, net.IP(nil))
-	common.Must(err)
+	s := newTestTCPLocalNameServer(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
-	ips, _, err := s.QueryIP(ctx, "google.com", dns_feature.IPOption{
+	ips, _, err := s.QueryIP(ctx, "ipv6.google.com", dns_feature.IPOption{
 		IPv4Enable: true,
 		IPv6Enable: true,
 	})
@@ -31,12 +54,9 @@ func TestTCPLocalNameServer(t *testing.T) {
 }
 
 func TestTCPLocalNameServerWithCache(t *testing.T) {
-	url, err := url.Parse("tcp+local://8.8.8.8")
-	common.Must(err)
-	s, err := NewTCPLocalNameServer(url, false, false, 0, net.IP(nil))
-	common.Must(err)
+	s := newTestTCPLocalNameServer(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
-	ips, _, err := s.QueryIP(ctx, "google.com", dns_feature.IPOption{
+	ips, _, err := s.QueryIP(ctx, "ipv6.google.com", dns_feature.IPOption{
 		IPv4Enable: true,
 		IPv6Enable: true,
 	})
@@ -47,7 +67,7 @@ func TestTCPLocalNameServerWithCache(t *testing.T) {
 	}
 
 	ctx2, cancel := context.WithTimeout(context.Background(), time.Second*5)
-	ips2, _, err := s.QueryIP(ctx2, "google.com", dns_feature.IPOption{
+	ips2, _, err := s.QueryIP(ctx2, "ipv6.google.com", dns_feature.IPOption{
 		IPv4Enable: true,
 		IPv6Enable: true,
 	})
@@ -59,12 +79,9 @@ func TestTCPLocalNameServerWithCache(t *testing.T) {
 }
 
 func TestTCPLocalNameServerWithIPv4Override(t *testing.T) {
-	url, err := url.Parse("tcp+local://8.8.8.8")
-	common.Must(err)
-	s, err := NewTCPLocalNameServer(url, false, false, 0, net.IP(nil))
-	common.Must(err)
+	s := newTestTCPLocalNameServer(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
-	ips, _, err := s.QueryIP(ctx, "google.com", dns_feature.IPOption{
+	ips, _, err := s.QueryIP(ctx, "ipv6.google.com", dns_feature.IPOption{
 		IPv4Enable: true,
 		IPv6Enable: false,
 	})
@@ -83,12 +100,9 @@ func TestTCPLocalNameServerWithIPv4Override(t *testing.T) {
 }
 
 func TestTCPLocalNameServerWithIPv6Override(t *testing.T) {
-	url, err := url.Parse("tcp+local://8.8.8.8")
-	common.Must(err)
-	s, err := NewTCPLocalNameServer(url, false, false, 0, net.IP(nil))
-	common.Must(err)
+	s := newTestTCPLocalNameServer(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
-	ips, _, err := s.QueryIP(ctx, "google.com", dns_feature.IPOption{
+	ips, _, err := s.QueryIP(ctx, "ipv6.google.com", dns_feature.IPOption{
 		IPv4Enable: false,
 		IPv6Enable: true,
 	})
