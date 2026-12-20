@@ -17,7 +17,6 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
-	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
@@ -34,12 +33,9 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	v := core.MustFromContext(ctx)
-	p := v.GetFeature(policy.ManagerType()).(policy.Manager)
-
-	streamSettings := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
-	if _, ok := streamSettings.ProtocolSettings.(*hysteria.Config); !ok {
-		return nil, errors.New("not hysteria transport")
+	p, err := policyFromContext(ctx)
+	if err != nil {
+		return nil, err
 	}
 	server, err := protocol.NewServerSpecFromPB(config.Server)
 	if err != nil {
@@ -64,7 +60,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	if ob == nil || !validTarget(ob.Target) || len(ob.Target.NetAddr()) > MaxAddressLength {
 		return errors.New("target not specified")
 	}
-	if c.server == nil || !validTarget(c.server.Destination) || dialer == nil || link == nil || link.Reader == nil || link.Writer == nil {
+	if c == nil || c.server == nil || !validTarget(c.server.Destination) || c.policyManager == nil || dialer == nil || link == nil || link.Reader == nil || link.Writer == nil {
 		return errors.New("invalid hysteria outbound")
 	}
 	ob.Name = "hysteria"
@@ -74,6 +70,9 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 
 	conn, err := dialer.Dial(hysteria.ContextWithDatagram(ctx, target.Network == net.Network_UDP), c.server.Destination)
 	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
 		return errors.New("failed to find an available destination").Base(err)
 	}
 	if conn == nil {
@@ -103,6 +102,21 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 
 	if newCtx != nil {
 		ctx = newCtx
+	}
+
+	run := func(request, response func() error) error {
+		closeWriter := sync.OnceValue(task.Close(link.Writer))
+		if err := task.Run(ctx, request, task.OnSuccess(response, closeWriter)); err != nil {
+			_ = common.Interrupt(link.Reader)
+			// Unblock a full downlink while preserving data queued before cancellation.
+			if _, ok := link.Writer.(common.Closable); ok {
+				_ = closeWriter()
+			} else {
+				_ = common.Interrupt(link.Writer)
+			}
+			return errors.New("connection ends").Base(err)
+		}
+		return nil
 	}
 
 	if target.Network == net.Network_TCP {
@@ -136,13 +150,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 			return buf.Copy(buf.NewReader(conn), link.Writer, buf.UpdateActivity(timer))
 		}
 
-		responseDoneAndCloseWriter := task.OnSuccess(responseDone, task.Close(link.Writer))
-		if err := task.Run(ctx, requestDone, responseDoneAndCloseWriter); err != nil {
-			_ = common.Interrupt(link.Reader)
-			return errors.New("connection ends").Base(err)
-		}
-
-		return nil
+		return run(requestDone, responseDone)
 	}
 
 	if target.Network == net.Network_UDP {
@@ -182,13 +190,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 			return nil
 		}
 
-		responseDoneAndCloseWriter := task.OnSuccess(responseDone, task.Close(link.Writer))
-		if err := task.Run(ctx, requestDone, responseDoneAndCloseWriter); err != nil {
-			_ = common.Interrupt(link.Reader)
-			return errors.New("connection ends").Base(err)
-		}
-
-		return nil
+		return run(requestDone, responseDone)
 	}
 
 	return nil

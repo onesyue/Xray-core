@@ -3,14 +3,22 @@ package hysteria
 import (
 	"context"
 	"io"
+	stdnet "net"
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/policy"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/stat"
+	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func TestClientRejectsInvalidTarget(t *testing.T) {
@@ -27,6 +35,110 @@ func TestClientRejectsInvalidTarget(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	require.ErrorIs(t, c.Process(ctx, nil, nil), context.Canceled)
+}
+
+type clientDialer struct {
+	internet.Dialer
+	conn   stat.Connection
+	err    error
+	cancel context.CancelFunc
+}
+
+func (d clientDialer) Dial(context.Context, net.Destination) (stat.Connection, error) {
+	if d.cancel != nil {
+		d.cancel()
+	}
+	return d.conn, d.err
+}
+
+func testClient(t *testing.T) (*Client, context.Context, *transport.Link, *pipe.Reader) {
+	dst := net.TCPDestination(net.LocalHostIP, 443)
+	c := &Client{server: protocol.NewServerSpec(dst, nil), policyManager: policy.DefaultManager{}}
+	ctx := session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dst}})
+	reader, _ := pipe.New()
+	downlink, writer := pipe.New(pipe.WithSizeLimit(0))
+	return c, ctx, &transport.Link{Reader: reader, Writer: writer}, downlink
+}
+
+func TestClientClosesFailedDial(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"partial connection", io.ErrUnexpectedEOF, io.ErrUnexpectedEOF},
+		{"cancel during dial", nil, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, base, link, _ := testClient(t)
+			ctx, cancel := context.WithCancel(base)
+			defer cancel()
+			local, peer := stdnet.Pipe()
+			defer peer.Close()
+			dialer := clientDialer{conn: local, err: tc.err}
+			if tc.err == nil {
+				dialer.cancel = cancel
+			}
+			require.ErrorIs(t, c.Process(ctx, link, dialer), tc.want)
+			require.ErrorIs(t, local.SetDeadline(time.Time{}), io.ErrClosedPipe)
+		})
+	}
+}
+
+type blockedDownlink struct {
+	*pipe.Writer
+	started, finished chan struct{}
+}
+
+func (w *blockedDownlink) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	close(w.started)
+	defer close(w.finished)
+	return w.Writer.WriteMultiBuffer(mb)
+}
+
+func TestClientCancelWithBlockedResponse(t *testing.T) {
+	c, base, link, reader := testClient(t)
+	ctx, cancel := context.WithTimeout(base, 5*time.Second)
+	defer cancel()
+	local, peer := stdnet.Pipe()
+	defer peer.Close()
+	deadline, _ := ctx.Deadline()
+	require.NoError(t, peer.SetDeadline(deadline))
+	// Fill the downlink so the next response cannot finish writing.
+	require.NoError(t, link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("x"))}))
+	w := &blockedDownlink{link.Writer.(*pipe.Writer), make(chan struct{}), make(chan struct{})}
+	defer w.Interrupt()
+	link.Writer = w
+	done := make(chan error, 1)
+	go func() { done <- c.Process(ctx, link, clientDialer{conn: local}) }()
+	_, err := ReadTCPRequest(peer)
+	require.NoError(t, err)
+	require.NoError(t, WriteTCPResponse(peer, true, ""))
+	_, err = peer.Write([]byte("response"))
+	require.NoError(t, err)
+	select {
+	case <-w.started:
+	case <-ctx.Done():
+		t.Fatal("response did not reach the full downlink")
+	}
+	cancel()
+	select {
+	case err = <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("client did not exit on cancellation")
+	}
+	select {
+	case <-w.finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("downlink write was left blocked")
+	}
+	mb, err := reader.ReadMultiBuffer()
+	require.NoError(t, err)
+	defer buf.ReleaseMulti(mb)
+	require.Equal(t, "x", mb.String())
+	_, err = peer.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
 }
 
 type blockedDatagram struct {
