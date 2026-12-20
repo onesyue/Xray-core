@@ -2,6 +2,7 @@ package command_test
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -9,6 +10,9 @@ import (
 	"github.com/xtls/xray-core/app/stats"
 	. "github.com/xtls/xray-core/app/stats/command"
 	"github.com/xtls/xray-core/common"
+	feature_stats "github.com/xtls/xray-core/features/stats"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestGetStats(t *testing.T) {
@@ -87,5 +91,146 @@ func TestQueryStats(t *testing.T) {
 	}, cmpopts.SortSlices(func(s1, s2 *Stat) bool { return s1.Name < s2.Name }),
 		cmpopts.IgnoreUnexported(Stat{})); r != "" {
 		t.Error(r)
+	}
+}
+
+func checkRPCError[Req, Resp any](t *testing.T, call func(context.Context, *Req) (*Resp, error), req *Req, want codes.Code) {
+	t.Helper()
+	resp, err := call(t.Context(), req)
+	if resp != nil || status.Code(err) != want {
+		t.Fatalf("got (%v, %v), want nil response and %v", resp, err, want)
+	}
+}
+
+func TestNilRequests(t *testing.T) {
+	m, err := stats.NewManager(t.Context(), nil)
+	common.Must(err)
+	s := NewStatsServer(m)
+	checkRPCError(t, s.GetStats, nil, codes.InvalidArgument)
+	checkRPCError(t, s.GetStatsOnline, nil, codes.InvalidArgument)
+	checkRPCError(t, s.GetStatsOnlineIpList, nil, codes.InvalidArgument)
+	checkRPCError(t, s.GetAllOnlineUsers, nil, codes.InvalidArgument)
+	checkRPCError(t, s.GetUsersStats, nil, codes.InvalidArgument)
+	checkRPCError(t, s.QueryStats, nil, codes.InvalidArgument)
+	checkRPCError(t, s.GetSysStats, nil, codes.InvalidArgument)
+}
+
+func TestMissingManager(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		manager feature_stats.Manager
+	}{{"nil", nil}, {"typed nil", (*stats.Manager)(nil)}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewStatsServer(tc.manager)
+			checkRPCError(t, s.GetStats, &GetStatsRequest{}, codes.Unavailable)
+			checkRPCError(t, s.GetStatsOnline, &GetStatsRequest{}, codes.Unavailable)
+			checkRPCError(t, s.GetStatsOnlineIpList, &GetStatsRequest{}, codes.Unavailable)
+			checkRPCError(t, s.GetAllOnlineUsers, &GetAllOnlineUsersRequest{}, codes.Unavailable)
+			checkRPCError(t, s.GetUsersStats, &GetUsersStatsRequest{}, codes.Unavailable)
+			checkRPCError(t, s.QueryStats, &QueryStatsRequest{}, codes.Unavailable)
+			if resp, err := s.GetSysStats(t.Context(), &SysStatsRequest{}); err != nil || resp == nil {
+				t.Fatalf("system stats require no manager, got (%v, %v)", resp, err)
+			}
+		})
+	}
+}
+
+func TestQueryStatsReset(t *testing.T) {
+	m, err := stats.NewManager(t.Context(), nil)
+	common.Must(err)
+	target, err := m.RegisterCounter("target")
+	common.Must(err)
+	other, err := m.RegisterCounter("other")
+	common.Must(err)
+	target.Set(math.MaxInt64)
+	target.Add(1)
+	other.Set(math.MinInt64)
+	s := NewStatsServer(m)
+	resp, err := s.QueryStats(t.Context(), &QueryStatsRequest{Pattern: "target", Reset_: true})
+	common.Must(err)
+	if len(resp.GetStat()) != 1 || resp.Stat[0].GetName() != "target" || resp.Stat[0].GetValue() != math.MaxInt64 {
+		t.Fatalf("unexpected reset response: %v", resp)
+	}
+	if target.Value() != 0 || other.Value() != math.MinInt64 {
+		t.Fatal("query reset did not respect the filter")
+	}
+	resp, err = s.QueryStats(t.Context(), &QueryStatsRequest{})
+	common.Must(err)
+	if len(resp.GetStat()) != 2 || other.Value() != math.MinInt64 {
+		t.Fatal("empty query should read all counters without resetting")
+	}
+}
+
+func TestGetUsersStatsReset(t *testing.T) {
+	m, err := stats.NewManager(t.Context(), nil)
+	common.Must(err)
+	for _, name := range []string{"user>>>alice>>>online", "other>>>offline>>>online", "user>>>online"} {
+		om, err := m.RegisterOnlineMap(name)
+		common.Must(err)
+		om.AddIP("192.0.2.1")
+	}
+	const up, down = "user>>>alice>>>traffic>>>uplink", "user>>>alice>>>traffic>>>downlink"
+	untouched := []string{
+		"user>>>offline>>>traffic>>>uplink",
+		"test>>>alice>>>traffic>>>downlink",
+		"user>>>traffic>>>uplink",
+		">>>traffic>>>downlink",
+	}
+	for i, name := range append([]string{up, down}, untouched...) {
+		c, err := m.RegisterCounter(name)
+		common.Must(err)
+		c.Set(int64(i + 1))
+	}
+	s := NewStatsServer(m)
+	resp, err := s.GetUsersStats(t.Context(), &GetUsersStatsRequest{Reset_: true})
+	common.Must(err)
+	if len(resp.GetUsers()) != 1 || resp.Users[0].GetEmail() != "alice" || resp.Users[0].GetTraffic() != nil {
+		t.Errorf("unexpected online users: %v", resp)
+	}
+	resp, err = s.GetUsersStats(t.Context(), &GetUsersStatsRequest{IncludeTraffic: true, Reset_: true})
+	common.Must(err)
+	if len(resp.GetUsers()) != 1 || resp.Users[0].GetTraffic().GetUplink() != 1 || resp.Users[0].GetTraffic().GetDownlink() != 2 {
+		t.Fatalf("unexpected pre-reset traffic: %v", resp)
+	}
+	if m.GetCounter(up).Value() != 0 || m.GetCounter(down).Value() != 0 {
+		t.Fatal("online user's traffic was not reset")
+	}
+	for i, name := range untouched {
+		if got := m.GetCounter(name).Value(); got != int64(i+3) {
+			t.Errorf("unrelated counter %q changed to %d", name, got)
+		}
+	}
+}
+
+// A custom manager can return an interface containing a nil pointer.
+type nilEntryManager struct{ feature_stats.Manager }
+
+func (nilEntryManager) GetCounter(string) feature_stats.Counter     { return (*stats.Counter)(nil) }
+func (nilEntryManager) GetOnlineMap(string) feature_stats.OnlineMap { return (*stats.OnlineMap)(nil) }
+func (nilEntryManager) VisitCounters(visit func(string, feature_stats.Counter) bool) {
+	visit("user>>>alice>>>traffic>>>uplink", (*stats.Counter)(nil))
+}
+func (nilEntryManager) VisitOnlineMaps(visit func(string, feature_stats.OnlineMap) bool) {
+	if visit("user>>>missing>>>online", (*stats.OnlineMap)(nil)) {
+		om := stats.NewOnlineMap()
+		om.AddIP("192.0.2.1")
+		visit("user>>>alice>>>online", om)
+	}
+}
+
+func TestNilStatsEntries(t *testing.T) {
+	s := NewStatsServer(nilEntryManager{})
+	checkRPCError(t, s.GetStats, &GetStatsRequest{Reset_: true}, codes.NotFound)
+	checkRPCError(t, s.GetStatsOnline, &GetStatsRequest{}, codes.NotFound)
+	checkRPCError(t, s.GetStatsOnlineIpList, &GetStatsRequest{}, codes.NotFound)
+	query, err := s.QueryStats(t.Context(), &QueryStatsRequest{Reset_: true})
+	common.Must(err)
+	if query == nil || len(query.Stat) != 0 {
+		t.Fatalf("unexpected query response: %v", query)
+	}
+	users, err := s.GetUsersStats(t.Context(), &GetUsersStatsRequest{IncludeTraffic: true, Reset_: true})
+	common.Must(err)
+	if len(users.GetUsers()) != 1 || users.Users[0].GetEmail() != "alice" || users.Users[0].GetTraffic() == nil {
+		t.Fatalf("unexpected users response: %v", users)
 	}
 }

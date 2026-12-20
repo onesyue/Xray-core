@@ -73,3 +73,28 @@ func TestCounterConcurrentAdd(t *testing.T) {
 		t.Fatal("concurrent increments did not saturate")
 	}
 }
+
+func TestCounterConcurrentReset(t *testing.T) {
+	const workers, increments = 8, 1000
+	var c Counter
+	var totals [workers]int64
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() {
+			for j := range increments {
+				c.Add(1)
+				if j%17 == 0 {
+					totals[i] += c.Set(0)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	got := c.Set(0)
+	for _, total := range totals {
+		got += total
+	}
+	if got != workers*increments || c.Set(0) != 0 {
+		t.Fatalf("resets accounted for %d of %d increments", got, workers*increments)
+	}
+}
