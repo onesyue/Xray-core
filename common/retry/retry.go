@@ -2,6 +2,7 @@ package retry // import "github.com/xtls/xray-core/common/retry"
 
 import (
 	"context"
+	"math"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -136,10 +137,16 @@ func Timed(attempts int, delay uint32) ContextStrategy {
 	}
 }
 
+// ExponentialBackoff keeps the existing 0, delay, 2*delay, ... schedule,
+// saturating at the largest representable millisecond delay.
 func ExponentialBackoff(attempts int, delay uint32) ContextStrategy {
 	return &retryer{
 		totalAttempt: attempts,
 		nextDelay: func(attempt int) uint32 {
+			// Check before narrowing the attempt or multiplying it by delay.
+			if delay != 0 && uint64(attempt) > uint64(math.MaxUint32/delay) {
+				return math.MaxUint32
+			}
 			return uint32(attempt) * delay
 		},
 	}
