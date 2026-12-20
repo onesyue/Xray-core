@@ -6,8 +6,8 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
-	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/xtls/xray-core/common/buf"
@@ -28,34 +28,60 @@ var AddrParser = protocol.NewAddressParser(
 
 var (
 	Show    atomic.Bool
-	baseKey atomic.Value
+	baseKey atomic.Pointer[[32]byte]
 )
 
+const (
+	maxMetadataSize = 512 // Mux metadata limit, including the session ID.
+	maxWritePayload = buf.Size - 666
+)
+
+// PacketSnapshot reports framing limits in bytes and configuration flags.
+type PacketSnapshot struct {
+	MaxMetadata     int
+	MaxReadPayload  int
+	MaxWritePayload int
+	Logging         bool
+	BaseKeyReady    bool
+}
+
+// Snapshot does not initialize a key or expose key material or packet data.
+func Snapshot() PacketSnapshot {
+	return PacketSnapshot{
+		MaxMetadata:     maxMetadataSize,
+		MaxReadPayload:  buf.Size,
+		MaxWritePayload: maxWritePayload,
+		Logging:         Show.Load(),
+		BaseKeyReady:    baseKey.Load() != nil,
+	}
+}
+
 func reloadEnvSettings() error {
-	Show.Store(strings.ToLower(platform.NewEnvFlag(platform.XUDPLog).GetValue(func() string { return "" })) == "true")
 	raw := platform.NewEnvFlag(platform.XUDPBaseKey).GetValue(func() string { return "" })
 	if raw == "" {
 		ensureBaseKey()
-		return nil
+	} else {
+		key, err := base64.RawURLEncoding.DecodeString(raw)
+		if err != nil || len(key) != 32 {
+			return errors.New(platform.XUDPBaseKey + ": invalid value (BaseKey must be 32 bytes)")
+		}
+		baseKey.Store((*[32]byte)(key))
 	}
-	key, _ := base64.RawURLEncoding.DecodeString(raw)
-	if len(key) != 32 {
-		return errors.New(platform.XUDPBaseKey + ": invalid value (BaseKey must be 32 bytes): " + raw + " len " + strconv.Itoa(len(key)))
-	}
-	baseKey.Store(append([]byte(nil), key...))
+	Show.Store(strings.ToLower(platform.NewEnvFlag(platform.XUDPLog).GetValue(func() string { return "" })) == "true")
 	return nil
 }
 
 func ensureBaseKey() []byte {
 	if key := baseKey.Load(); key != nil {
-		return key.([]byte)
+		return key[:]
 	}
-	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
+	key := new([32]byte)
+	if _, err := rand.Read(key[:]); err != nil {
 		panic(err)
 	}
-	baseKey.Store(key)
-	return key
+	// A concurrent initialization or explicit reload takes precedence.
+	baseKey.CompareAndSwap(nil, key)
+	return baseKey.Load()[:]
 }
 
 func init() {
@@ -63,10 +89,13 @@ func init() {
 }
 
 func GetGlobalID(ctx context.Context) (globalID [8]byte) {
-	if cone := ctx.Value("cone"); cone == nil || !cone.(bool) { // cone is nil only in some unit tests
+	if ctx == nil {
 		return
 	}
-	if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Source.Network == net.Network_UDP &&
+	if cone, _ := ctx.Value("cone").(bool); !cone {
+		return
+	}
+	if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Source.Network == net.Network_UDP && inbound.Source.Address != nil &&
 		(inbound.Name == "dokodemo-door" || inbound.Name == "socks" || inbound.Name == "shadowsocks" || inbound.Name == "tun") {
 		h := blake3.New(8, ensureBaseKey())
 		h.Write([]byte(inbound.Source.String()))
@@ -87,38 +116,62 @@ func NewPacketWriter(writer buf.Writer, dest net.Destination, globalID [8]byte) 
 }
 
 type PacketWriter struct {
+	mu       sync.Mutex
 	Writer   buf.Writer
 	Dest     net.Destination
 	GlobalID [8]byte
 }
 
+func writeDestination(b *buf.Buffer, dest *net.Destination) error {
+	addr := dest.Address
+	if addr == nil {
+		return errors.New("missing XUDP address")
+	}
+	if addr.Family().IsDomain() {
+		if n := len(addr.Domain()); n == 0 || n > 255 {
+			return errors.New("invalid XUDP domain length")
+		}
+	}
+	b.WriteByte(2) // UDP
+	return AddrParser.WriteAddressPort(b, addr, dest.Port)
+}
+
 func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	defer buf.ReleaseMulti(mb)
+	if w == nil || w.Writer == nil {
+		return io.ErrClosedPipe
+	}
+	// Keep the New frame ahead of all Keep frames, including downstream writes.
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
 	mb2Write := make(buf.MultiBuffer, 0, len(mb))
 	for _, b := range mb {
 		length := b.Len()
-		if length == 0 || length+666 > buf.Size {
+		if length <= 0 || length > maxWritePayload {
 			continue
 		}
 
 		eb := buf.New()
 		eb.Write([]byte{0, 0, 0, 0}) // Meta data length; Mux Session ID
-		if w.Dest.Network == net.Network_UDP {
+		first := len(mb2Write) == 0 && w.Dest.Network == net.Network_UDP
+		dest := b.UDP
+		if first {
 			eb.WriteByte(1) // New
-			eb.WriteByte(1) // Opt
-			eb.WriteByte(2) // UDP
-			AddrParser.WriteAddressPort(eb, w.Dest.Address, w.Dest.Port)
-			if b.UDP != nil { // make sure it's user's proxy request
-				eb.Write(w.GlobalID[:]) // no need to check whether it's empty
-			}
-			w.Dest.Network = net.Network_Unknown
+			dest = &w.Dest
 		} else {
 			eb.WriteByte(2) // Keep
-			eb.WriteByte(1) // Opt
-			if b.UDP != nil {
-				eb.WriteByte(2) // UDP
-				AddrParser.WriteAddressPort(eb, b.UDP.Address, b.UDP.Port)
+		}
+		eb.WriteByte(1) // Opt
+		if dest != nil {
+			if err := writeDestination(eb, dest); err != nil {
+				eb.Release()
+				buf.ReleaseMulti(mb2Write)
+				return err
 			}
+		}
+		if first && b.UDP != nil { // user's proxy request
+			eb.Write(w.GlobalID[:])
 		}
 		l := eb.Len() - 2
 		eb.SetByte(0, byte(l>>8))
@@ -129,38 +182,49 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 
 		mb2Write = append(mb2Write, eb)
 	}
-	if mb2Write.IsEmpty() {
+	if len(mb2Write) == 0 {
 		return nil
+	}
+	if w.Dest.Network == net.Network_UDP {
+		w.Dest.Network = net.Network_Unknown
 	}
 	return w.Writer.WriteMultiBuffer(mb2Write)
 }
 
 func NewPacketReader(reader io.Reader) *PacketReader {
-	return &PacketReader{
-		Reader: reader,
-		cache:  make([]byte, 2),
-	}
+	return &PacketReader{Reader: reader}
 }
 
 type PacketReader struct {
+	mu     sync.Mutex
 	Reader io.Reader
-	cache  []byte
+	cache  [2]byte
 }
 
 func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	if r == nil || r.Reader == nil {
+		return nil, io.ErrClosedPipe
+	}
+	// A length, its metadata and its payload must come from the same frame.
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	for {
-		if _, err := io.ReadFull(r.Reader, r.cache); err != nil {
+		if _, err := io.ReadFull(r.Reader, r.cache[:]); err != nil {
 			return nil, err
 		}
 		l := int32(r.cache[0])<<8 | int32(r.cache[1])
 		if l < 4 {
 			return nil, io.EOF
 		}
+		if l > maxMetadataSize {
+			return nil, errors.New("XUDP metadata too large")
+		}
 		b := buf.New()
 		if _, err := b.ReadFullFrom(r.Reader, l); err != nil {
 			b.Release()
 			return nil, err
 		}
+		hasData := b.Byte(3)&1 != 0
 		discard := false
 		switch b.Byte(2) {
 		case 2:
@@ -185,8 +249,8 @@ func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 			return nil, io.EOF
 		}
 		b.Clear() // in case there is padding (empty bytes) attached
-		if b.Byte(3) == 1 {
-			if _, err := io.ReadFull(r.Reader, r.cache); err != nil {
+		if hasData {
+			if _, err := io.ReadFull(r.Reader, r.cache[:]); err != nil {
 				b.Release()
 				return nil, err
 			}
