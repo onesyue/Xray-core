@@ -3,6 +3,7 @@ package fakedns
 import (
 	"context"
 	"math"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -13,27 +14,31 @@ import (
 	"github.com/xtls/xray-core/features/dns"
 )
 
+// Xray represents IPv4-mapped addresses as IPv4. A native IPv6 pool
+// spanning this block must skip it both when counting and allocating IPs.
+var (
+	mappedStart = netip.MustParseAddr("::ffff:0:0")
+	afterMapped = netip.MustParseAddr("::ffff:ffff:ffff").Next()
+)
+
 type Holder struct {
-	domainToIP cache.Lru
-	ipRange    *net.IPNet
 	mu         sync.Mutex
+	domainToIP cache.Lru
+	ipRange    netip.Prefix
+	next       netip.Addr
+	capacity   int
 
 	config *FakeDnsPool
 }
 
 func (fkdns *Holder) IsIPInIPPool(ip net.Address) bool {
-	if ip.Family().IsDomain() {
+	if ip == nil || !ip.Family().IsIP() {
 		return false
 	}
-	return fkdns.ipRange.Contains(ip.IP())
-}
-
-func (fkdns *Holder) GetFakeIPForDomain3(domain string, ipv4, ipv6 bool) []net.Address {
-	isIPv6 := fkdns.ipRange.IP.To4() == nil
-	if (isIPv6 && ipv6) || (!isIPv6 && ipv4) {
-		return fkdns.GetFakeIPForDomain(domain)
-	}
-	return []net.Address{}
+	addr, ok := netip.AddrFromSlice(ip.IP())
+	fkdns.mu.Lock()
+	defer fkdns.mu.Unlock()
+	return ok && fkdns.ipRange.Contains(addr.Unmap())
 }
 
 func (*Holder) Type() interface{} {
@@ -41,10 +46,11 @@ func (*Holder) Type() interface{} {
 }
 
 func (fkdns *Holder) Start() error {
-	if fkdns.config != nil && fkdns.config.IpPool != "" && fkdns.config.LruSize != 0 {
-		return fkdns.initializeFromConfig()
+	conf := fkdns.config
+	if conf == nil || conf.IpPool == "" || conf.LruSize <= 0 || conf.LruSize > math.MaxInt {
+		return errors.New("invalid fakeDNS setting")
 	}
-	return errors.New("invalid fakeDNS setting")
+	return fkdns.initialize(conf.IpPool, int(conf.LruSize))
 }
 
 func (fkdns *Holder) Close() error {
@@ -53,77 +59,92 @@ func (fkdns *Holder) Close() error {
 }
 
 func NewFakeDNSHolder() (*Holder, error) {
-	var fkdns *Holder
-	var err error
-
-	if fkdns, err = NewFakeDNSHolderConfigOnly(nil); err != nil {
-		return nil, errors.New("Unable to create Fake Dns Engine").Base(err)
-	}
-	err = fkdns.initialize(dns.FakeIPv4Pool, 65535)
-	if err != nil {
+	h := &Holder{config: &FakeDnsPool{IpPool: dns.FakeIPv4Pool, LruSize: 65535}}
+	if err := h.Start(); err != nil {
 		return nil, err
 	}
-	return fkdns, nil
+	return h, nil
 }
 
 func NewFakeDNSHolderConfigOnly(conf *FakeDnsPool) (*Holder, error) {
 	return &Holder{config: conf}, nil
 }
 
-func (fkdns *Holder) initializeFromConfig() error {
-	if fkdns.config.LruSize <= 0 || fkdns.config.LruSize > math.MaxInt {
-		return errors.New("FakeDNS 缓存容量无效")
-	}
-	return fkdns.initialize(fkdns.config.IpPool, int(fkdns.config.LruSize))
-}
-
 func (fkdns *Holder) initialize(ipPoolCidr string, lruSize int) error {
-	var ipRange *net.IPNet
-	var err error
-
-	if _, ipRange, err = net.ParseCIDR(ipPoolCidr); err != nil {
+	fkdns.mu.Lock()
+	defer fkdns.mu.Unlock()
+	if lruSize <= 0 {
+		return errors.New("invalid FakeDNS cache capacity")
+	}
+	if fkdns.ipRange.IsValid() {
+		return nil
+	}
+	prefix, err := netip.ParsePrefix(ipPoolCidr)
+	if err != nil {
 		return errors.New("Unable to parse CIDR for Fake DNS IP assignment").Base(err)
 	}
-
-	ones, bits := ipRange.Mask.Size()
-	rooms := bits - ones
-	if lruSize <= 0 || (rooms < 64 && uint64(lruSize) >= uint64(1)<<rooms) {
-		return errors.New("LRU size is bigger than subnet size")
+	prefix = prefix.Masked()
+	if prefix.Addr().Is4In6() {
+		prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
 	}
+
+	hostBits := prefix.Addr().BitLen() - prefix.Bits()
+	offset := uint64(time.Now().UnixMilli())
+	if hostBits < 64 {
+		size := uint64(1) << hostBits
+		offset %= size
+		if prefix.Contains(mappedStart) {
+			size -= 1 << 32
+		}
+		// Allocation precedes eviction, so at least one address must be free.
+		if uint64(lruSize) >= size {
+			return errors.New("FakeDNS cache needs a spare address in the pool")
+		}
+	}
+
+	// Seed once so a burst of misses does not repeatedly probe the same IPs.
+	first := prefix.Addr().AsSlice()
+	addOffset(first, offset)
+	fkdns.next, _ = netip.AddrFromSlice(first)
+	fkdns.ipRange = prefix
+	fkdns.capacity = lruSize
 	fkdns.domainToIP = cache.NewLru(lruSize)
-	fkdns.ipRange = ipRange
 	return nil
 }
 
-// GetFakeIPForDomain checks and generates a fake IP for a domain name
+// GetFakeIPForDomain checks and generates a fake IP for a domain name.
 func (fkdns *Holder) GetFakeIPForDomain(domain string) []net.Address {
+	return fkdns.GetFakeIPForDomain3(domain, true, true)
+}
+
+func (fkdns *Holder) GetFakeIPForDomain3(domain string, ipv4, ipv6 bool) []net.Address {
 	fkdns.mu.Lock()
 	defer fkdns.mu.Unlock()
+	base := fkdns.ipRange.Addr()
+	if domain == "" || !base.IsValid() || (base.Is4() && !ipv4) || (base.Is6() && !ipv6) {
+		return nil
+	}
 	if v, ok := fkdns.domainToIP.Get(domain); ok {
 		return []net.Address{v.(net.Address)}
 	}
-	currentTimeMillis := uint64(time.Now().UnixMilli())
-	ones, bits := fkdns.ipRange.Mask.Size()
-	rooms := bits - ones
-	if rooms < 64 {
-		currentTimeMillis %= (uint64(1) << rooms)
-	}
-	// Keep the address width even for pools with leading zero octets.
-	candidate := append(net.IP(nil), fkdns.ipRange.IP...)
-	addOffset(candidate, currentTimeMillis)
-	var ip net.Address
-	for {
-		ip = net.IPAddress(candidate)
+
+	// At most capacity distinct addresses can be occupied. Probes must not
+	// promote their owners in the LRU, even when the cursor wraps.
+	for range uint64(fkdns.capacity) + 1 {
+		if fkdns.next.Is4In6() {
+			fkdns.next = afterMapped
+		}
+		if !fkdns.ipRange.Contains(fkdns.next) {
+			fkdns.next = base
+		}
+		ip := net.IPAddress(fkdns.next.AsSlice())
+		fkdns.next = fkdns.next.Next()
 		if _, ok := fkdns.domainToIP.PeekKeyFromValue(ip); !ok {
-			break
-		}
-		addOffset(candidate, 1)
-		if !fkdns.ipRange.Contains(candidate) {
-			copy(candidate, fkdns.ipRange.IP)
+			fkdns.domainToIP.Put(domain, ip)
+			return []net.Address{ip}
 		}
 	}
-	fkdns.domainToIP.Put(domain, ip)
-	return []net.Address{ip}
+	return nil
 }
 
 func addOffset(ip net.IP, offset uint64) {
@@ -136,7 +157,7 @@ func addOffset(ip net.IP, offset uint64) {
 
 // GetDomainFromFakeDNS checks if an IP is a fake IP and have corresponding domain name
 func (fkdns *Holder) GetDomainFromFakeDNS(ip net.Address) string {
-	if !ip.Family().IsIP() || !fkdns.ipRange.Contains(ip.IP()) {
+	if !fkdns.IsIPInIPPool(ip) {
 		return ""
 	}
 	if k, ok := fkdns.domainToIP.GetKeyFromValue(ip); ok {
@@ -147,15 +168,14 @@ func (fkdns *Holder) GetDomainFromFakeDNS(ip net.Address) string {
 }
 
 type HolderMulti struct {
+	mu      sync.RWMutex
 	holders []*Holder
-
-	config *FakeDnsPoolMulti
+	config  *FakeDnsPoolMulti
 }
 
 func (h *HolderMulti) IsIPInIPPool(ip net.Address) bool {
-	if ip.Family().IsDomain() {
-		return false
-	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	for _, v := range h.holders {
 		if v.IsIPInIPPool(ip) {
 			return true
@@ -165,6 +185,8 @@ func (h *HolderMulti) IsIPInIPPool(ip net.Address) bool {
 }
 
 func (h *HolderMulti) GetFakeIPForDomain3(domain string, ipv4, ipv6 bool) []net.Address {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	var ret []net.Address
 	for _, v := range h.holders {
 		ret = append(ret, v.GetFakeIPForDomain3(domain, ipv4, ipv6)...)
@@ -173,14 +195,12 @@ func (h *HolderMulti) GetFakeIPForDomain3(domain string, ipv4, ipv6 bool) []net.
 }
 
 func (h *HolderMulti) GetFakeIPForDomain(domain string) []net.Address {
-	var ret []net.Address
-	for _, v := range h.holders {
-		ret = append(ret, v.GetFakeIPForDomain(domain)...)
-	}
-	return ret
+	return h.GetFakeIPForDomain3(domain, true, true)
 }
 
 func (h *HolderMulti) GetDomainFromFakeDNS(ip net.Address) string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	for _, v := range h.holders {
 		if domain := v.GetDomainFromFakeDNS(ip); domain != "" {
 			return domain
@@ -194,19 +214,36 @@ func (h *HolderMulti) Type() interface{} {
 }
 
 func (h *HolderMulti) Start() error {
-	for _, v := range h.holders {
-		if v.config != nil && v.config.IpPool != "" && v.config.LruSize != 0 {
-			if err := v.Start(); err != nil {
-				return errors.New("Cannot start all fake dns pools").Base(err)
-			}
-		} else {
-			return errors.New("invalid fakeDNS setting")
-		}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.holders) != 0 {
+		return nil
 	}
+	pools := h.config.GetPools()
+	if len(pools) == 0 {
+		return errors.New("missing FakeDNS pools")
+	}
+	// Publish the full set only after every IP has an unambiguous owner.
+	holders := make([]*Holder, 0, len(pools))
+	for _, pool := range pools {
+		v := &Holder{config: pool}
+		if err := v.Start(); err != nil {
+			return errors.New("Cannot start all fake dns pools").Base(err)
+		}
+		for _, existing := range holders {
+			if v.ipRange.Overlaps(existing.ipRange) {
+				return errors.New("overlapping FakeDNS pools")
+			}
+		}
+		holders = append(holders, v)
+	}
+	h.holders = holders
 	return nil
 }
 
 func (h *HolderMulti) Close() error {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	var errs []error
 	for _, v := range h.holders {
 		errs = append(errs, v.Close())
@@ -214,23 +251,8 @@ func (h *HolderMulti) Close() error {
 	return errors.Combine(errs...)
 }
 
-func (h *HolderMulti) createHolderGroups() error {
-	for _, v := range h.config.Pools {
-		holder, err := NewFakeDNSHolderConfigOnly(v)
-		if err != nil {
-			return err
-		}
-		h.holders = append(h.holders, holder)
-	}
-	return nil
-}
-
 func NewFakeDNSHolderMulti(conf *FakeDnsPoolMulti) (*HolderMulti, error) {
-	holderMulti := &HolderMulti{config: conf}
-	if err := holderMulti.createHolderGroups(); err != nil {
-		return nil, err
-	}
-	return holderMulti, nil
+	return &HolderMulti{config: conf}, nil
 }
 
 func init() {
