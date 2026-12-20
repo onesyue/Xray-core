@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -27,7 +28,7 @@ func (r *Rule) GetTag() (string, error) {
 
 // Apply checks rule matching of current routing context.
 func (r *Rule) Apply(ctx routing.Context) bool {
-	return r.Condition.Apply(ctx)
+	return r != nil && !isNilMatcher(r.Condition) && r.Condition.Apply(ctx)
 }
 
 func (rr *RoutingRule) BuildCondition() (Condition, error) {
@@ -123,21 +124,23 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
 
 // Build builds the balancing rule
 func (br *BalancingRule) Build(ohm outbound.Manager, dispatcher routing.Dispatcher) (*Balancer, error) {
+	if br == nil || strings.TrimSpace(br.Tag) == "" {
+		return nil, errors.New("empty balancer tag")
+	}
+	// A single empty prefix selects all tagged outbounds.
+	if len(br.OutboundSelector) == 0 {
+		return nil, errors.New("no outbound selectors")
+	}
+	b := &Balancer{
+		selectors:   slices.Clone(br.OutboundSelector),
+		fallbackTag: br.FallbackTag,
+		ohm:         ohm,
+	}
 	switch strings.ToLower(br.Strategy) {
 	case "leastping":
-		return &Balancer{
-			selectors:   br.OutboundSelector,
-			strategy:    &LeastPingStrategy{},
-			fallbackTag: br.FallbackTag,
-			ohm:         ohm,
-		}, nil
+		b.strategy = &LeastPingStrategy{}
 	case "roundrobin":
-		return &Balancer{
-			selectors:   br.OutboundSelector,
-			strategy:    &RoundRobinStrategy{FallbackTag: br.FallbackTag},
-			fallbackTag: br.FallbackTag,
-			ohm:         ohm,
-		}, nil
+		b.strategy = &RoundRobinStrategy{FallbackTag: br.FallbackTag}
 	case "leastload":
 		i, err := br.StrategySettings.GetInstance()
 		if err != nil {
@@ -147,23 +150,11 @@ func (br *BalancingRule) Build(ohm outbound.Manager, dispatcher routing.Dispatch
 		if !ok {
 			return nil, errors.New("not a StrategyLeastLoadConfig")
 		}
-		leastLoadStrategy := NewLeastLoadStrategy(s)
-		return &Balancer{
-			selectors:   br.OutboundSelector,
-			ohm:         ohm,
-			fallbackTag: br.FallbackTag,
-			strategy:    leastLoadStrategy,
-		}, nil
-	case "random":
-		fallthrough
-	case "":
-		return &Balancer{
-			selectors:   br.OutboundSelector,
-			ohm:         ohm,
-			fallbackTag: br.FallbackTag,
-			strategy:    &RandomStrategy{FallbackTag: br.FallbackTag},
-		}, nil
+		b.strategy = NewLeastLoadStrategy(s)
+	case "random", "":
+		b.strategy = &RandomStrategy{FallbackTag: br.FallbackTag}
 	default:
 		return nil, errors.New("unrecognized balancer type")
 	}
+	return b, nil
 }
