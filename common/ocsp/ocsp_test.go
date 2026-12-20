@@ -35,6 +35,101 @@ func (ca testIssuer) chain(t *testing.T, url string, serial int64) [][]byte {
 	return [][]byte{der, ca.cert.Raw}
 }
 
+func TestInvalidCertificateChain(t *testing.T) {
+	ca := newTestIssuer(t)
+	chain := ca.chain(t, "http://invalid.test", 2)
+	path := filepath.Join(t.TempDir(), "cache")
+	now := time.Now()
+	fresh := ca.response(t, now.Add(-time.Minute), now.Add(time.Hour))
+	if err := os.WriteFile(path, fresh, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := GetOCSPForCert(nil); err == nil || got != nil {
+		t.Fatal("空证书链不应发起请求")
+	}
+	if got, err := GetOCSPStapling(nil, path); err != nil || !bytes.Equal(got, fresh) {
+		t.Fatalf("未提供证书链时读取缓存失败，错误为 %v", err)
+	}
+	for _, tc := range []struct {
+		name  string
+		chain [][]byte
+	}{
+		{"空叶证书", [][]byte{nil, chain[1]}},
+		{"截断叶证书", [][]byte{chain[0][:len(chain[0])-1]}},
+		{"空颁发者", [][]byte{chain[0], nil}},
+		{"损坏的颁发者", [][]byte{chain[0], {0x30, 0x00}}},
+		{"尾部证书损坏", [][]byte{chain[0], chain[1], {0x30}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := GetOCSPStapling(tc.chain, path); err == nil || got != nil {
+				t.Fatal("无效证书链不应命中缓存")
+			}
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestOCSPDownloadTimeout(t *testing.T) {
+	ca := newTestIssuer(t)
+	chain := ca.chain(t, "http://invalid.test", 2)
+	for _, tc := range []struct {
+		name   string
+		chain  [][]byte
+		method string
+	}{
+		{"颁发者证书", chain[:1], http.MethodGet},
+		{"OCSP 响应", chain, http.MethodPost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				saved := ocspClient
+				defer func() { ocspClient = saved }()
+				cancelled := false
+				transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.Body != nil {
+						r.Body.Close()
+					}
+					if r.Method != tc.method {
+						t.Errorf("请求方法为 %s，期望 %s", r.Method, tc.method)
+					}
+					select {
+					case <-r.Context().Done():
+						cancelled = true
+						return nil, r.Context().Err()
+					case <-time.After(time.Minute):
+						return nil, io.ErrUnexpectedEOF
+					}
+				})
+				ocspClient = &http.Client{Transport: transport, Timeout: saved.Timeout}
+				if got, err := GetOCSPForCert(tc.chain); err == nil || got != nil || !cancelled {
+					t.Fatal("超时请求未取消")
+				}
+			})
+		})
+	}
+}
+
+func TestOCSPDownloadSize(t *testing.T) {
+	body := make([]byte, maxDownloadBytes+2)
+	read := func(r io.Reader) ([]byte, error) {
+		return readDownload(&http.Response{
+			StatusCode:    http.StatusOK,
+			Body:          io.NopCloser(r),
+			ContentLength: -1,
+		}, "请求 OCSP 响应")
+	}
+	if got, err := read(bytes.NewReader(body[:maxDownloadBytes])); err != nil || len(got) != maxDownloadBytes {
+		t.Fatalf("上限处读取失败，长度为 %d，错误为 %v", len(got), err)
+	}
+	r := bytes.NewReader(body)
+	if got, err := read(r); err == nil || got != nil || r.Len() != 1 {
+		t.Fatalf("超限后应立即停止读取，剩余 %d 字节，错误为 %v", r.Len(), err)
+	}
+}
+
 func TestGetOCSPStaplingRefresh(t *testing.T) {
 	ca := newTestIssuer(t)
 	now := time.Now()
@@ -109,6 +204,8 @@ func TestInvalidOCSPResponsePreservesCache(t *testing.T) {
 		{"非成功状态", http.StatusServiceUnavailable, 2, valid},
 		{"空响应", http.StatusOK, 2, nil},
 		{"格式错误", http.StatusOK, 2, []byte("无效响应")},
+		{"截断响应", http.StatusOK, 2, valid[:len(valid)-1]},
+		{"多余数据", http.StatusOK, 2, append(bytes.Clone(valid), 0)},
 		{"过期", http.StatusOK, 2, expired},
 		{"未生效", http.StatusOK, 2, ca.response(t, end, end.Add(time.Hour))},
 		{"序列号不匹配", http.StatusOK, 3, valid},
