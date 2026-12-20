@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -25,6 +26,45 @@ import (
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"golang.org/x/net/dns/dnsmessage"
 )
+
+// DiagnosticSnapshot counts incoming messages and their outcomes. Answered
+// includes empty and negative IP replies. Forwarded counts successful upstream
+// writes (direct rules and own links). Fallbacks counts non-IP hijack requests
+// answered by the reject policy. Canceled lookups can have no final outcome.
+type DiagnosticSnapshot struct {
+	Queries, Malformed, Dropped, Rejected               uint64
+	Answered, QueryErrors                               uint64
+	Forwarded, ForwardErrors, Fallbacks, FallbackErrors uint64
+}
+
+type diagnosticKey struct{}
+type diagnosticCounters struct {
+	queries, malformed, dropped, rejected               atomic.Uint64
+	answered, queryErrors                               atomic.Uint64
+	forwarded, forwardErrors, fallbacks, fallbackErrors atomic.Uint64
+}
+
+// WithDiagnostics enables counters for ctx and its descendants. Only numeric
+// totals are retained, independently of the handler and other contexts.
+func WithDiagnostics(ctx context.Context) (context.Context, func() DiagnosticSnapshot) {
+	d := new(diagnosticCounters)
+	return context.WithValue(ctx, diagnosticKey{}, d), func() DiagnosticSnapshot {
+		return DiagnosticSnapshot{
+			Queries: d.queries.Load(), Malformed: d.malformed.Load(), Dropped: d.dropped.Load(), Rejected: d.rejected.Load(),
+			Answered: d.answered.Load(), QueryErrors: d.queryErrors.Load(),
+			Forwarded: d.forwarded.Load(), ForwardErrors: d.forwardErrors.Load(),
+			Fallbacks: d.fallbacks.Load(), FallbackErrors: d.fallbackErrors.Load(),
+		}
+	}
+}
+
+func recordResult(err error, success, failure *atomic.Uint64) {
+	if err != nil {
+		failure.Add(1)
+	} else {
+		success.Add(1)
+	}
+}
 
 func init() {
 	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
@@ -219,6 +259,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		return errors.New("invalid DNS link")
 	}
 	ob.Name = "dns"
+	diag, _ := ctx.Value(diagnosticKey{}).(*diagnosticCounters)
 	if session.TimeoutOnlyFromContext(ctx) {
 		ctx = context.Background()
 	}
@@ -274,6 +315,14 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	timer := signal.CancelAfterInactivity(ctx, terminate, h.timeout)
 	defer timer.SetTimeout(0)
 
+	forward := func(b *buf.Buffer) error {
+		err := connWriter.WriteMessage(b)
+		if diag != nil {
+			recordResult(err, &diag.forwarded, &diag.forwardErrors)
+		}
+		return err
+	}
+
 	request := func() error {
 		defer timer.SetTimeout(0)
 		for {
@@ -290,9 +339,12 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			}
 
 			timer.Update()
+			if diag != nil {
+				diag.queries.Add(1)
+			}
 
 			if h.isOwnLink(ctx) {
-				if err := connWriter.WriteMessage(b); err != nil {
+				if err := forward(b); err != nil {
 					return err
 				}
 				continue
@@ -300,6 +352,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 
 			id, qType, domain, ok := parseQuery(b.Bytes())
 			if !ok {
+				if diag != nil {
+					diag.malformed.Add(1)
+				}
 				b.Release()
 				continue
 			}
@@ -308,23 +363,33 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			switch action {
 			case RuleAction_Drop:
 				b.Release()
+				if diag != nil {
+					diag.dropped.Add(1)
+				}
 			case RuleAction_Return:
 				b.Release()
-				if err := h.rejectNonIPQuery(id, qType, domain, writer, rCode); err != nil {
+				err := h.rejectNonIPQuery(id, qType, domain, writer, rCode)
+				if diag != nil {
+					recordResult(err, &diag.rejected, &diag.queryErrors)
+				}
+				if err != nil {
 					return err
 				}
 			case RuleAction_Hijack:
 				b.Release()
 				if qType != dnsmessage.TypeA && qType != dnsmessage.TypeAAAA {
-					errors.LogError(ctx, "can only hijack A/AAAA records")
-					if err := h.rejectNonIPQuery(id, qType, domain, writer, rCode); err != nil {
+					err := h.rejectNonIPQuery(id, qType, domain, writer, rCode)
+					if diag != nil {
+						recordResult(err, &diag.fallbacks, &diag.fallbackErrors)
+					}
+					if err != nil {
 						return err
 					}
 				} else {
-					go h.handleIPQuery(ctx, id, qType, domain, writer, timer)
+					go h.handleIPQuery(ctx, id, qType, domain, writer, timer, diag)
 				}
 			case RuleAction_Direct:
-				if err := connWriter.WriteMessage(b); err != nil {
+				if err := forward(b); err != nil {
 					return err
 				}
 			default:
@@ -363,7 +428,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	return nil
 }
 
-func (h *Handler) handleIPQuery(ctx context.Context, id uint16, qType dnsmessage.Type, domain string, writer dns_proto.MessageWriter, timer *signal.ActivityTimer) {
+func (h *Handler) handleIPQuery(ctx context.Context, id uint16, qType dnsmessage.Type, domain string, writer dns_proto.MessageWriter, timer *signal.ActivityTimer, diag *diagnosticCounters) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -390,11 +455,11 @@ func (h *Handler) handleIPQuery(ctx context.Context, id uint16, qType dnsmessage
 		return
 	}
 	rCode := dns.RCodeFromError(err)
-	if rCode == 0 && len(ips) == 0 && !go_errors.Is(err, dns.ErrEmptyResponse) {
-		return
-	}
 	// Even the smallest A answer needs a 10-byte header and 4 data bytes.
-	if len(ips) > buf.Size/14 {
+	if len(ips) > buf.Size/14 || (rCode == 0 && len(ips) == 0 && !go_errors.Is(err, dns.ErrEmptyResponse)) {
+		if diag != nil {
+			diag.queryErrors.Add(1)
+		}
 		return
 	}
 
@@ -415,6 +480,9 @@ func (h *Handler) handleIPQuery(ctx context.Context, id uint16, qType dnsmessage
 		Class: dnsmessage.ClassINET,
 		Type:  qType,
 	}); err != nil {
+		if diag != nil {
+			diag.queryErrors.Add(1)
+		}
 		b.Release()
 		return
 	}
@@ -443,12 +511,19 @@ func (h *Handler) handleIPQuery(ctx context.Context, id uint16, qType dnsmessage
 	}
 	msgBytes, err := builder.Finish()
 	if err != nil || len(msgBytes) > len(rawBytes) {
+		if diag != nil {
+			diag.queryErrors.Add(1)
+		}
 		b.Release()
 		return
 	}
 	b.Resize(0, int32(len(msgBytes)))
 
-	if err := writer.WriteMessage(b); err != nil {
+	err = writer.WriteMessage(b)
+	if diag != nil {
+		recordResult(err, &diag.answered, &diag.queryErrors)
+	}
+	if err != nil {
 		timer.SetTimeout(0)
 	}
 }

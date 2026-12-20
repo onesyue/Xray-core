@@ -70,6 +70,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	ob.Name = "hysteria"
 	ob.CanSpliceCopy = 3
 	target := ob.Target
+	diag := diagnosticsFromContext(ctx)
 
 	conn, err := dialer.Dial(hysteria.ContextWithDatagram(ctx, target.Network == net.Network_UDP), c.server.Destination)
 	if err != nil {
@@ -111,6 +112,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 			bufferedWriter := buf.NewBufferedWriter(buf.NewWriter(conn))
 			err := WriteTCPRequest(bufferedWriter, target.NetAddr())
 			if err != nil {
+				diag.frameError()
 				return errors.New("failed to write request").Base(err)
 			}
 			if err := bufferedWriter.SetBuffered(false); err != nil {
@@ -123,6 +125,9 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 			defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
 			ok, _, err := ReadTCPResponse(conn)
 			if err != nil {
+				if ctx.Err() == nil {
+					diag.frameError()
+				}
 				return err
 			}
 			if !ok {
@@ -148,7 +153,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 			return errors.New("udp requires hysteria udp transport")
 		}
 
-		writer := &UDPWriter{writer: conn, addr: target.NetAddr()}
+		writer := &UDPWriter{writer: conn, addr: target.NetAddr(), diag: diag}
 		// task.Run may return while the request goroutine is still sending.
 		defer writer.stop()
 		requestDone := func() error {
@@ -167,6 +172,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 			reader := &UDPReader{
 				reader: conn,
 				df:     &Defragger{},
+				diag:   diag,
 			}
 
 			if err := buf.Copy(reader, link.Writer, buf.UpdateActivity(timer)); err != nil {
@@ -198,6 +204,7 @@ func init() {
 const maxUDPFrame = buf.Size + MaxAddressLength + 10
 
 type UDPWriter struct {
+	diag    *diagnosticCounters
 	sendMu  sync.Mutex
 	mu      sync.Mutex
 	writer  io.Writer
@@ -239,20 +246,27 @@ func (w *UDPWriter) SendMessage(msg *UDPMessage) error {
 	}()
 	msgN := msg.Serialize(w.buf[:])
 	if msgN < 0 {
+		w.diag.frameError()
 		return errors.New("invalid UDP message")
 	}
-	return writeFrame(writer, w.buf[:msgN])
+	err := writeFrame(writer, w.buf[:msgN])
+	if err == io.ErrShortWrite {
+		w.diag.frameError()
+	}
+	return err
 }
 
 func (w *UDPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	for i, b := range mb {
 		if b == nil {
+			w.diag.frameError()
 			buf.ReleaseMulti(mb[i:])
 			return errors.New("missing UDP buffer")
 		}
 		addr := w.addr
 		if b.UDP != nil {
 			if b.UDP.Network != net.Network_UDP || !validTarget(*b.UDP) {
+				w.diag.frameError()
 				buf.ReleaseMulti(mb[i:])
 				return errors.New("invalid UDP destination")
 			}
@@ -274,6 +288,7 @@ func (w *UDPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			msg.PacketID = uint16(rand.Intn(0xFFFF)) + 1
 			fMsgs := FragUDPMessage(msg, int(errTooLarge.MaxDatagramPayloadSize))
 			if len(fMsgs) == 0 {
+				w.diag.frameError()
 				buf.ReleaseMulti(mb[i:])
 				return err
 			}
@@ -296,6 +311,7 @@ func (w *UDPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 }
 
 type UDPReader struct {
+	diag     *diagnosticCounters
 	reader   io.Reader
 	df       *Defragger
 	firstBuf *buf.Buffer
@@ -309,18 +325,22 @@ func (r *UDPReader) ReadFrom(p []byte) (n int, addr *net.Destination, err error)
 			return 0, nil, err
 		}
 		if n == 0 {
+			r.diag.frameError()
 			return 0, nil, io.ErrNoProgress
 		}
 		if n > maxUDPFrame || n < 0 {
+			r.diag.frameError()
 			continue
 		}
 
 		msg, err := ParseUDPMessage(r.packet[:n])
 		if err != nil {
+			r.diag.frameError()
 			continue
 		}
 
 		if len(msg.Data) > len(p) || (r.df.matches(msg) && r.df.frags[msg.FragID] == nil && r.df.size > len(p)-len(msg.Data)) {
+			r.diag.frameError()
 			*r.df = Defragger{}
 			continue
 		}
@@ -335,6 +355,7 @@ func (r *UDPReader) ReadFrom(p []byte) (n int, addr *net.Destination, err error)
 
 		dest, err := parseTarget(net.Network_UDP, dfMsg.Addr)
 		if err != nil {
+			r.diag.frameError()
 			continue
 		}
 

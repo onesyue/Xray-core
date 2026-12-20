@@ -3,6 +3,7 @@ package loopback
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/xtls/xray-core/common/net"
@@ -67,5 +68,43 @@ func TestLoopbackDispatchGuards(t *testing.T) {
 	cancel()
 	if err := l.Process(ctx, &transport.Link{}, nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDispatchDiagnostics(t *testing.T) {
+	ctx, snapshot := WithDiagnostics(t.Context())
+	isolated, other := WithDiagnostics(ctx)
+	link := &transport.Link{}
+	failure := errors.New("rejected")
+	l := &Loopback{dispatcherInstance: &dispatchStub{err: failure}}
+	dispatch := func(ctx context.Context) error {
+		ob := &session.Outbound{Target: net.TCPDestination(net.LocalHostIP, 443)}
+		return l.Process(session.ContextWithOutbounds(ctx, []*session.Outbound{ob}), link, nil)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if !errors.Is(dispatch(canceled), context.Canceled) || l.Process(ctx, link, nil) == nil {
+		t.Fatal("accepted canceled or invalid request")
+	}
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			if !errors.Is(dispatch(ctx), failure) {
+				t.Error("dispatch error lost")
+			}
+			_ = snapshot()
+		})
+	}
+	wg.Wait()
+	_ = dispatch(isolated)
+	l.dispatcherInstance = &dispatchStub{}
+	if err := dispatch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshot(); got != (DiagnosticSnapshot{Canceled: 1, InvalidTarget: 1, DispatchErrors: 16}) {
+		t.Fatalf("unexpected counts %+v", got)
+	}
+	if got := other(); got != (DiagnosticSnapshot{DispatchErrors: 1}) {
+		t.Fatalf("unexpected isolated counts %+v", got)
 	}
 }

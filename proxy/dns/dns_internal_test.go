@@ -3,6 +3,9 @@ package dns
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
+	stdnet "net"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -14,6 +17,8 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -123,7 +128,83 @@ func TestOversizedLookup(t *testing.T) {
 		}}}
 		var replies bytes.Buffer
 		writer := &dnsproto.UDPWriter{Writer: buf.NewWriter(&replies)}
-		h.handleIPQuery(t.Context(), 1, dnsmessage.TypeA, "a.", writer, nil)
+		h.handleIPQuery(t.Context(), 1, dnsmessage.TypeA, "a.", writer, nil, nil)
 		require.Zero(t, replies.Len())
+	}
+}
+
+type testDialer struct {
+	internet.Dialer
+	conn stat.Connection
+}
+
+func (d testDialer) Dial(context.Context, net.Destination) (stat.Connection, error) {
+	if d.conn == nil {
+		return nil, io.ErrClosedPipe
+	}
+	return d.conn, nil
+}
+
+type failedWriter struct{}
+
+func (failedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	buf.ReleaseMulti(mb)
+	return io.ErrClosedPipe
+}
+
+func TestQueryDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		action RuleAction
+		typ    dnsmessage.Type
+		fail   bool
+		want   DiagnosticSnapshot
+	}{
+		{"answer", RuleAction_Hijack, dnsmessage.TypeA, false, DiagnosticSnapshot{Answered: 1}},
+		{"lookup error", RuleAction_Hijack, dnsmessage.TypeAAAA, true, DiagnosticSnapshot{QueryErrors: 1}},
+		{"drop", RuleAction_Drop, dnsmessage.TypeA, false, DiagnosticSnapshot{Dropped: 1}},
+		{"reject", RuleAction_Return, dnsmessage.TypeMX, false, DiagnosticSnapshot{Rejected: 1}},
+		{"fallback", RuleAction_Hijack, dnsmessage.TypeMX, false, DiagnosticSnapshot{Fallbacks: 1}},
+		{"failed fallback", RuleAction_Hijack, dnsmessage.TypeMX, true, DiagnosticSnapshot{FallbackErrors: 1}},
+		{"forward", RuleAction_Direct, dnsmessage.TypeMX, false, DiagnosticSnapshot{Forwarded: 1}},
+		{"failed forward", RuleAction_Direct, dnsmessage.TypeMX, true, DiagnosticSnapshot{ForwardErrors: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := &Handler{timeout: time.Minute, rules: []*DNSRule{{action: tc.action}}, client: lookupClient{lookup: func() ([]net.IP, uint32, error) {
+					if tc.fail {
+						return nil, 0, errors.New("lookup failed for private.example")
+					}
+					return []net.IP{net.IP{127, 0, 0, 1}}, 1, nil
+				}}}
+				ob := &session.Outbound{Target: net.UDPDestination(net.LocalHostIP, 53)}
+				base, other := WithDiagnostics(t.Context())
+				ctx, snapshot := WithDiagnostics(session.ContextWithOutbounds(base, []*session.Outbound{ob}))
+				ctx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				r, w := pipe.New()
+				defer func() { _ = w.Close() }()
+				link := &transport.Link{Reader: r, Writer: buf.Discard}
+				var dialer testDialer
+				if tc.fail {
+					link.Writer = failedWriter{}
+				} else if tc.action == RuleAction_Direct {
+					local, peer := stdnet.Pipe()
+					defer func() { _ = peer.Close() }()
+					dialer.conn = local
+					go func() { _, _ = peer.Read(make([]byte, 512)) }()
+				}
+				done := make(chan error, 1)
+				go func() { done <- h.Process(ctx, link, dialer) }()
+				require.NoError(t, w.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte{0}), queryPacket(t, tc.typ)}))
+				synctest.Wait()
+				cancel()
+				<-done
+				synctest.Wait()
+				tc.want.Queries, tc.want.Malformed = 2, 1
+				require.Equal(t, tc.want, snapshot())
+				require.Zero(t, other())
+			})
+		})
 	}
 }

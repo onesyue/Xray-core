@@ -80,3 +80,39 @@ func TestUDPWriterStop(t *testing.T) {
 	group.Wait()
 	require.ErrorIs(t, w.SendMessage(msg), io.ErrClosedPipe)
 }
+
+type packetQueue [][]byte
+
+func (q *packetQueue) Read(p []byte) (int, error) {
+	if len(*q) == 0 {
+		return 0, io.EOF
+	}
+	b := (*q)[0]
+	*q = (*q)[1:]
+	return copy(p, b), nil
+}
+
+func TestUDPFrameDiagnostics(t *testing.T) {
+	ctx, snapshot := WithDiagnostics(t.Context())
+	q := packetQueue{{0}, make([]byte, maxUDPFrame+1)}
+	add := func(addr string, id, count uint8, data string) {
+		msg := UDPMessage{Addr: addr, FragID: id, FragCount: count, Data: []byte(data)}
+		b := make([]byte, msg.Size())
+		require.Equal(t, len(b), msg.Serialize(b))
+		q = append(q, b)
+	}
+	add(":53", 0, 1, "x")
+	add("a:53", 0, 2, "abc")
+	add("a:53", 1, 2, "de")
+	add("a:53", 1, 2, "cd")
+	add("a:53", 0, 2, "ab")
+	r := &UDPReader{reader: &q, df: &Defragger{}, diag: diagnosticsFromContext(ctx)}
+	var data [4]byte
+	n, addr, err := r.ReadFrom(data[:])
+	require.NoError(t, err)
+	require.Equal(t, "a:53", addr.NetAddr())
+	require.Equal(t, "abcd", string(data[:n]))
+	_, _, err = r.ReadFrom(data[:])
+	require.ErrorIs(t, err, io.EOF)
+	require.Equal(t, DiagnosticSnapshot{FrameErrors: 4}, snapshot())
+}

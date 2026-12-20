@@ -42,11 +42,11 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 	validator := account.NewValidator()
 	for _, user := range config.Users {
 		if user == nil {
-			return nil, errors.New("missing hysteria user")
+			return nil, invalidUser(ctx)
 		}
 		u, err := user.ToMemoryUser()
 		if err != nil || userAccount(u) == nil {
-			return nil, errors.New("invalid hysteria user")
+			return nil, invalidUser(ctx)
 		}
 
 		if err := validator.Add(u); err != nil {
@@ -78,7 +78,7 @@ func userAccount(user *protocol.MemoryUser) *account.MemoryAccount {
 
 func (s *Server) AddUser(ctx context.Context, user *protocol.MemoryUser) error {
 	if userAccount(user) == nil {
-		return errors.New("invalid hysteria user")
+		return invalidUser(ctx)
 	}
 	return s.validator.Add(user)
 }
@@ -116,13 +116,14 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 	inbound.User = &protocol.MemoryUser{}
 
 	iConn := stat.TryUnwrapStatsConn(conn)
+	diag := diagnosticsFromContext(ctx)
 
 	if v, ok := iConn.(interface{ User() *protocol.MemoryUser }); ok {
 		user := v.User()
 		if user != nil {
 			a := userAccount(user)
 			if a == nil {
-				return errors.New("invalid hysteria user")
+				return invalidUser(ctx)
 			}
 			inbound.User = user
 			inbound.VlessRoute = a.VR
@@ -137,6 +138,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 		reader := &UDPReader{
 			reader: conn,
 			df:     &Defragger{},
+			diag:   diag,
 		}
 
 		b := buf.New()
@@ -159,6 +161,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 		writer := &UDPWriter{
 			writer: conn,
 			addr:   addr.NetAddr(),
+			diag:   diag,
 		}
 
 		return dispatcher.DispatchLink(ctx, *addr, &transport.Link{
@@ -176,6 +179,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 			return ctx.Err()
 		}
 		if err != nil {
+			diag.frameError()
 			log.Record(&log.AccessMessage{
 				From:   conn.RemoteAddr(),
 				To:     "",
@@ -190,6 +194,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 
 		dest, err := parseTarget(net.Network_TCP, addr)
 		if err != nil {
+			diag.frameError()
 			return err
 		}
 		ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
@@ -204,6 +209,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 		bufferedWriter := buf.NewBufferedWriter(buf.NewWriter(conn))
 		err = WriteTCPResponse(bufferedWriter, true, "")
 		if err != nil {
+			diag.frameError()
 			return errors.New("failed to write response").Base(err)
 		}
 		if err := bufferedWriter.SetBuffered(false); err != nil {

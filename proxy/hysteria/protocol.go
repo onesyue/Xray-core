@@ -2,17 +2,57 @@ package hysteria
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
 	"strings"
+	"sync/atomic"
 
 	"github.com/apernet/quic-go/quicvarint"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/hysteria"
 )
+
+// DiagnosticSnapshot contains only proxy-layer errors. AuthErrors counts
+// invalid user accounts here, not handshakes rejected by the transport.
+type DiagnosticSnapshot struct {
+	FrameErrors, AuthErrors uint64
+}
+
+type diagnosticKey struct{}
+type diagnosticCounters struct {
+	frames, auth atomic.Uint64
+}
+
+// WithDiagnostics enables counters for ctx and its descendants. The returned
+// function reads the counters without retaining frames or user information.
+func WithDiagnostics(ctx context.Context) (context.Context, func() DiagnosticSnapshot) {
+	d := new(diagnosticCounters)
+	return context.WithValue(ctx, diagnosticKey{}, d), func() DiagnosticSnapshot {
+		return DiagnosticSnapshot{FrameErrors: d.frames.Load(), AuthErrors: d.auth.Load()}
+	}
+}
+
+func diagnosticsFromContext(ctx context.Context) *diagnosticCounters {
+	d, _ := ctx.Value(diagnosticKey{}).(*diagnosticCounters)
+	return d
+}
+
+func (d *diagnosticCounters) frameError() {
+	if d != nil {
+		d.frames.Add(1)
+	}
+}
+
+func invalidUser(ctx context.Context) error {
+	if d := diagnosticsFromContext(ctx); d != nil {
+		d.auth.Add(1)
+	}
+	return errors.New("invalid hysteria user")
+}
 
 func validTarget(dest net.Destination) bool {
 	if (dest.Network != net.Network_TCP && dest.Network != net.Network_UDP) || dest.Port == 0 || dest.Address == nil {
