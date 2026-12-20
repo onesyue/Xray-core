@@ -2,12 +2,69 @@ package dispatcher
 
 import (
 	"context"
+	"io"
+	"reflect"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/features/stats"
 )
+
+// Diagnostics counts events across dispatchers. SniffMatches and SniffFallbacks
+// count final decisions, including metadata-only requests. MetadataFallbacks is
+// the subset of matches where only metadata identified the destination.
+// Writer events count each wrapper separately, including stacked wrappers.
+type Diagnostics struct {
+	QUIC, VLESSProfile                                                            SniffOutcomes
+	SniffMatches, SniffFallbacks, MetadataFallbacks                               uint64
+	RouteForced, RouteRule, RouteDefault, RouteMissing, DispatchRejected          uint64
+	WriterWrites, WriterErrors, WriterCloses, WriterCloseErrors, WriterInterrupts uint64
+}
+
+type diagnosticCounters struct {
+	quic, vlessProfile                                                            sniffCounters
+	sniffMatches, sniffFallbacks, metadataFallbacks                               atomic.Uint64
+	routeForced, routeRule, routeDefault, routeMissing, dispatchRejected          atomic.Uint64
+	writerWrites, writerErrors, writerCloses, writerCloseErrors, writerInterrupts atomic.Uint64
+}
+
+var diagnostics atomic.Pointer[diagnosticCounters]
+
+// SetDiagnosticsEnabled opts into process-wide counters. Disabling discards
+// the current counters. In-flight updates cannot leak into a later interval.
+func SetDiagnosticsEnabled(enabled bool) {
+	if !enabled {
+		diagnostics.Store(nil)
+	} else if diagnostics.Load() == nil {
+		diagnostics.CompareAndSwap(nil, new(diagnosticCounters))
+	}
+}
+
+// SnapshotDiagnostics reads each counter independently and returns zero while disabled.
+func SnapshotDiagnostics() Diagnostics {
+	c := diagnostics.Load()
+	if c == nil {
+		return Diagnostics{}
+	}
+	return Diagnostics{
+		QUIC: c.quic.snapshot(), VLESSProfile: c.vlessProfile.snapshot(),
+		SniffMatches: c.sniffMatches.Load(), SniffFallbacks: c.sniffFallbacks.Load(),
+		MetadataFallbacks: c.metadataFallbacks.Load(),
+		RouteForced:       c.routeForced.Load(), RouteRule: c.routeRule.Load(),
+		RouteDefault: c.routeDefault.Load(), RouteMissing: c.routeMissing.Load(),
+		DispatchRejected: c.dispatchRejected.Load(),
+		WriterWrites:     c.writerWrites.Load(), WriterErrors: c.writerErrors.Load(),
+		WriterCloses: c.writerCloses.Load(), WriterCloseErrors: c.writerCloseErrors.Load(),
+		WriterInterrupts: c.writerInterrupts.Load(),
+	}
+}
+
+// An interface holding a nil endpoint pointer is non-nil.
+func nilEndpoint(v any) bool {
+	return v == nil || (reflect.ValueOf(v).Kind() == reflect.Pointer && reflect.ValueOf(v).IsNil())
+}
 
 // WriterUnwrapper is implemented by transparent dispatcher wrappers. Raw
 // splice code must not depend on a counter being the outermost concrete writer.
@@ -21,26 +78,73 @@ type SizeStatWriter struct {
 }
 
 func (w *SizeStatWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	w.Counter.Add(int64(mb.Len()))
-	return w.Writer.WriteMultiBuffer(mb)
+	if w == nil {
+		return writeStats(nil, nil, mb)
+	}
+	return writeStats(w.Writer, w.Counter, mb)
 }
 
-func (w *SizeStatWriter) Close() error {
-	return common.Close(w.Writer)
+func (w *SizeStatWriter) Close() error { return closeStats(w.UnwrapWriter()) }
+func (w *SizeStatWriter) Interrupt()   { interruptStats(w.UnwrapWriter()) }
+func (w *SizeStatWriter) UnwrapWriter() buf.Writer {
+	if w == nil {
+		return nil
+	}
+	return w.Writer
 }
 
-func (w *SizeStatWriter) Interrupt() {
-	common.Interrupt(w.Writer)
+func writeStats(writer buf.Writer, counter stats.Counter, mb buf.MultiBuffer) error {
+	c := diagnostics.Load()
+	var err error
+	if nilEndpoint(writer) {
+		buf.ReleaseMulti(mb)
+		err = io.ErrClosedPipe
+	} else {
+		// Existing traffic counters charge attempted bytes, even on write failure.
+		if counter != nil {
+			counter.Add(int64(mb.Len()))
+		}
+		err = writer.WriteMultiBuffer(mb)
+	}
+	if c != nil {
+		c.writerWrites.Add(1)
+		if err != nil {
+			c.writerErrors.Add(1)
+		}
+	}
+	return err
 }
 
-func (w *SizeStatWriter) UnwrapWriter() buf.Writer { return w.Writer }
+func closeStats(writer buf.Writer) error {
+	c := diagnostics.Load()
+	var err error
+	if !nilEndpoint(writer) {
+		err = common.Close(writer)
+	}
+	if c != nil {
+		c.writerCloses.Add(1)
+		if err != nil {
+			c.writerCloseErrors.Add(1)
+		}
+	}
+	return err
+}
+
+func interruptStats(writer buf.Writer) {
+	if c := diagnostics.Load(); c != nil {
+		c.writerInterrupts.Add(1)
+	}
+	if !nilEndpoint(writer) {
+		common.Interrupt(writer)
+	}
+}
 
 // FindSizeStatCounter returns Xray's built-in per-user counter through any
 // transparent writer wrappers. The bounded walk also protects against an
 // accidentally cyclic wrapper implementation.
 func FindSizeStatCounter(writer buf.Writer) stats.Counter {
 	for range 16 {
-		if w, ok := writer.(*SizeStatWriter); ok {
+		if w, ok := writer.(*SizeStatWriter); ok && w != nil {
 			return w.Counter
 		}
 		w, ok := writer.(WriterUnwrapper)
@@ -61,7 +165,7 @@ func FindSizeStatCounter(writer buf.Writer) stats.Counter {
 // so selecting a fixed session uplink/downlink field is unsafe.
 func FindAccountingCounter(writer buf.Writer) stats.Counter {
 	for range 16 {
-		if w, ok := writer.(*AccountingWriter); ok {
+		if w, ok := writer.(*AccountingWriter); ok && w != nil {
 			return w.Counter
 		}
 		w, ok := writer.(WriterUnwrapper)
@@ -85,15 +189,18 @@ type AccountingWriter struct {
 }
 
 func (w *AccountingWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	if w.Counter != nil {
-		w.Counter.Add(int64(mb.Len()))
+	if w == nil {
+		return writeStats(nil, nil, mb)
 	}
-	return w.Writer.WriteMultiBuffer(mb)
+	return writeStats(w.Writer, w.Counter, mb)
 }
 
-func (w *AccountingWriter) Close() error { return common.Close(w.Writer) }
-func (w *AccountingWriter) Interrupt()   { common.Interrupt(w.Writer) }
+func (w *AccountingWriter) Close() error { return closeStats(w.UnwrapWriter()) }
+func (w *AccountingWriter) Interrupt()   { interruptStats(w.UnwrapWriter()) }
 func (w *AccountingWriter) UnwrapWriter() buf.Writer {
+	if w == nil {
+		return nil
+	}
 	return w.Writer
 }
 
@@ -105,6 +212,9 @@ type AccountingReader struct {
 }
 
 func (r *AccountingReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	if r == nil || nilEndpoint(r.Reader) {
+		return nil, io.ErrClosedPipe
+	}
 	mb, err := r.Reader.ReadMultiBuffer()
 	if r.Counter != nil {
 		r.Counter.Add(int64(mb.Len()))
@@ -113,6 +223,9 @@ func (r *AccountingReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 }
 
 func (r *AccountingReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) {
+	if r == nil || nilEndpoint(r.Reader) {
+		return nil, io.ErrClosedPipe
+	}
 	mb, err := r.Reader.ReadMultiBufferTimeout(d)
 	if r.Counter != nil {
 		r.Counter.Add(int64(mb.Len()))
@@ -121,20 +234,48 @@ func (r *AccountingReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuf
 }
 
 func (r *AccountingReader) ReturnAnError(err error) {
+	if r == nil || nilEndpoint(r.Reader) {
+		return
+	}
 	if v, ok := r.Reader.(interface{ ReturnAnError(error) }); ok {
 		v.ReturnAnError(err)
 	}
 }
 
 func (r *AccountingReader) Recover() error {
+	if r == nil || nilEndpoint(r.Reader) {
+		return io.ErrClosedPipe
+	}
 	if v, ok := r.Reader.(interface{ Recover() error }); ok {
 		return v.Recover()
 	}
 	return nil
 }
 
-func (r *AccountingReader) Close() error { return common.Close(r.Reader) }
-func (r *AccountingReader) Interrupt()   { common.Interrupt(r.Reader) }
+func (r *AccountingReader) Close() error {
+	if r == nil || nilEndpoint(r.Reader) {
+		return nil
+	}
+	return common.Close(r.Reader)
+}
+func (r *AccountingReader) Interrupt() {
+	if r != nil {
+		interruptReader(r.Reader)
+	}
+}
+
+// TimeoutWrapperReader may still have a read in flight after a timeout.
+// Interrupt its source without touching the wrapper's pending read state.
+func interruptReader(reader buf.Reader) {
+	for !nilEndpoint(reader) {
+		w, ok := reader.(*buf.TimeoutWrapperReader)
+		if !ok {
+			common.Interrupt(reader)
+			return
+		}
+		reader = w.Reader
+	}
+}
 
 // SplicePacer is implemented by an embedder-owned writer that enforces a
 // per-credential byte rate on the buffered path. Raw splice bypasses every
