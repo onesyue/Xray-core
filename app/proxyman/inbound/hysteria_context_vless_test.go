@@ -5,7 +5,8 @@ package inbound
 import "testing"
 
 func TestVLESSProfileUsesTransportNeutralListenContext(t *testing.T) {
-	if ctx := roleInboundListenContext(nil); ctx == nil {
-		t.Fatal("roleInboundListenContext returned nil")
+	ctx, snapshot := WithDiagnostics(t.Context())
+	if listen := roleInboundListenContext(nil, diagnosticsFromContext(ctx)); listen == nil || snapshot().HysteriaBindings != 0 {
+		t.Fatal("VLESS listen context must remain transport-neutral")
 	}
 }

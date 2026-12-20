@@ -3,6 +3,7 @@ package inbound
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/app/proxyman/internal/handlers"
@@ -13,7 +14,83 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/inbound"
+	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/transport"
 )
+
+// DiagnosticSnapshot contains totals for all inbound workers sharing a context.
+// Counts are sampled independently. ProcessErrors counts protocol failures,
+// including any dispatch errors propagated by the protocol.
+type DiagnosticSnapshot struct {
+	WorkerStarts, WorkerStartErrors uint64
+	WorkerStops, WorkerStopErrors   uint64
+	DispatchErrors, ProcessErrors   uint64
+	HysteriaBindings                uint64
+}
+
+type diagnosticsKey struct{}
+
+type diagnostics struct {
+	starts, startErrors           atomic.Uint64
+	stops, stopErrors             atomic.Uint64
+	dispatchErrors, processErrors atomic.Uint64
+	hysteriaBindings              atomic.Uint64
+}
+
+// WithDiagnostics enables aggregate counters for handlers created with the
+// returned context (e.g. via core.NewWithContext). Each call is independent.
+func WithDiagnostics(ctx context.Context) (context.Context, func() DiagnosticSnapshot) {
+	d := new(diagnostics)
+	return context.WithValue(nonNilContext(ctx), diagnosticsKey{}, d), func() DiagnosticSnapshot {
+		return DiagnosticSnapshot{
+			WorkerStarts: d.starts.Load(), WorkerStartErrors: d.startErrors.Load(),
+			WorkerStops: d.stops.Load(), WorkerStopErrors: d.stopErrors.Load(),
+			DispatchErrors: d.dispatchErrors.Load(), ProcessErrors: d.processErrors.Load(),
+			HysteriaBindings: d.hysteriaBindings.Load(),
+		}
+	}
+}
+
+func nonNilContext(ctx context.Context) context.Context {
+	if handlers.IsNil(ctx) {
+		return context.Background()
+	}
+	return ctx
+}
+
+func diagnosticsFromContext(ctx context.Context) *diagnostics {
+	d, _ := nonNilContext(ctx).Value(diagnosticsKey{}).(*diagnostics)
+	return d
+}
+
+// Wrap the shared dispatcher once, and only when diagnostics are enabled.
+type diagnosticDispatcher struct {
+	routing.Dispatcher
+	counters *diagnostics
+}
+
+func withDiagnosticDispatcher(ctx context.Context, dispatcher routing.Dispatcher) routing.Dispatcher {
+	if d := diagnosticsFromContext(ctx); d != nil {
+		return &diagnosticDispatcher{Dispatcher: dispatcher, counters: d}
+	}
+	return dispatcher
+}
+
+func (d *diagnosticDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+	link, err := d.Dispatcher.Dispatch(ctx, dest)
+	if err != nil {
+		d.counters.dispatchErrors.Add(1)
+	}
+	return link, err
+}
+
+func (d *diagnosticDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
+	err := d.Dispatcher.DispatchLink(ctx, dest, link)
+	if err != nil {
+		d.counters.dispatchErrors.Add(1)
+	}
+	return err
+}
 
 // Manager manages all inbound handlers.
 type Manager struct {
@@ -254,7 +331,7 @@ func (m *Manager) closeHandlers() error {
 
 // NewHandler creates a new inbound.Handler based on the given config.
 func NewHandler(ctx context.Context, config *core.InboundHandlerConfig) (inbound.Handler, error) {
-	if config == nil || config.ReceiverSettings == nil || config.ProxySettings == nil {
+	if handlers.IsNil(ctx) || config == nil || config.ReceiverSettings == nil || config.ProxySettings == nil {
 		return nil, errors.New("入站处理器配置不完整")
 	}
 	rawReceiverSettings, err := config.ReceiverSettings.GetInstance()
