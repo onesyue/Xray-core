@@ -10,10 +10,18 @@ import (
 	"github.com/xtls/xray-core/transport/internet/hysteria"
 )
 
-func roleInboundListenContext(inbound proxy.Inbound) context.Context {
+func roleInboundListenContext(inbound proxy.Inbound, d *diagnostics) context.Context {
 	ctx := context.Background()
-	if server, ok := inbound.(*hysteria_proxy.Server); ok {
-		ctx = hysteria.ContextWithValidator(ctx, server.HysteriaInboundValidator())
+	server, _ := inbound.(*hysteria_proxy.Server)
+	if server == nil {
+		return ctx
 	}
-	return ctx
+	validator := server.HysteriaInboundValidator()
+	if validator == nil {
+		return ctx
+	}
+	if d != nil {
+		d.hysteriaBindings.Add(1)
+	}
+	return hysteria.ContextWithValidator(ctx, validator)
 }

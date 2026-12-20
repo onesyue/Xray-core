@@ -8,4 +8,6 @@ import (
 	"github.com/xtls/xray-core/proxy"
 )
 
-func roleInboundListenContext(_ proxy.Inbound) context.Context { return context.Background() }
+func roleInboundListenContext(_ proxy.Inbound, _ *diagnostics) context.Context {
+	return context.Background()
+}
