@@ -2,10 +2,12 @@ package loopback
 
 import (
 	"context"
+	"strings"
 
 	proxyman "github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/routing"
@@ -19,6 +21,23 @@ type Loopback struct {
 	dispatcherInstance routing.Dispatcher
 }
 
+func validTarget(dest net.Destination) bool {
+	if dest.Address == nil {
+		return false
+	}
+	if dest.Network == net.Network_UNIX {
+		return dest.Address.Family().IsDomain() && dest.Address.Domain() != ""
+	}
+	if (dest.Network != net.Network_TCP && dest.Network != net.Network_UDP) || dest.Port == 0 {
+		return false
+	}
+	if dest.Address.Family().IsDomain() {
+		host := dest.Address.Domain()
+		return host != "" && !strings.ContainsAny(host, " \t\r\n\x00")
+	}
+	return true
+}
+
 func (l *Loopback) Process(ctx context.Context, link *transport.Link, _ internet.Dialer) error {
 	if err := ctx.Err(); err != nil && !session.TimeoutOnlyFromContext(ctx) {
 		return err
@@ -28,13 +47,15 @@ func (l *Loopback) Process(ctx context.Context, link *transport.Link, _ internet
 		return errors.New("target not specified.")
 	}
 	ob := outbounds[len(outbounds)-1]
-	if ob == nil || !ob.Target.IsValid() || ob.Target.Address == nil {
+	if ob == nil || !validTarget(ob.Target) {
 		return errors.New("target not specified.")
+	}
+	if l.dispatcherInstance == nil || link == nil {
+		return errors.New("missing loopback dispatcher or link")
 	}
 	ob.Name = "loopback"
 	destination := ob.Target
 
-	errors.LogInfo(ctx, "opening connection to ", destination)
 	content := new(session.Content)
 	content.SkipDNSResolve = true
 	content.SniffingRequest = l.sniffingRequest
@@ -57,6 +78,9 @@ func (l *Loopback) Process(ctx context.Context, link *transport.Link, _ internet
 }
 
 func (l *Loopback) init(config *Config, dispatcherInstance routing.Dispatcher) error {
+	if config == nil {
+		return errors.New("missing loopback config")
+	}
 	l.dispatcherInstance = dispatcherInstance
 	l.inboundTag = config.InboundTag
 	if config.Sniffing.GetEnabled() {
