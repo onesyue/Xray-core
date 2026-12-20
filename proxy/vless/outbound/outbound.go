@@ -53,15 +53,25 @@ type Handler struct {
 	cone          bool
 	encryption    *encryption.ClientInstance
 	reverse       *Reverse
+	pre           *preConnector
+}
 
-	testpre  uint32
-	initpre  sync.Once
-	preConns chan *ConnExpire
+type preConnector struct {
+	workers uint32
+	once    sync.Once
+	ctx     context.Context
+	cancel  context.CancelFunc
+	conns   chan *preConnection
 }
 
 type ConnExpire struct {
 	Conn   stat.Connection
 	Expire time.Time
+}
+
+type preConnection struct {
+	ConnExpire
+	cancel context.CancelFunc
 }
 
 // New creates a new VLess outbound handler.
@@ -124,17 +134,17 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 			time.Sleep(2 * time.Second)
 			handler.reverse.Start()
 		}()
+	} else if a.Testpre > 0 {
+		handler.pre = newPreConnector(a.Testpre)
 	}
-
-	handler.testpre = a.Testpre
 
 	return handler, nil
 }
 
 // Close implements common.Closable.Close().
 func (h *Handler) Close() error {
-	if h.preConns != nil {
-		close(h.preConns)
+	if h.pre != nil {
+		h.pre.cancel()
 	}
 	if h.reverse != nil {
 		return h.reverse.Close()
@@ -142,11 +152,93 @@ func (h *Handler) Close() error {
 	return nil
 }
 
+func newPreConnector(workers uint32) *preConnector {
+	// Preconnections outlive individual requests and are owned by the handler.
+	ctx, cancel := context.WithCancel(context.Background())
+	return &preConnector{workers: workers, ctx: ctx, cancel: cancel, conns: make(chan *preConnection)}
+}
+
+func (p *preConnector) run(dialer internet.Dialer, dest net.Destination) {
+	ctx := xctx.ContextWithID(context.Background(), session.NewID())
+	// Keep a panicking dialer from stranding waiters without a producer.
+	defer func() {
+		if recover() != nil {
+			p.cancel()
+			errors.LogError(ctx, "pre-connect worker panicked")
+		}
+	}()
+	for p.ctx.Err() == nil {
+		// Some transports keep the dial context for the lifetime of the stream.
+		// Stop forwarding shutdown once the dial completes.
+		dialCtx, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(p.ctx, cancel)
+		conn, err := dialer.Dial(dialCtx, dest)
+		stop()
+		if err != nil {
+			cancel()
+			if p.ctx.Err() != nil {
+				return
+			}
+			errors.LogWarningInner(ctx, err, "pre-connect failed")
+			continue
+		}
+
+		// Ownership transfers only when a request accepts the connection.
+		ready := &preConnection{
+			ConnExpire: ConnExpire{Conn: conn, Expire: time.Now().Add(2 * time.Minute)},
+			cancel:     cancel,
+		}
+		select {
+		case <-p.ctx.Done():
+			cancel()
+			conn.Close()
+			return
+		case p.conns <- ready:
+		}
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+func (p *preConnector) take(ctx context.Context, dialer internet.Dialer, dest net.Destination) (*preConnection, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if p.ctx.Err() != nil {
+		return nil, errors.New("closed handler")
+	}
+	p.once.Do(func() {
+		for range p.workers {
+			go p.run(dialer, dest)
+		}
+	})
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-p.ctx.Done():
+			return nil, errors.New("closed handler")
+		case ready := <-p.conns:
+			if ctx.Err() == nil && p.ctx.Err() == nil && time.Now().Before(ready.Expire) {
+				return ready, nil
+			}
+			ready.cancel()
+			ready.Conn.Close()
+		}
+	}
+}
+
 // Process implements proxy.Outbound.Process().
 func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 {
+		return errors.New("target not specified")
+	}
 	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() && ob.Target.Address.String() != "v1.rvs.cool" {
+	if ob == nil || ob.Target.Address == nil || (!ob.Target.IsValid() && ob.Target.Address.String() != "v1.rvs.cool") {
 		return errors.New("target not specified")
 	}
 	ob.Name = "vless"
@@ -154,39 +246,14 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	rec := h.server
 	var conn stat.Connection
 
-	if h.testpre > 0 && h.reverse == nil {
-		h.initpre.Do(func() {
-			h.preConns = make(chan *ConnExpire)
-			for range h.testpre { // TODO: randomize
-				go func() {
-					defer func() { recover() }()
-					ctx := xctx.ContextWithID(context.Background(), session.NewID())
-					for {
-						conn, err := dialer.Dial(ctx, rec.Destination)
-						if err != nil {
-							errors.LogWarningInner(ctx, err, "pre-connect failed")
-							continue
-						}
-						h.preConns <- &ConnExpire{Conn: conn, Expire: time.Now().Add(time.Minute * 2)} // TODO: customize & randomize
-						time.Sleep(time.Millisecond * 200)                                             // TODO: customize & randomize
-					}
-				}()
-			}
-		})
-		for {
-			connTime := <-h.preConns
-			if connTime == nil {
-				return errors.New("closed handler")
-			}
-			if time.Now().Before(connTime.Expire) {
-				conn = connTime.Conn
-				break
-			}
-			connTime.Conn.Close()
+	if h.pre != nil {
+		ready, err := h.pre.take(ctx, dialer, rec.Destination)
+		if err != nil {
+			return err
 		}
-	}
-
-	if conn == nil {
+		defer ready.cancel()
+		conn = ready.Conn
+	} else {
 		if err := retry.ExponentialBackoff(5, 200).On(func() error {
 			var err error
 			conn, err = dialer.Dial(ctx, rec.Destination)

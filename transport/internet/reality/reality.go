@@ -145,6 +145,13 @@ func (c *UConn) VerifyPeerCertificate(rawCerts [][]byte, verifiedChains [][]*x50
 }
 
 func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destination) (net.Conn, error) {
+	// A completed handshake hands the socket to the caller or the spider.
+	handshakeComplete := false
+	defer func() {
+		if !handshakeComplete {
+			c.Close()
+		}
+	}()
 	localAddr := c.LocalAddr().String()
 	uConn := &UConn{
 		Config: config,
@@ -166,7 +173,9 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 	}
 	uConn.UConn = utls.UClient(c, utlsConfig, *fingerprint)
 	{
-		uConn.BuildHandshakeState()
+		if err := uConn.BuildHandshakeState(); err != nil {
+			return nil, err
+		}
 		hello := uConn.HandshakeState.Hello
 		hello.SessionId = make([]byte, 32)
 		copy(hello.Raw[39:], hello.SessionId) // the fixed location of `Session ID`
@@ -206,6 +215,7 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 	if err := uConn.HandshakeContext(ctx); err != nil {
 		return nil, err
 	}
+	handshakeComplete = true
 	if config.Show {
 		fmt.Printf("REALITY localAddr: %v\tuConn.Verified: %v\n", localAddr, uConn.Verified)
 	}

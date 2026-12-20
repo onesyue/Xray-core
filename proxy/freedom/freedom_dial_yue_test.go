@@ -384,3 +384,32 @@ func TestFreedomAsIsSkipsUpfrontDefaultResolverAndPreservesPreSYNPrivateBlock(t 
 		t.Fatalf("private loopback listener accepted %d connection(s), want 0 (pre-SYN Control block failed)", got)
 	}
 }
+
+func TestFreedomRejectsMissingSessionBeforeDial(t *testing.T) {
+	dest := net.TCPDestination(net.LocalHostIP, 443)
+	withoutInbound := freedomSessionCtx(t.Context(), "", dest)
+	for _, tc := range []struct {
+		name    string
+		ctx     context.Context
+		version uint32
+	}{
+		{"no outbound", t.Context(), 0},
+		{"nil outbound", session.ContextWithOutbounds(t.Context(), []*session.Outbound{nil}), 0},
+		{"missing address", freedomSessionCtx(t.Context(), "", net.TCPDestination(nil, 443)), 0},
+		{"PROXY v1 missing inbound", withoutInbound, 1},
+		{"PROXY v2 missing inbound", withoutInbound, 2},
+		{"PROXY missing source address", session.ContextWithInbound(withoutInbound, &session.Inbound{
+			Source: net.TCPDestination(nil, 1234),
+		}), 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFreedomHandlerForTest(t, &Config{ProxyProtocol: tc.version})
+			dialer := &scriptedDialer{fn: func(int32, context.Context, net.Destination) (stat.Connection, error) {
+				return nil, syscall.ECONNREFUSED
+			}}
+			if err := h.Process(tc.ctx, newClosedPipeLink(), dialer); err == nil || dialer.calls.Load() != 0 {
+				t.Fatalf("Process error = %v, dial attempts = %d, want rejection before dial", err, dialer.calls.Load())
+			}
+		})
+	}
+}

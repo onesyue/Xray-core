@@ -61,14 +61,17 @@ func TestBlackholeCustomResponse(t *testing.T) {
 
 	reader, writer := pipe.New(pipe.WithoutSizeLimit())
 	var actual buf.MultiBuffer
-	var rerr error
+	readDone := make(chan error, 1)
 	go func() {
-		actual, rerr = reader.ReadMultiBuffer()
+		var err error
+		actual, err = reader.ReadMultiBuffer()
+		readDone <- err
 	}()
 
 	link := transport.Link{Reader: reader, Writer: writer}
 	common.Must(handler.Process(ctx, &link, nil))
-	common.Must(rerr)
+	common.Must(<-readDone)
+	defer buf.ReleaseMulti(actual)
 
 	if actual.String() != string(expected) {
 		t.Errorf("custom response mismatch")

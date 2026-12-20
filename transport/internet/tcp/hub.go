@@ -24,25 +24,24 @@ type Listener struct {
 	tlsConfig       *gotls.Config
 	realityConfig   *goreality.Config
 	authConfig      internet.ConnectionAuthenticator
-	config          *Config
 	addConn         internet.ConnHandler
 }
 
 // ListenTCP creates a new Listener based on configurations.
 func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSettings *internet.MemoryStreamConfig, handler internet.ConnHandler) (internet.Listener, error) {
+	tcpSettings, auth, err := parseTCPSettings(streamSettings)
+	if err != nil {
+		return nil, err
+	}
 	l := &Listener{
-		addConn: handler,
+		addConn:    handler,
+		authConfig: auth,
 	}
-	tcpSettings := streamSettings.ProtocolSettings.(*Config)
-	l.config = tcpSettings
-	if l.config != nil {
-		if streamSettings.SocketSettings == nil {
-			streamSettings.SocketSettings = &internet.SocketConfig{}
-		}
-		streamSettings.SocketSettings.AcceptProxyProtocol = l.config.AcceptProxyProtocol || streamSettings.SocketSettings.AcceptProxyProtocol
+	if streamSettings.SocketSettings == nil {
+		streamSettings.SocketSettings = &internet.SocketConfig{}
 	}
+	streamSettings.SocketSettings.AcceptProxyProtocol = tcpSettings.AcceptProxyProtocol || streamSettings.SocketSettings.AcceptProxyProtocol
 	var listener net.Listener
-	var err error
 	var addr net.Addr
 	if port == net.Port(0) { // unix
 		addr = &net.UnixAddr{Name: address.Domain(), Net: "unix"}
@@ -71,18 +70,6 @@ func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSe
 	if config := reality.ConfigFromStreamSettings(streamSettings); config != nil {
 		l.realityConfig = config.GetREALITYConfig()
 		go goreality.DetectPostHandshakeRecordsLens(l.realityConfig)
-	}
-
-	if tcpSettings.HeaderSettings != nil {
-		headerConfig, err := tcpSettings.HeaderSettings.GetInstance()
-		if err != nil {
-			return nil, errors.New("invalid header settings").Base(err)
-		}
-		auth, err := internet.CreateConnectionAuthenticator(headerConfig)
-		if err != nil {
-			return nil, errors.New("invalid header settings.").Base(err)
-		}
-		l.authConfig = auth
 	}
 
 	// Default listeners keep their historical lifetime behavior. Only the new
