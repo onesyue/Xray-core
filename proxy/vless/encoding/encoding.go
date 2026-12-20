@@ -26,6 +26,15 @@ var addrParser = protocol.NewAddressParser(
 	protocol.PortThenAddress(),
 )
 
+// writeFrame must not report success for a partial header or packet.
+func writeFrame(w io.Writer, frame []byte) error {
+	n, err := w.Write(frame)
+	if err == nil && n != len(frame) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
 // EncodeRequestHeader writes encoded request header into the given writer.
 func EncodeRequestHeader(writer io.Writer, request *protocol.RequestHeader, requestAddons *Addons) error {
 	buffer := buf.StackNew()
@@ -53,7 +62,7 @@ func EncodeRequestHeader(writer io.Writer, request *protocol.RequestHeader, requ
 		}
 	}
 
-	if _, err := writer.Write(buffer.Bytes()); err != nil {
+	if err := writeFrame(writer, buffer.Bytes()); err != nil {
 		return errors.New("failed to write request header").Base(err)
 	}
 
@@ -182,7 +191,7 @@ func EncodeResponseHeader(writer io.Writer, request *protocol.RequestHeader, res
 		return errors.New("failed to encode response header addons").Base(err)
 	}
 
-	if _, err := writer.Write(buffer.Bytes()); err != nil {
+	if err := writeFrame(writer, buffer.Bytes()); err != nil {
 		return errors.New("failed to write response header").Base(err)
 	}
 
@@ -212,31 +221,30 @@ func DecodeResponseHeader(reader io.Reader, request *protocol.RequestHeader) (*A
 
 // XtlsRead can switch to splice copy
 func XtlsRead(reader buf.Reader, writer buf.Writer, timer *signal.ActivityTimer, conn net.Conn, trafficState *proxy.TrafficState, isUplink bool, ctx context.Context) error {
-	err := func() error {
-		for {
-			if isUplink && trafficState.Inbound.UplinkReaderDirectCopy || !isUplink && trafficState.Outbound.DownlinkReaderDirectCopy {
-				var writerConn net.Conn
-				var inTimer *signal.ActivityTimer
-				if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Conn != nil {
-					writerConn = inbound.Conn
-					inTimer = inbound.Timer
-				}
-				return proxy.CopyRawConnIfExist(ctx, conn, writerConn, writer, timer, inTimer)
+	for {
+		if isUplink && trafficState.Inbound.UplinkReaderDirectCopy || !isUplink && trafficState.Outbound.DownlinkReaderDirectCopy {
+			var writerConn net.Conn
+			var inTimer *signal.ActivityTimer
+			if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Conn != nil {
+				writerConn = inbound.Conn
+				inTimer = inbound.Timer
 			}
-			buffer, err := reader.ReadMultiBuffer()
-			if !buffer.IsEmpty() {
-				timer.Update()
-				if werr := writer.WriteMultiBuffer(buffer); werr != nil {
-					return werr
-				}
-			}
-			if err != nil {
-				return err
+			return proxy.CopyRawConnIfExist(ctx, conn, writerConn, writer, timer, inTimer)
+		}
+		buffer, err := reader.ReadMultiBuffer()
+		if buffer.IsEmpty() {
+			buf.ReleaseMulti(buffer)
+		} else {
+			timer.Update()
+			if werr := writer.WriteMultiBuffer(buffer); werr != nil {
+				return werr
 			}
 		}
-	}()
-	if err != nil && errors.Cause(err) != io.EOF {
-		return err
+		if err != nil {
+			if errors.Cause(err) == io.EOF {
+				return nil
+			}
+			return err
+		}
 	}
-	return nil
 }
