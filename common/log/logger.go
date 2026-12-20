@@ -4,11 +4,11 @@ import (
 	"io"
 	"log"
 	"os"
+	"reflect"
+	"sync"
 	"time"
 
 	"github.com/xtls/xray-core/common/platform"
-	"github.com/xtls/xray-core/common/signal/done"
-	"github.com/xtls/xray-core/common/signal/semaphore"
 )
 
 // Writer is the interface for writing logs.
@@ -22,13 +22,14 @@ type WriterCreator func() Writer
 
 type generalLogger struct {
 	creator WriterCreator
-	buffer  chan Message
-	access  *semaphore.Instance
-	done    *done.Instance
+
+	mu      sync.Mutex
+	buffer  chan Message // nil after Close
+	running bool
 }
 
 type serverityLogger struct {
-	inner    *generalLogger
+	inner    Handler
 	logLevel Severity
 }
 
@@ -37,21 +38,12 @@ func NewLogger(logWriterCreator WriterCreator) Handler {
 	return &generalLogger{
 		creator: logWriterCreator,
 		buffer:  make(chan Message, 128),
-		access:  semaphore.New(1),
-		done:    done.New(),
 	}
 }
 
 func ReplaceWithSeverityLogger(serverity Severity) {
-	w := CreateStdoutLogWriter()
-	g := &generalLogger{
-		creator: w,
-		buffer:  make(chan Message, 128),
-		access:  semaphore.New(1),
-		done:    done.New(),
-	}
 	s := &serverityLogger{
-		inner:    g,
+		inner:    NewLogger(CreateStdoutLogWriter()),
 		logLevel: serverity,
 	}
 	RegisterHandler(s)
@@ -72,25 +64,42 @@ func (l *serverityLogger) Severity() Severity {
 	return l.logLevel
 }
 
-func (l *generalLogger) run() {
-	defer l.access.Signal()
+func (l *generalLogger) run(buffer <-chan Message) {
+	for {
+		writer := l.creator()
+		if v := reflect.ValueOf(writer); v.Kind() == reflect.Pointer && v.IsNil() {
+			writer = nil
+		}
+		if writer != nil {
+			writeLogs(writer, buffer)
+		}
 
+		// An enqueue can race idle shutdown, including a slow writer.Close.
+		// Check the queue and retire atomically with respect to Handle.
+		// If opening failed, wait for another Handle rather than spinning.
+		l.mu.Lock()
+		if writer == nil || len(buffer) == 0 {
+			l.running = false
+			l.mu.Unlock()
+			return
+		}
+		l.mu.Unlock()
+	}
+}
+
+func writeLogs(writer Writer, buffer <-chan Message) {
+	defer writer.Close()
 	dataWritten := false
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 
-	logger := l.creator()
-	if logger == nil {
-		return
-	}
-	defer logger.Close()
-
 	for {
 		select {
-		case <-l.done.Wait():
-			return
-		case msg := <-l.buffer:
-			logger.Write(msg.String() + platform.LineSeparator())
+		case msg, ok := <-buffer:
+			if !ok {
+				return
+			}
+			writer.Write(msg.String() + platform.LineSeparator())
 			dataWritten = true
 		case <-ticker.C:
 			if !dataWritten {
@@ -102,20 +111,32 @@ func (l *generalLogger) run() {
 }
 
 func (l *generalLogger) Handle(msg Message) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.buffer == nil || l.creator == nil || msg == nil {
+		return
+	}
 	select {
 	case l.buffer <- msg:
 	default:
 	}
 
-	select {
-	case <-l.access.Wait():
-		go l.run()
-	default:
+	if !l.running {
+		l.running = true
+		go l.run(l.buffer)
 	}
 }
 
+// Close stops accepting messages. The worker drains the queue and closes the
+// writer asynchronously so a blocked write cannot stall the caller.
 func (l *generalLogger) Close() error {
-	return l.done.Close()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.buffer != nil {
+		close(l.buffer)
+		l.buffer = nil
+	}
+	return nil
 }
 
 type consoleLogWriter struct {
@@ -123,8 +144,7 @@ type consoleLogWriter struct {
 }
 
 func (w *consoleLogWriter) Write(s string) error {
-	w.logger.Print(s)
-	return nil
+	return w.logger.Output(2, s)
 }
 
 func (w *consoleLogWriter) Close() error {
@@ -137,8 +157,7 @@ type fileLogWriter struct {
 }
 
 func (w *fileLogWriter) Write(s string) error {
-	w.logger.Print(s)
-	return nil
+	return w.logger.Output(2, s)
 }
 
 func (w *fileLogWriter) Close() error {

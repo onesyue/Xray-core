@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	glua "github.com/yuin/gopher-lua"
@@ -85,6 +86,128 @@ func TestPoolFactoryFailure(t *testing.T) {
 	})
 	if !errors.Is(err, failure) {
 		t.Fatalf("WithState error = %v, want original factory error", err)
+	}
+}
+
+func TestPoolFactoryPanic(t *testing.T) {
+	program := compileTestProgram(t, "value = 1")
+	failure := errors.New("validation failed")
+	for _, phase := range []string{"initialization", "growth"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var failed *glua.LState
+				var factoryCtx context.Context
+				fail := phase == "initialization"
+				create := program.NewStateFactory(time.Second, 256, nil, func(L *glua.LState) error {
+					if fail {
+						failed = L
+						panic(failure)
+					}
+					return nil
+				})
+				var recovered any
+				func() {
+					defer func() { recovered = recover() }()
+					pool := newTestPool(t, t.Context(), time.Second, func(ctx context.Context) (*glua.LState, error) {
+						factoryCtx = ctx
+						return create(ctx)
+					})
+					state, err := pool.Acquire(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer pool.Release(state, true)
+					fail = true
+					_, _ = pool.Acquire(t.Context())
+				}()
+				if recovered != failure || failed == nil || !failed.IsClosed() {
+					t.Fatal("factory panic or failed state cleanup lost")
+				}
+				if phase == "initialization" && !errors.Is(factoryCtx.Err(), context.Canceled) {
+					t.Error("initial factory context was not canceled")
+				}
+				// Cleanup calls Close. A leaked active count deadlocks the bubble.
+			})
+		})
+	}
+}
+
+func TestPoolInvalidFactoryResult(t *testing.T) {
+	if pool, err := NewPool(t.Context(), time.Second, nil); pool != nil || err == nil {
+		t.Fatal("accepted nil factory")
+	}
+	failure := errors.New("factory failed")
+	for _, tc := range []struct {
+		name    string
+		factory LStateFactory
+	}{
+		{"nil", func(context.Context) (*glua.LState, error) { return nil, nil }},
+		{"closed", func(context.Context) (*glua.LState, error) {
+			state := glua.NewState()
+			state.Close()
+			return state, nil
+		}},
+		{"partial", func(context.Context) (*glua.LState, error) { return glua.NewState(), failure }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var state *glua.LState
+				var cause error
+				factory := func(ctx context.Context) (*glua.LState, error) {
+					state, cause = tc.factory(ctx)
+					return state, cause
+				}
+				check := func(err error) {
+					t.Helper()
+					if err == nil || (cause != nil && !errors.Is(err, cause)) {
+						t.Fatal("missing or replaced factory error")
+					}
+					if state != nil && !state.IsClosed() {
+						t.Fatal("partial state leaked")
+					}
+				}
+				pool, err := NewPool(t.Context(), time.Second, factory)
+				check(err)
+				if pool != nil {
+					t.Fatal("invalid factory created a pool")
+				}
+				first := true
+				pool = newTestPool(t, t.Context(), time.Second, func(ctx context.Context) (*glua.LState, error) {
+					if first {
+						first = false
+						return glua.NewState(), nil
+					}
+					return factory(ctx)
+				})
+				borrowed, err := pool.Acquire(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer pool.Release(borrowed, true)
+				check(pool.WithState(t.Context(), 0, func(*glua.LState) error {
+					t.Error("work ran with invalid state")
+					return nil
+				}))
+			})
+		})
+	}
+}
+
+func TestPoolDiscardsClosedState(t *testing.T) {
+	pool := newTestPool(t, t.Context(), time.Second, func(context.Context) (*glua.LState, error) {
+		return glua.NewState(), nil
+	})
+	for _, result := range []error{nil, errors.New("work failed")} {
+		err := pool.WithState(t.Context(), 0, func(L *glua.LState) error {
+			if L.IsClosed() {
+				t.Fatal("pool reused a closed state")
+			}
+			L.Close()
+			return result
+		})
+		if err != result {
+			t.Error("state cleanup changed the callback result")
+		}
 	}
 }
 
