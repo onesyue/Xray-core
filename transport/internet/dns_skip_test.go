@@ -2,10 +2,48 @@ package internet_test
 
 import (
 	"net/netip"
+	"sync"
 	"testing"
 
 	"github.com/xtls/xray-core/transport/internet"
 )
+
+func TestDNSSkipConcurrentSnapshots(t *testing.T) {
+	t.Cleanup(func() { internet.SkipDNSServers(nil) })
+	servers := []netip.Addr{netip.MustParseAddr("192.0.2.53"), netip.MustParseAddr("2001:db8::53")}
+	internet.SkipDNSServers(servers)
+	before := internet.GetDialerStats().DNSSkipHits
+	const rounds = 64
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		<-start
+		for range rounds {
+			servers[0], servers[1] = servers[1], servers[0]
+			internet.SkipDNSServers(servers)
+		}
+	})
+	for _, address := range []string{"192.0.2.53:53", "[2001:db8::53]:53"} {
+		wg.Go(func() {
+			<-start
+			for range rounds {
+				if !internet.IsSkippedDNSServer(address) {
+					t.Errorf("并发更新时丢失了地址 %s", address)
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	internet.SkipDNSServers([]netip.Addr{})
+	if internet.IsSkippedDNSServer("192.0.2.53:53") {
+		t.Error("空列表未清除旧地址")
+	}
+	if got := internet.GetDialerStats().DNSSkipHits - before; got != 2*rounds {
+		t.Errorf("并发命中次数为 %d，预期 %d", got, 2*rounds)
+	}
+}
 
 func TestSkipDNSServers(t *testing.T) {
 	wantStats := internet.GetDialerStats()
