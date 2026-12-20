@@ -179,7 +179,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		dialer: func() (stat.Connection, error) {
 			return d.Dial(ctx, dest)
 		},
-		connReady: make(chan struct{}, 1),
+		connReady: make(chan struct{}),
 	}
 
 	var reader dns_proto.MessageReader
@@ -434,70 +434,79 @@ func (h *Handler) rejectNonIPQuery(id uint16, qType dnsmessage.Type, domain stri
 }
 
 type outboundConn struct {
+	dialMu sync.Mutex
 	access sync.Mutex
 	dialer func() (stat.Connection, error)
 
 	conn      net.Conn
-	connReady chan struct{}
+	connReady chan struct{} // closed on first successful dial or close before dial
 	closed    bool
 }
 
-func (c *outboundConn) dial() error {
+func (c *outboundConn) dial() (net.Conn, error) {
+	// Serialize dial attempts without blocking Close on the dialer.
+	c.dialMu.Lock()
+	defer c.dialMu.Unlock()
+	c.access.Lock()
+	conn, closed := c.conn, c.closed
+	c.access.Unlock()
+	if closed {
+		return nil, errors.New("outbound connection closed")
+	}
+	if conn != nil {
+		return conn, nil
+	}
+
 	conn, err := c.dialer()
 	if err != nil {
-		return err
+		errors.LogWarningInner(context.Background(), err, "failed to dial outbound connection")
+		return nil, err
+	}
+	c.access.Lock()
+	if c.closed {
+		c.access.Unlock()
+		conn.Close()
+		return nil, errors.New("outbound connection closed")
 	}
 	c.conn = conn
-	c.connReady <- struct{}{}
-	return nil
+	close(c.connReady)
+	c.access.Unlock()
+	return conn, nil
 }
 
 func (c *outboundConn) Write(b []byte) (int, error) {
-	c.access.Lock()
-	if c.closed {
-		c.access.Unlock()
-		return 0, errors.New("outbound connection closed")
+	conn, err := c.dial()
+	if err != nil {
+		return 0, err
 	}
-
-	if c.conn == nil {
-		if err := c.dial(); err != nil {
-			c.access.Unlock()
-			errors.LogWarningInner(context.Background(), err, "failed to dial outbound connection")
-			return 0, err
-		}
-	}
-
-	c.access.Unlock()
-
-	return c.conn.Write(b)
+	return conn.Write(b)
 }
 
 func (c *outboundConn) Read(b []byte) (int, error) {
+	<-c.connReady
 	c.access.Lock()
-	if c.closed {
-		c.access.Unlock()
+	conn, closed := c.conn, c.closed
+	c.access.Unlock()
+	if closed {
 		return 0, io.EOF
 	}
-
-	if c.conn == nil {
-		c.access.Unlock()
-		_, open := <-c.connReady
-		if !open {
-			return 0, io.EOF
-		}
-		return c.conn.Read(b)
-	}
-	c.access.Unlock()
-	return c.conn.Read(b)
+	return conn.Read(b)
 }
 
 func (c *outboundConn) Close() error {
 	c.access.Lock()
+	if c.closed {
+		c.access.Unlock()
+		return nil
+	}
 	c.closed = true
-	close(c.connReady)
-	if c.conn != nil {
-		c.conn.Close()
+	conn := c.conn
+	if conn == nil {
+		close(c.connReady)
 	}
 	c.access.Unlock()
+	if conn != nil {
+		conn.Close()
+	}
 	return nil
 }

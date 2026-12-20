@@ -2,6 +2,49 @@ package hysteria
 
 import "testing"
 
+func TestInvalidUDPFragments(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		id, count uint8
+	}{
+		{"zero count", 0, 0},
+		{"invalid single fragment", 1, 1},
+		{"out of range", 2, 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			msg := &UDPMessage{FragID: test.id, FragCount: test.count, Addr: "example.org:53", Data: []byte{1}}
+			packet := make([]byte, msg.Size())
+			msg.Serialize(packet)
+			if _, err := ParseUDPMessage(packet); err == nil {
+				t.Error("parser accepted invalid fragment")
+			}
+			if new(Defragger).Feed(msg) != nil {
+				t.Error("invalid fragment was delivered")
+			}
+		})
+	}
+}
+
+func TestValidUDPFragments(t *testing.T) {
+	msg := &UDPMessage{PacketID: 7, FragCount: 1, Addr: "[::1]:53", Data: []byte("abcd")}
+	for _, size := range []int{msg.Size(), msg.HeaderSize() + 2} {
+		var d Defragger
+		var got *UDPMessage
+		for _, frag := range FragUDPMessage(msg, size) {
+			packet := make([]byte, frag.Size())
+			frag.Serialize(packet)
+			parsed, err := ParseUDPMessage(packet)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = d.Feed(parsed)
+		}
+		if got == nil || got.Addr != msg.Addr || string(got.Data) != "abcd" {
+			t.Fatalf("max size %d: got %v", size, got)
+		}
+	}
+}
+
 func TestFragUDPMessageOverflowReturnsNil(t *testing.T) {
 	base := &UDPMessage{
 		SessionID: 1,

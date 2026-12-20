@@ -198,6 +198,9 @@ func ParseUDPMessage(msg []byte) (*UDPMessage, error) {
 	if err := binary.Read(buf, binary.BigEndian, &m.FragCount); err != nil {
 		return nil, err
 	}
+	if m.FragID >= m.FragCount {
+		return nil, errors.New("invalid UDP fragment index")
+	}
 	lAddr, err := quicvarint.Read(buf)
 	if err != nil {
 		return nil, err
@@ -293,12 +296,11 @@ type Defragger struct {
 }
 
 func (d *Defragger) Feed(m *UDPMessage) *UDPMessage {
-	if m.FragCount <= 1 {
-		return m
-	}
-	if m.FragID >= m.FragCount {
-		// wtf is this?
+	if m == nil || m.FragID >= m.FragCount {
 		return nil
+	}
+	if m.FragCount == 1 {
+		return m
 	}
 	if m.PacketID != d.pktID || m.FragCount != uint8(len(d.frags)) {
 		// new message, clear previous state

@@ -52,3 +52,21 @@ func TestGetTunnelFailsWithoutTunnels(t *testing.T) {
 		}
 	}
 }
+
+func TestGetTunnelCanceledDuringDial(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	healthy := &tunnel{done: make(chan struct{})}
+	c := newTestClient(func(*Client) splithttp.XmuxConn {
+		cancel()
+		return healthy
+	})
+	client, got, err := c.getTunnel(ctx, nil)
+	if !errors.Is(err, context.Canceled) || client != nil || got != nil {
+		t.Fatalf("getTunnel = (%p, %p, %v), want (nil, nil, canceled)", client, got, err)
+	}
+	shared := c.xmux.GetExistingXmuxClient(t.Context())
+	if shared == nil || shared.XmuxConn != healthy || shared.Running.Load() != 0 {
+		t.Fatal("canceled flow should leave the shared tunnel idle and reusable")
+	}
+}

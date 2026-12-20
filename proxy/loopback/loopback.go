@@ -20,9 +20,15 @@ type Loopback struct {
 }
 
 func (l *Loopback) Process(ctx context.Context, link *transport.Link, _ internet.Dialer) error {
+	if err := ctx.Err(); err != nil && !session.TimeoutOnlyFromContext(ctx) {
+		return err
+	}
 	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 {
+		return errors.New("target not specified.")
+	}
 	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() {
+	if ob == nil || !ob.Target.IsValid() || ob.Target.Address == nil {
 		return errors.New("target not specified.")
 	}
 	ob.Name = "loopback"
