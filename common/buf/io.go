@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -50,6 +51,11 @@ func (r *TimeoutWrapperReader) ReadMultiBuffer() (MultiBuffer, error) {
 		r.Counter.Add(int64(r.mb.Len()))
 	}
 	return r.mb, r.err
+}
+
+// Interrupt wakes a pending read, including one left running after a timeout.
+func (r *TimeoutWrapperReader) Interrupt() {
+	_ = common.Interrupt(r.Reader)
 }
 
 // ReturnAnError and Recover preserve the pipe-reader control surface when a

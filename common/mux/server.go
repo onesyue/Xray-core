@@ -5,14 +5,12 @@ import (
 	"io"
 	"time"
 
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
@@ -67,10 +65,7 @@ func (s *Server) DispatchLink(ctx context.Context, dest net.Destination, link *t
 	if err != nil {
 		return err
 	}
-	select {
-	case <-ctx.Done():
-	case <-worker.done.Wait():
-	}
+	<-worker.WaitClosed()
 	return nil
 }
 
@@ -88,8 +83,8 @@ type ServerWorker struct {
 	dispatcher     routing.Dispatcher
 	link           *transport.Link
 	sessionManager *SessionManager
-	done           *done.Instance
-	timer          *time.Ticker
+	ctx            context.Context
+	cancel         context.CancelFunc
 }
 
 func NewServerWorker(ctx context.Context, d routing.Dispatcher, link *transport.Link) (*ServerWorker, error) {
@@ -99,24 +94,29 @@ func NewServerWorker(ctx context.Context, d routing.Dispatcher, link *transport.
 		Reader: link.Reader,
 		Writer: syncWriter,
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	worker := &ServerWorker{
 		dispatcher:     d,
 		link:           syncedLink,
 		sessionManager: NewSessionManager(),
-		done:           done.New(),
-		timer:          time.NewTicker(60 * time.Second),
+		ctx:            ctx,
+		cancel:         cancel,
 	}
 	if inbound := session.InboundFromContext(ctx); inbound != nil {
 		inbound.CanSpliceCopy = 3
 	}
 	go worker.run(ctx)
-	go worker.monitor()
+	go worker.sessionManager.monitor(ctx, cancel, syncedLink, time.Minute)
 	return worker, nil
 }
 
 func handle(ctx context.Context, s *Session, output buf.Writer) {
 	writer := NewResponseWriter(s.ID, output, s.transferType)
-	if err := buf.Copy(s.input, writer); err != nil {
+	input := s.input
+	if s.XUDP != nil {
+		input = xudpReader{s}
+	}
+	if err := buf.Copy(input, writer); err != nil {
 		errors.LogInfoInner(ctx, err, "session ", s.ID, " ends.")
 		writer.hasError = true
 	}
@@ -125,40 +125,21 @@ func handle(ctx context.Context, s *Session, output buf.Writer) {
 	s.Close(false)
 }
 
-func (w *ServerWorker) monitor() {
-	defer w.timer.Stop()
-
-	for {
-		checkSize := w.sessionManager.Size()
-		checkCount := w.sessionManager.Count()
-		select {
-		case <-w.done.Wait():
-			w.sessionManager.Close()
-			common.Interrupt(w.link.Writer)
-			common.Interrupt(w.link.Reader)
-			return
-		case <-w.timer.C:
-			if w.sessionManager.CloseIfNoSessionAndIdle(checkSize, checkCount) {
-				common.Must(w.done.Close())
-			}
-		}
-	}
-}
-
 func (w *ServerWorker) ActiveConnections() uint32 {
 	return uint32(w.sessionManager.Size())
 }
 
 func (w *ServerWorker) Closed() bool {
-	return w.done.Done()
+	return w.ctx.Err() != nil
 }
 
 func (w *ServerWorker) WaitClosed() <-chan struct{} {
-	return w.done.Wait()
+	return w.ctx.Done()
 }
 
 func (w *ServerWorker) Close() error {
-	return w.done.Close()
+	w.cancel()
+	return nil
 }
 
 func (w *ServerWorker) handleStatusKeepAlive(meta *FrameMetadata, reader *buf.BufferedReader) error {
@@ -261,7 +242,7 @@ func (w *ServerWorker) handleXUDP(ctx context.Context, meta *FrameMetadata, mb b
 		}
 		x.Status = Initializing
 		XUDPManager.Unlock()
-		x.Mux.Close(false) // detach from previous Mux
+		x.Mux.detachXUDP()
 		b := buf.New()
 		b.Write(mb[0].Bytes())
 		b.UDP = mb[0].UDP
@@ -372,9 +353,7 @@ func (w *ServerWorker) handleFrame(ctx context.Context, reader *buf.BufferedRead
 }
 
 func (w *ServerWorker) run(ctx context.Context) {
-	defer func() {
-		common.Must(w.done.Close())
-	}()
+	defer w.cancel()
 
 	reader := &buf.BufferedReader{Reader: w.link.Reader}
 
