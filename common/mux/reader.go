@@ -88,7 +88,7 @@ func (r *streamReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	if r.remaining == 0 {
 		return nil, io.EOF
 	}
-	mb, err := r.reader.ReadAtMost(r.remaining)
+	mb, err := r.reader.ReadAtMost(min(r.remaining, streamChunkSize))
 	if err != nil {
 		r.remaining = 0
 		return nil, frameReadError(err)

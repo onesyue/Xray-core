@@ -73,7 +73,7 @@ func (m *SessionManager) allocate(strategy *ClientStrategy, input buf.Reader, ou
 	}
 	s := &Session{
 		input:        input,
-		output:       output,
+		output:       &boundedWriter{writer: output},
 		transferType: transferType,
 		ID:           id,
 		parent:       m,
@@ -90,7 +90,7 @@ func (m *SessionManager) Add(s *Session) bool {
 }
 
 // addXUDP publishes the new owner and registers it before a competing claim
-// can close it. Use the same lock order as Session.Close.
+// can close it.
 func (m *SessionManager) addXUDP(s *Session) bool {
 	m.Lock()
 	defer m.Unlock()
@@ -149,9 +149,9 @@ func (m *SessionManager) monitor(ctx context.Context, cancel context.CancelFunc,
 			}
 			cancel()
 		}
-		_ = m.Close()
 		_ = common.Interrupt(link.Writer)
 		_ = common.Interrupt(link.Reader)
+		_ = m.Close()
 		return
 	}
 }
@@ -176,19 +176,15 @@ func (m *SessionManager) CloseIfNoSessionAndIdle(checkSize int, checkCount int) 
 
 func (m *SessionManager) Close() error {
 	m.Lock()
-	defer m.Unlock()
-
-	if m.closed {
-		return nil
-	}
-
 	m.closed = true
-
-	for _, s := range m.sessions {
-		s.Close(true)
-	}
-
+	sessions := m.sessions
 	m.sessions = nil
+	m.Unlock()
+
+	// Callbacks can block or call back into the manager.
+	for _, s := range sessions {
+		s.abort()
+	}
 	return nil
 }
 
@@ -200,7 +196,9 @@ type Session struct {
 	ID           uint16
 	transferType protocol.TransferType
 	closed       atomic.Bool
-	readMu       sync.Mutex // XUDP handoff waits for the last read, never for a write
+	stopXUDP     sync.Once
+	readMu       sync.Mutex
+	writeMu      sync.Mutex
 	done         *done.Instance
 	XUDP         *XUDP
 }
@@ -210,8 +208,22 @@ type recoverableReader interface {
 	Recover() error
 }
 
-// An XUDP connection can be handed to a new session while the old handler
-// is still writing a response. Serialize reads across owners, not writes.
+// Guard the packet link against late writes from a detached frame loop.
+// Responses on the shared transport remain independent of this lock.
+type xudpWriter struct{ *Session }
+
+func (w xudpWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	if w.closed.Load() {
+		buf.ReleaseMulti(mb)
+		return io.ErrClosedPipe
+	}
+	return w.output.WriteMultiBuffer(mb)
+}
+
+// A handoff waits for pending reads, even if the old handler is still
+// writing a response on its own transport.
 type xudpReader struct{ *Session }
 
 func (r xudpReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
@@ -241,38 +253,69 @@ func (s *Session) detachXUDP() {
 
 // Close closes all resources associated with this session.
 func (s *Session) Close(locked bool) error {
+	s.close(locked, false)
+	return nil
+}
+
+func (s *Session) abort() {
+	s.close(false, true)
+}
+
+func (s *Session) close(locked, abort bool) {
 	if !locked {
 		s.parent.Lock()
-		defer s.parent.Unlock()
 	}
-	if s.closed.Swap(true) {
-		return nil
-	}
-	if s.done != nil {
-		s.done.Close()
-	}
-	if s.XUDP == nil {
-		common.Interrupt(s.input)
-		common.Close(s.output)
-	} else {
-		if input, ok := s.input.(recoverableReader); ok {
-			input.ReturnAnError(io.EOF)
-		} else {
-			_ = common.Interrupt(s.input)
-		}
-		XUDPManager.Lock()
-		if s.XUDP.Status == Active {
-			s.XUDP.Expire = time.Now().Add(time.Minute)
-			s.XUDP.Status = Expiring
-			errors.LogDebug(context.Background(), "XUDP put ", s.XUDP.GlobalID)
-		}
-		XUDPManager.Unlock()
-	}
+	first := !s.closed.Swap(true)
 	// Closing a rejected or detached session must not evict the current owner.
-	if s.parent.sessions[s.ID] == s {
+	if first && s.parent.sessions[s.ID] == s {
 		delete(s.parent.sessions, s.ID)
 	}
-	return nil
+	if !locked {
+		s.parent.Unlock()
+	}
+
+	if first && s.done != nil {
+		s.done.Close()
+	}
+	if s.XUDP != nil {
+		// A concurrent handoff must wait until the stop signal is posted.
+		s.stopXUDP.Do(s.closeXUDP)
+	} else if first {
+		_ = common.Interrupt(s.input)
+		if abort {
+			_ = common.Interrupt(s.output)
+		} else {
+			_ = common.Close(s.output)
+		}
+	}
+}
+
+func (s *Session) closeXUDP() {
+	// An idle link is reusable. An in-flight packet cannot be handed off
+	// safely, so interrupt it and let the next claim retry on a fresh link.
+	if s.writeMu.TryLock() {
+		s.writeMu.Unlock()
+	} else {
+		_ = common.Interrupt(s.output)
+	}
+	if input, ok := s.input.(recoverableReader); ok {
+		input.ReturnAnError(io.EOF)
+	} else {
+		_ = common.Interrupt(s.input)
+	}
+	XUDPManager.Lock()
+	if s.XUDP.Status == Active {
+		if out, ok := s.output.(*boundedWriter); ok && out.closed.Load() {
+			delete(XUDPManager.Map, s.XUDP.GlobalID)
+			XUDPManager.Unlock()
+			_ = common.Interrupt(s.input)
+			return
+		}
+		s.XUDP.Expire = time.Now().Add(time.Minute)
+		s.XUDP.Status = Expiring
+		errors.LogDebug(context.Background(), "XUDP put ", s.XUDP.GlobalID)
+	}
+	XUDPManager.Unlock()
 }
 
 // NewReader creates a buf.Reader based on the transfer type of this Session.
@@ -312,15 +355,19 @@ func init() {
 		for {
 			time.Sleep(time.Minute)
 			now := time.Now()
+			var expired []*XUDP
 			XUDPManager.Lock()
 			for id, x := range XUDPManager.Map {
 				if x.Status == Expiring && now.After(x.Expire) {
-					x.Interrupt()
 					delete(XUDPManager.Map, id)
-					errors.LogDebug(context.Background(), "XUDP del ", id)
+					expired = append(expired, x)
 				}
 			}
 			XUDPManager.Unlock()
+			for _, x := range expired {
+				x.Interrupt()
+				errors.LogDebug(context.Background(), "XUDP del ", x.GlobalID)
+			}
 		}
 	}()
 }
