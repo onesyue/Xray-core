@@ -1,6 +1,7 @@
 package geodata
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -249,7 +250,8 @@ func parseCustomDomainRule(rule string, defaultType Domain_Type) (*DomainRule_Cu
 		case substr == "":
 			domain.Value = "^[^.]*$"
 		case !strings.Contains(substr, "."):
-			domain.Value = "^[^.]*" + substr + "[^.]*$"
+			// The argument is a literal substring of a single normalized label.
+			domain.Value = "^[^.]*" + regexp.QuoteMeta(strings.ToLower(substr)) + "[^.]*$"
 		default:
 			return nil, errors.New("substr in dotless rule should not contain a dot")
 		}

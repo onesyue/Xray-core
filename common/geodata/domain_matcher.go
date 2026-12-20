@@ -3,6 +3,7 @@ package geodata
 import (
 	"context"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -30,6 +31,12 @@ type MphDomainMatcherFactory struct {
 	shared *utils.WeakCacheMap[string, strmatcher.MphValueMatcher]
 }
 
+// Quote each variable field so separators in paths, codes and patterns cannot
+// turn one rule into another. The shared caches span multiple asset directories.
+func geoSiteKey(rule *GeoSiteRule) string {
+	return strconv.Quote(platform.GetAssetLocation(rule.File)) + ":" + strconv.Quote(rule.Code) + "@" + strconv.Quote(rule.Attrs)
+}
+
 func buildDomainRulesKey(rules []*DomainRule) string {
 	var sb strings.Builder
 	cache := false
@@ -38,20 +45,11 @@ func buildDomainRulesKey(rules []*DomainRule) string {
 		case *DomainRule_Custom:
 			sb.WriteString(v.Custom.Type.String())
 			sb.WriteString(":")
-			sb.WriteString(v.Custom.Value)
+			sb.WriteString(strconv.Quote(v.Custom.Value))
 			sb.WriteString(",")
 		case *DomainRule_Geosite:
 			cache = true
-			// Key on the *resolved* asset path, not the bare file name. The
-			// shared matcher cache is process-global while xray.location.asset
-			// is per-instance, so two embedded instances holding different
-			// geodata directories would otherwise collide on "geosite.dat:CODE"
-			// and the second one would silently reuse the first one's data.
-			sb.WriteString(platform.GetAssetLocation(v.Geosite.File))
-			sb.WriteString(":")
-			sb.WriteString(v.Geosite.Code)
-			sb.WriteString("@")
-			sb.WriteString(v.Geosite.Attrs)
+			sb.WriteString(geoSiteKey(v.Geosite))
 			sb.WriteString(",")
 		default:
 			panic("unknown domain rule type")
@@ -111,8 +109,7 @@ type CompactMphDomainMatcherFactory struct {
 }
 
 func (f *CompactMphDomainMatcherFactory) getOrCreateFrom(rule *GeoSiteRule) (*strmatcher.MphValueMatcher, error) {
-	// Same reason as buildDomainRulesKey: this cache is process-global too.
-	key := platform.GetAssetLocation(rule.File) + ":" + rule.Code + "@" + rule.Attrs
+	key := geoSiteKey(rule)
 
 	f.Lock()
 	defer f.Unlock()

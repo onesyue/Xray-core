@@ -105,6 +105,20 @@ func (v *ConditionChan) Len() int {
 type DomainMatcher struct{ geodata.DomainMatcher }
 
 func NewDomainMatcher(rules []*geodata.DomainRule) (*DomainMatcher, error) {
+	for i, rule := range rules {
+		switch v := rule.GetValue().(type) {
+		case *geodata.DomainRule_Custom:
+			if v == nil || strings.TrimSpace(v.Custom.GetValue()) == "" {
+				return nil, errors.New("empty domain pattern at index ", i)
+			}
+		case *geodata.DomainRule_Geosite:
+			if v == nil || strings.TrimSpace(v.Geosite.GetFile()) == "" || strings.TrimSpace(v.Geosite.GetCode()) == "" {
+				return nil, errors.New("invalid geosite rule at index ", i)
+			}
+		default:
+			return nil, errors.New("missing domain rule at index ", i)
+		}
+	}
 	m, err := geodata.DomainReg.BuildDomainMatcher(rules)
 	if err != nil {
 		return nil, err
@@ -113,7 +127,7 @@ func NewDomainMatcher(rules []*geodata.DomainRule) (*DomainMatcher, error) {
 }
 
 func (m *DomainMatcher) ApplyDomain(domain string) bool {
-	return m != nil && !isNilMatcher(m.DomainMatcher) && m.MatchAny(strings.ToLower(domain))
+	return domain != "" && m != nil && !isNilMatcher(m.DomainMatcher) && m.MatchAny(strings.ToLower(domain))
 }
 
 // Apply implements Condition.
@@ -121,8 +135,7 @@ func (m *DomainMatcher) Apply(ctx routing.Context) bool {
 	if m == nil || ctx == nil {
 		return false
 	}
-	domain := ctx.GetTargetDomain()
-	return domain != "" && m.ApplyDomain(domain)
+	return m.ApplyDomain(ctx.GetTargetDomain())
 }
 
 type MatcherAsType byte
@@ -140,6 +153,24 @@ type IPMatcher struct {
 }
 
 func NewIPMatcher(rules []*geodata.IPRule, asType MatcherAsType) (*IPMatcher, error) {
+	for i, rule := range rules {
+		switch v := rule.GetValue().(type) {
+		case *geodata.IPRule_Custom:
+			if v == nil || v.Custom.GetCidr() == nil {
+				return nil, errors.New("missing CIDR at index ", i)
+			}
+			cidr := v.Custom.Cidr
+			if n := len(cidr.Ip); (n != 4 && n != 16) || cidr.Prefix > uint32(n*8) {
+				return nil, errors.New("invalid CIDR at index ", i)
+			}
+		case *geodata.IPRule_Geoip:
+			if v == nil || strings.TrimSpace(v.Geoip.GetFile()) == "" || strings.TrimSpace(v.Geoip.GetCode()) == "" {
+				return nil, errors.New("invalid geoip rule at index ", i)
+			}
+		default:
+			return nil, errors.New("missing IP rule at index ", i)
+		}
+	}
 	m, err := geodata.IPReg.BuildIPMatcher(rules)
 	if err != nil {
 		return nil, err
@@ -210,7 +241,9 @@ type NetworkMatcher struct {
 func NewNetworkMatcher(network []net.Network) NetworkMatcher {
 	var matcher NetworkMatcher
 	for _, n := range network {
-		matcher.list[int(n)] = true
+		if n >= 0 && int(n) < len(matcher.list) {
+			matcher.list[n] = true
+		}
 	}
 	return matcher
 }
@@ -220,7 +253,8 @@ func (v NetworkMatcher) Apply(ctx routing.Context) bool {
 	if ctx == nil {
 		return false
 	}
-	return v.list[int(ctx.GetNetwork())]
+	n := ctx.GetNetwork()
+	return n >= 0 && int(n) < len(v.list) && v.list[n]
 }
 
 type UserMatcher struct {

@@ -1,68 +1,77 @@
-# FakeDNS pool and lookup audit
+# Router domain matching and rule order
 
-Base `109e8d55`, Go 1.27.1. Changes are confined to `app/dns/fakedns` and this report.
+Base `244258db` on `origin/master`. Branch `lane/codex-xray-w8-router-domain-match`.
 
-- The allocator reserves one free address, skips the IPv4-mapped block inside native IPv6 pools and probes at most capacity plus one addresses per miss. Fully mapped pools retain IPv4 behavior.
-- Startup is idempotent. Empty, invalid or overlapping pool sets fail before any pool becomes visible. Empty names, nil addresses and queries before startup return misses.
-- Tests cover maximum capacity, family selection, forward and reverse LRU promotion, reuse after eviction, concurrent startup, shared lookups and eviction under load. The shared cache implementation is unchanged.
+## Findings and acceptance
+
+Valid domain rules must keep their documented match boundaries and the first matching rule must win. Malformed rules must return errors without a panic or a broader match. Regression tests must exercise the failing paths, including any affected update path. Run the repository author gates before signing, record failures and skips separately, check the patch for prohibited additions and verify the exact remote lane commit after pushing.
+
+## Lane ledger
+
+| Lane | Responsibility | Ownership |
+| --- | --- | --- |
+| codex-xray-w8-router-domain-match | Domain matching, integration, tests, gates and delivery | Sole writer for source, tests and this report |
+| order | Rule ordering and update paths | Read-only review of app/router/router.go and its tests |
+| config | Malformed JSON routing rules | Read-only review of infra/conf routing and its tests |
+| review | Independent review of the resulting patch | Read-only |
+
+## Audit results
+
+- The router already scans a snapshot in configuration order on both passes. The new tests exercise overlapping suffix and exact rules through serialized append, reversed replacement and removal. Neither specificity nor matcher index order changes the winner.
+- A literal substring in a `dotless:` rule could act as a regular expression. For example, `dotless:foo|bar` matched `foo.example.test`. The shared parser now lowercases and quotes that substring. Explicit `regexp:` rules retain regular expression semantics. An empty target cannot satisfy the direct router matcher, including the valid `dotless:` rule.
+- A mixed GeoSite and custom matcher could reuse another rule list's cached match when a pattern contained the separator and next type name. The cache key quotes each variable field and retains the resolved asset path. The regression uses a local synthetic GeoSite fixture.
+- Both JSON domain aliases reject null, empty lists, blank entries, empty patterns and malformed regular expressions. Valid `domains` still takes precedence over `domain`. Unknown network entries fail validation even alongside valid conditions.
+- Invalid targets, nil rules and balancers, malformed domain and IP entries, invalid network values, port ranges and attribute expressions now produce errors during rule loading. Failed append and replace operations leave the old list and active route intact. Standalone network matching also guards out-of-range indices.
+
+Before the fixes, focused tests reproduced the cache collision, a match on a missing domain, the JSON validation gaps, missing target acceptance and panics on nil configuration and malformed attribute expressions. Independent review found the explicit null, mixed network and dotless cases. All five additional cases failed before correction. The reviewer verified the corrections.
+
+The parser and cache changes also apply to other users of the shared geodata package. Configurations relying on regular expression operators in `dotless:` need an explicit `regexp:` pattern. No rule reordering, target name rewriting or dependency changes were made.
 
 ## Verification
 
-On the original code, the first command reproduced the incorrect IPv4 answer, excess capacity and invalid multi-pool acceptance. The updated package passed the default and race tests.
+The repository gates ran before commit on Go 1.27.1, macOS arm64. The Linux check ran with Go 1.27.1 and UTC in the Bookworm container. Test assets matched both SHA-256 values pinned in `.github/workflows/test.yml`. The asset contract and protobuf header checks passed.
 
-```sh
-go test -count=1 -timeout 15s -run 'TestPool(CapacityBoundaries|SkipsMappedIPv4|EvictionAndReuse)|TestMultiPoolRejectsInvalidSet/(empty|overlap|mapped)' ./app/dns/fakedns
-go test -count=1 -timeout 60s ./app/dns/fakedns
-go test -count=1 -timeout 2m ./app/dns/...
-go test -race -count=1 -timeout 2m ./app/dns/fakedns
-go test -tags yue_profile_vless ./app/dns/fakedns
-go vet ./app/dns/...
-golangci-lint run --no-config --new-from-rev=109e8d55 ./...
-```
+| Check | Result |
+| --- | --- |
+| Default and `yue_profile_vless` builds | Both passed. |
+| Affected packages | All eight passed on Linux under the race detector, with no skips. The six local router and configuration packages also passed under the race detector. |
+| Default suite | 122 packages passed and three failed. Seven live storage tests skipped. All eight affected packages passed. |
+| Format and lint | The nine changed Go files passed the repository formatter. Incremental lint reported zero issues. |
+| Static analysis | Scoped vet passed for `app/router` and `common/geodata`. Repository vet produced the same three diagnostics as the base overlay. Go language server diagnostics contained only hints in unchanged lines. |
+| VLESS profile suite | 123 packages passed and two failed. Seven live storage tests skipped. All eight affected packages passed. |
+| Fork race suite | 41 packages passed, including both geodata packages. Only `TestECHDial` failed. No data race was reported. |
+| In-process scenarios | The REALITY package and Vision direct-copy scenario passed under the race detector. |
 
-The Linux DNS race suite passed in `golang:1.27.1-bookworm` on arm64. The host race check includes the subsequent test cleanup lint fixes.
+## Remaining failures
 
-```sh
-mkdir -p .lane
-export COPYFILE_DISABLE=1
-go mod vendor -o .lane/vendor
-git ls-files -z > .lane/tree.list
-tar -cf - --null -T .lane/tree.list resources/geoip.dat resources/geosite.dat -C .lane vendor | docker run --rm -i --cpus=4 -w /work golang:1.27.1-bookworm sh -ec 'tar -xf -; go version; go test -mod=vendor -race -count=1 -timeout 5m ./app/dns/...'
-```
+- Both full suites timed out in `TestUDPDNSTunnel` at `proxy/dns/dns_test.go:148` after an invalid UDP remote address. Both suites and the fork race gate failed to obtain an external encrypted client hello (ECH) configuration in `TestECHDial` at `transport/internet/tls/ech_test.go:131`. Both failures reproduced with the base overlay. The local ECH fixture passed under `-race -short`.
+- The default suite also timed out in `TestStaticHostDomain` at `app/dns/dns_test.go:518`. This test passed in the profile suite and in isolated runs on both the base and the candidate. The cause of the timeout remains unresolved.
+- Vet reported unreachable code in `common/lua/program.go:38` and `infra/conf/xray.go:674`, plus a discarded cancellation function in `app/router/command/command.go:101`. All three diagnostics matched the base.
+- The repository formatter flagged seven unchanged files in `app/dispatcher` (`stats.go`, `default_test.go`), `app/dns` (`hosts_test.go`), `proxy/dns` (`dns.go`, `dns_internal_test.go`), `proxy/hysteria` (`protocol.go`) and `proxy/loopback` (`loopback.go`).
 
-The asset contract, both workflow SHA-256 checks, protobuf headers, both builds and changed-line lint passed. The staged diff has zero prohibited additions.
+## Reproduction
+
+Run from the repository root with the workflow's verified data files in `resources/`. For the baseline comparison, the Go overlay restored the eight modified Go files from `244258db` and excluded the new `app/router/domain_rule_test.go`. The changed-file formatter used an export of the staged Go files and `go.mod`.
 
 ```sh
 python3 scripts/ci/check-test-assets-contract.py
-awk '/^  GEOIP_SHA256:/{print $2 "  resources/geoip.dat"} /^  GEOSITE_SHA256:/{print $2 "  resources/geosite.dat"}' .github/workflows/test.yml | shasum -a 256 -c -
-head -n 4 core/config.pb.go > .lane/ref.txt
-find . -name "*.pb.go" ! -name "*_grpc.pb.go" -print0 | while IFS= read -r -d "" file; do cmp -s .lane/ref.txt <(head -n 4 "$file") || exit 1; done
+go run ./infra/vformat/main.go -mode check -pwd ./
 go build ./...
 go build -tags yue_profile_vless ./...
 go test -timeout 1h -v ./...
-go test -tags yue_profile_vless -timeout 1h ./...
-go test -race -timeout 1h ./common/... ./app/dispatcher ./app/proxyman/inbound ./proxy ./transport/internet/tls
+go test -tags yue_profile_vless -timeout 1h -v ./...
+go test -race -timeout 1h -v ./common/... ./app/dispatcher ./app/proxyman/inbound ./proxy ./transport/internet/tls
+go test -race -count=1 -timeout 5m -v ./app/router/... ./infra/conf/...
 go test -race -count=1 ./transport/internet/reality/
 go test -race -count=1 -timeout 5m -run '^TestVlessVisionRealityInProcessDirectCopy$' ./testing/scenarios
-git diff --cached --check
-git diff --cached | gitleaks stdin --redact --no-banner
+go vet ./...
+go vet ./app/router ./common/geodata
+golangci-lint run --new-from-rev=244258db --timeout=5m ./...
+go test -overlay=.lane/base.json -count=1 -timeout 1m -run '^(TestStaticHostDomain|TestUDPDNSTunnel|TestECHDial)$' ./app/dns ./proxy/dns ./transport/internet/tls
+go test -count=1 -timeout 30s -run '^TestStaticHostDomain$' ./app/dns
+go test -race -count=1 -short -timeout 1m -run '^TestECHDial$' ./transport/internet/tls
 ```
 
-## Baseline comparison
+Linux ran `go test -mod=vendor -race -v -count=1 -timeout 5m ./app/router/... ./common/geodata/... ./infra/conf/...` inside `golang:1.27.1-bookworm` with a temporary vendor tree, verified test assets and `TZ=UTC`.
 
-Both default and VLESS profile suites passed 123 packages and failed the same two. The verbose default run recorded seven skipped live storage tests. Both failures reproduced with the original FakeDNS code. Neither failing test binary depends on `app/dns/fakedns`. The fork race group passed 41 packages and failed only `TestECHDial`, with no race reports. The separate REALITY and Vision race tests passed.
-
-- `TestUDPDNSTunnel` timed out at `proxy/dns/dns_test.go:148`, including under the short race run.
-- `TestECHDial` received a malformed ECH configuration from its live lookup. The local fixture passed under the short race run.
-
-```sh
-git show 109e8d55:app/dns/fakedns/fake.go >.lane/base.go
-printf '{"Replace":{"%s/app/dns/fakedns/fake.go":"%s/.lane/base.go","%s/app/dns/fakedns/fake_test.go":""}}\n' "$PWD" "$PWD" "$PWD" >.lane/baseline.json
-go test -overlay=.lane/baseline.json -count=1 -timeout 1m -run '^(TestUDPDNSTunnel|TestECHDial)$' ./proxy/dns ./transport/internet/tls
-go test -short -race -count=1 -timeout 2m ./proxy/dns ./transport/internet/tls
-```
-
-- `go run ./infra/vformat/main.go -mode check -pwd ./` flagged unchanged files in `proxy/dns` (`dns.go` and `dns_internal_test.go`), `proxy/hysteria/protocol.go` and `proxy/loopback/loopback.go`. The same checker passed on the two changed Go files with the root `go.mod` (`go run ./infra/vformat/main.go -mode check -pwd .lane/style`).
-- `go vet ./...` reported unreachable code at `common/lua/program.go:38` and `infra/conf/xray.go:674`, and a discarded cancel function at `app/router/command/command.go:101`. All seven paths match the base.
-
-**Parked** — Replacing an existing key in `common/cache/lru.go` can leave a stale reverse index. FakeDNS inserts only missing keys under the pool lock.
+The staged patch passed whitespace and secret checks with zero prohibited additions. This branch changes source and tests only, alongside this report. No deployment or consumer pin change is included.
