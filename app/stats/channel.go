@@ -12,7 +12,7 @@ import (
 type Channel struct {
 	access  sync.RWMutex
 	run     *channelRun
-	closing chan struct{} // completed when the detached run's subscribers are closed
+	closing chan struct{} // non-nil during shutdown
 	running bool
 
 	blocking    bool
@@ -203,7 +203,12 @@ func (c *Channel) Close() error {
 	for _, sub := range r.subscribers {
 		close(sub)
 	}
+	c.access.Lock()
 	close(closing)
+	if c.closing == closing {
+		c.closing = nil
+	}
+	c.access.Unlock()
 	return nil
 }
 
