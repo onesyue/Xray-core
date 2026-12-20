@@ -52,17 +52,34 @@ type packet struct {
 	id       uint32
 }
 
-// parsePacket reads the IP header of a packet that is b and rest bytes after it
-func parsePacket(b []byte, rest int) (p packet, ok bool) {
+type packetStatus uint8
+
+const (
+	packetOK packetStatus = iota
+	packetTruncated
+	packetInvalid
+	packetDropped
+	packetPending
+)
+
+// decodePacket reads the IP header from the first buffer. Only payload may
+// extend into the following rest bytes.
+func decodePacket(b []byte, rest int) (p packet, status packetStatus) {
+	if rest < 0 || rest > math.MaxUint16 {
+		return p, packetInvalid
+	}
 	if len(b) < ipv4HeaderSize {
-		return p, false
+		return p, packetTruncated
 	}
 	switch b[0] >> 4 {
 	case 4:
 		size := int(b[0]&0xf) * 4
 		total := int(binary.BigEndian.Uint16(b[2:]))
-		if size < ipv4HeaderSize || total < size || total > len(b)+rest {
-			return p, false
+		if size < ipv4HeaderSize || total < size {
+			return p, packetInvalid
+		}
+		if size > len(b) || total-len(b) > rest {
+			return p, packetTruncated
 		}
 		if f := binary.BigEndian.Uint16(b[6:]); f&0x3fff != 0 {
 			p.fragment, p.more, p.offset, p.id = true, f&0x2000 != 0, int(f&0x1fff)*8, uint32(binary.BigEndian.Uint16(b[4:]))
@@ -73,11 +90,11 @@ func parsePacket(b []byte, rest int) (p packet, ok bool) {
 		p.payload, p.rest = b[size:min(total, len(b))], max(total-len(b), 0)
 	case 6:
 		if len(b) < ipv6HeaderSize {
-			return p, false
+			return p, packetTruncated
 		}
 		total := ipv6HeaderSize + int(binary.BigEndian.Uint16(b[4:]))
-		if total > len(b)+rest {
-			return p, false
+		if total-len(b) > rest {
+			return p, packetTruncated
 		}
 		p.proto = b[6]
 		p.src = netip.AddrFrom16([16]byte(b[8:24]))
@@ -86,26 +103,26 @@ func parsePacket(b []byte, rest int) (p packet, ok bool) {
 		// hop-by-hop options, routing, destination options
 		for p.proto == 0 || p.proto == 43 || p.proto == 60 {
 			if len(p.payload) < 8 {
-				return p, false
+				return p, packetTruncated
 			}
 			size := int(p.payload[1])*8 + 8
 			if size > len(p.payload) {
-				return p, false
+				return p, packetTruncated
 			}
 			p.proto, p.payload = p.payload[0], p.payload[size:]
 		}
 		if p.proto == protoFragment {
 			f := p.payload
 			if len(f) < fragmentHeaderSize {
-				return p, false
+				return p, packetTruncated
 			}
 			p.fragment, p.more, p.offset, p.id = true, f[3]&1 != 0, int(binary.BigEndian.Uint16(f[2:])&^7), binary.BigEndian.Uint32(f[4:])
 			p.proto, p.payload = f[0], f[fragmentHeaderSize:]
 		}
 	default:
-		return p, false
+		return p, packetInvalid
 	}
-	return p, true
+	return p, packetOK
 }
 
 // verified reports whether the checksum of what the packet carries is right
@@ -237,6 +254,9 @@ func checksum(s uint64) uint16 {
 // of the packet if it is an IPv6 one
 func writeFragments(tun Tun, mtu int, id uint32, header, payload []byte) error {
 	var b [ipv6HeaderSize + fragmentHeaderSize + udpHeaderSize]byte
+	if len(header) < ipv4HeaderSize || header[0]>>4 != 4 && (header[0]>>4 != 6 || len(header) < ipv6HeaderSize) {
+		return errors.New("invalid IP header for fragmentation")
+	}
 	size := ipv4HeaderSize
 	if header[0]>>4 == 6 {
 		size = ipv6HeaderSize
@@ -250,7 +270,7 @@ func writeFragments(tun Tun, mtu int, id uint32, header, payload []byte) error {
 	}
 	// first goes in front of payload, in the first fragment
 	first := header[size:]
-	if n+len(first) > len(b) {
+	if len(first) > udpHeaderSize {
 		return errors.New("no room for a header of ", len(first), " bytes in a fragment")
 	}
 	// every fragment but the last is a number of 8 bytes
@@ -312,17 +332,17 @@ type fragments struct {
 	id       uint32
 }
 
-// add takes the fragment p of a packet. With the last one that was missing, it returns the packet.
+// assemble takes the fragment p of a packet. With the last one that was missing, it returns the packet.
 // A packet whose fragments do not fit each other is given up
-func (r *reassembly) add(p packet) (packet, bool) {
+func (r *reassembly) assemble(p packet) (packet, packetStatus) {
 	fragment, offset, end := p.payload, p.offset, p.offset+len(p.payload)
 	// what an IP packet can carry
 	most := math.MaxUint16
 	if p.src.Is4() {
 		most -= ipv4HeaderSize
 	}
-	if len(fragment) == 0 || end > most || p.more && len(fragment)%8 != 0 {
-		return p, false
+	if len(fragment) == 0 || offset < 0 || offset > most-len(fragment) || p.more && len(fragment)%8 != 0 {
+		return p, packetInvalid
 	}
 	key, now := fragments{p.src, p.dst, p.proto, p.id}, time.Now()
 	r.mu.Lock()
@@ -353,18 +373,18 @@ func (r *reassembly) add(p packet) (packet, bool) {
 	for _, part := range f.parts {
 		if offset >= part[0] && end <= part[1] {
 			// came already
-			return p, false
+			return p, packetDropped
 		}
 		if offset < part[1] && part[0] < end {
 			// fragments of one packet do not overlap: these are of two, or made to be taken for something else
 			delete(r.packets, key)
-			return p, false
+			return p, packetInvalid
 		}
 	}
 	if f.known && end > f.size || !p.more && len(f.data) > end {
 		// past its end, or an end before what came
 		delete(r.packets, key)
-		return p, false
+		return p, packetInvalid
 	}
 	if !p.more {
 		f.size, f.known = end, true
@@ -383,9 +403,9 @@ func (r *reassembly) add(p packet) (packet, bool) {
 	}
 	f.parts = slices.Replace(f.parts, i, j, [2]int{offset, end})
 	if !f.known || f.parts[0] != [2]int{0, f.size} {
-		return p, false
+		return p, packetPending
 	}
 	delete(r.packets, key)
 	p.payload, p.fragment = f.data[:f.size], false
-	return p, true
+	return p, packetOK
 }

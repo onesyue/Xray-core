@@ -45,6 +45,79 @@ type StackOptions struct {
 	Remote bool
 }
 
+// DiagnosticSnapshot counts packets rejected at stack input. Truncated and
+// invalid packets are disjoint subsets of drops. Fragments awaiting reassembly
+// are not drops. ActiveSessions counts established TCP connections, inbound UDP
+// flows and locally opened UDP ports (once per port, across address families).
+type DiagnosticSnapshot struct {
+	DroppedPackets   uint64
+	TruncatedPackets uint64
+	InvalidPackets   uint64
+	ActiveSessions   int
+}
+
+type diagnosticKey struct{}
+
+type diagnostics struct {
+	truncated, invalid, other atomic.Uint64
+	mu                        sync.Mutex
+	stacks                    map[*stack]struct{}
+}
+
+// WithDiagnostics enables counters for stacks created with the returned context
+// or its descendants. Close each stack to remove it from the live session gauge.
+func WithDiagnostics(ctx context.Context) (context.Context, func() DiagnosticSnapshot) {
+	d := &diagnostics{stacks: make(map[*stack]struct{})}
+	return context.WithValue(ctx, diagnosticKey{}, d), d.snapshot
+}
+
+func diagnosticsFromContext(ctx context.Context) *diagnostics {
+	if ctx == nil {
+		return nil
+	}
+	d, _ := ctx.Value(diagnosticKey{}).(*diagnostics)
+	return d
+}
+
+func (d *diagnostics) drop(reason packetStatus) {
+	if d == nil {
+		return
+	}
+	switch reason {
+	case packetTruncated:
+		d.truncated.Add(1)
+	case packetInvalid:
+		d.invalid.Add(1)
+	case packetDropped:
+		d.other.Add(1)
+	}
+}
+
+func (d *diagnostics) snapshot() DiagnosticSnapshot {
+	result := DiagnosticSnapshot{TruncatedPackets: d.truncated.Load(), InvalidPackets: d.invalid.Load()}
+	result.DroppedPackets = result.TruncatedPackets + result.InvalidPackets + d.other.Load()
+	// Read session ownership on demand. No per-session statistics updates
+	// are needed when a connection is handed off or closed.
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for s := range d.stacks {
+		s.mu.RLock()
+		result.ActiveSessions += len(s.conns) - int(s.opening.Load())
+		for local := range s.sockets {
+			if local.Addr() == s.addresses[0] {
+				result.ActiveSessions++
+			}
+		}
+		s.mu.RUnlock()
+		if s.udp != nil {
+			s.udp.RLock()
+			result.ActiveSessions += len(s.udp.udpConns)
+			s.udp.RUnlock()
+		}
+	}
+	return result
+}
+
 // flow is what the packets of one connection have in common, src is the side of the system
 type flow struct {
 	src, dst netip.AddrPort
@@ -70,17 +143,16 @@ type stack struct {
 	handle func(conn net.Conn, destination net.Destination)
 	udp    *udpConnectionHandler
 	// addresses are what connections are opened from
-	addresses []netip.Addr
-	// bufs is what read reads a packet into if the tun is a segmenter, one after the other, the headers in the first.
-	// One that keep took is nil. joined is for a packet that is in more than one and is needed in one piece
-	bufs   buf.MultiBuffer
-	joined []byte
+	addresses   []netip.Addr
+	diagnostics *diagnostics
 
-	mu    sync.Mutex
+	mu    sync.RWMutex
 	conns map[flow]*tcpConn
 	// sockets are the ports that DialUDP has opened
-	sockets map[netip.AddrPort]*udpSocket
-	closed  bool
+	sockets   map[netip.AddrPort]*udpSocket
+	started   bool
+	closed    atomic.Bool
+	closeOnce sync.Once
 	// opening is how many of conns wait for the answer to their SYN or SYN-ACK
 	opening atomic.Int32
 	// fragments are the packets that are larger than a link on their way and come in parts.
@@ -94,15 +166,16 @@ type stack struct {
 // NewStack builds new ip stack. Without a handler it takes no connections, only opens them
 func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandler) (Stack, error) {
 	s := &stack{
-		ctx:       ctx,
-		tun:       options.Tun,
-		mtu:       int(options.MTU),
-		window:    tcpWindow,
-		addresses: options.Addresses,
-		verify:    options.Remote,
-		stamps:    options.Remote,
-		conns:     make(map[flow]*tcpConn),
-		sockets:   make(map[netip.AddrPort]*udpSocket),
+		ctx:         ctx,
+		tun:         options.Tun,
+		mtu:         int(options.MTU),
+		window:      tcpWindow,
+		addresses:   options.Addresses,
+		verify:      options.Remote,
+		stamps:      options.Remote,
+		diagnostics: diagnosticsFromContext(ctx),
+		conns:       make(map[flow]*tcpConn),
+		sockets:     make(map[netip.AddrPort]*udpSocket),
 	}
 	if t, ok := options.Tun.(segmenter); ok && t.Segments() {
 		s.segmenter = t
@@ -118,19 +191,41 @@ func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandl
 		s.handle = handler.HandleConnection
 		s.udp = newUdpConnectionHandler(s.handle, s.writeUDP)
 	}
+	if d := s.diagnostics; d != nil {
+		d.mu.Lock()
+		d.stacks[s] = struct{}{}
+		d.mu.Unlock()
+	}
 	return s, nil
 }
 
 // Start is called by Handler to bring stack to life
 func (s *stack) Start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return io.ErrClosedPipe
+	}
+	if s.started {
+		return nil
+	}
+	if s.tun == nil {
+		return errors.New("missing tun")
+	}
+	s.started = true
 	go s.read()
 	return nil
 }
 
 // Close is called by Handler to shut down the stack
 func (s *stack) Close() error {
+	s.closeOnce.Do(s.shutdown)
+	return nil
+}
+
+func (s *stack) shutdown() {
 	s.mu.Lock()
-	s.closed = true
+	s.closed.Store(true)
 	conns := make([]*tcpConn, 0, len(s.conns))
 	for _, c := range s.conns {
 		conns = append(conns, c)
@@ -138,6 +233,14 @@ func (s *stack) Close() error {
 	sockets := s.sockets
 	s.sockets = nil
 	s.mu.Unlock()
+	if u := s.udp; u != nil {
+		u.Lock()
+		for _, c := range u.udpConns {
+			c.queue.close()
+		}
+		clear(u.udpConns)
+		u.Unlock()
+	}
 	for _, c := range conns {
 		c.mu.Lock()
 		if c.err == nil {
@@ -148,7 +251,11 @@ func (s *stack) Close() error {
 	for _, u := range sockets {
 		u.queue.close()
 	}
-	return nil
+	if d := s.diagnostics; d != nil {
+		d.mu.Lock()
+		delete(d.stacks, s)
+		d.mu.Unlock()
+	}
 }
 
 // read takes the packets of the tun until it is closed
@@ -159,33 +266,37 @@ func (s *stack) read() {
 	} else {
 		// as large as a packet can be, whatever the MTU is
 		b := make([]byte, packetRoom+1<<16)
-		for err == nil {
+		for err == nil && !s.closed.Load() {
 			var p []byte
 			if p, err = s.tun.ReadPacket(b); err == nil {
 				s.Input(p)
 			}
 		}
 	}
-	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if !closed {
+	if !s.closed.Load() {
 		errors.LogErrorInner(s.ctx, err, "[tun] failed to read a packet, no more are read")
 	}
+}
+
+// Only the segment reader owns these buffers. Packets passed to Input and
+// reassembled packets must never borrow or retain them.
+type segmentBuffers struct {
+	bufs   buf.MultiBuffer
+	joined []byte
 }
 
 // readSegments is read for a tun that does not split segments and gives them as large as a packet can be.
 // They are read into buffers for a connection to keep what is large as it is, see keep
 func (s *stack) readSegments() error {
-	s.bufs = make(buf.MultiBuffer, (1<<16)/buf.Size)
-	defer buf.ReleaseMulti(s.bufs)
-	parts := make([][]byte, len(s.bufs))
+	buffers := &segmentBuffers{bufs: make(buf.MultiBuffer, (1<<16)/buf.Size)}
+	defer buf.ReleaseMulti(buffers.bufs)
+	parts := make([][]byte, len(buffers.bufs))
 	var r room
-	for {
-		for i, b := range s.bufs {
+	for !s.closed.Load() {
+		for i, b := range buffers.bufs {
 			if b == nil {
-				s.bufs[i] = buf.New()
-				_, _ = s.bufs[i].ReadFrom(&r)
+				buffers.bufs[i] = buf.New()
+				_, _ = buffers.bufs[i].ReadFrom(&r)
 				parts[i] = r.b
 			}
 		}
@@ -193,8 +304,13 @@ func (s *stack) readSegments() error {
 		if err != nil {
 			return err
 		}
-		s.input(parts[0][:min(n, buf.Size)], max(n-buf.Size, 0))
+		if n < 0 || n > len(parts)*buf.Size {
+			s.diagnostics.drop(packetInvalid)
+			continue
+		}
+		s.input(parts[0][:min(n, buf.Size)], max(n-buf.Size, 0), buffers)
 	}
+	return nil
 }
 
 // room takes what it is given to read into as read: that is the room of a Buffer as it is, not cleared
@@ -207,45 +323,60 @@ func (r *room) Read(b []byte) (int, error) {
 
 // Input implements Stack. Several tunnels may hand over their packets at once
 func (s *stack) Input(b []byte) {
-	s.input(b, 0)
+	s.input(b, 0, nil)
 }
 
-// input takes a packet that is b and rest bytes after it, in the bufs that follow the one that b is in
-func (s *stack) input(b []byte, rest int) {
-	p, ok := parsePacket(b, rest)
-	if !ok || p.src.Is4In6() || p.dst.Is4In6() || p.src.IsLoopback() || p.dst.IsLoopback() || p.dst.IsUnspecified() || p.src.IsMulticast() {
+// input takes a packet that is b and rest bytes after it in buffers.
+func (s *stack) input(b []byte, rest int, buffers *segmentBuffers) {
+	if s.closed.Load() {
+		s.diagnostics.drop(packetDropped)
+		return
+	}
+	p, status := decodePacket(b, rest)
+	if status != packetOK {
+		s.diagnostics.drop(status)
+		return
+	}
+	if p.src.Is4In6() || p.dst.Is4In6() || p.src.IsLoopback() || p.dst.IsLoopback() || p.dst.IsUnspecified() || p.src.IsMulticast() {
 		// nothing comes from many at once, and an address that stands for this machine itself is not one
 		// that the other side of a tun can ask for. Nor is an IPv6 address that stands for an IPv4 one, which
 		// would be dialed as that: ::ffff:0.0.0.0 is this machine as well
+		s.diagnostics.drop(packetDropped)
 		return
 	}
 	if s.verify && b[0]>>4 == 4 && checksum(sum(b[:int(b[0]&0xf)*4], 0)) != 0 {
+		s.diagnostics.drop(packetInvalid)
 		return
 	}
 	// what was put together may be of two packets with one number, its checksum tells
 	verify := s.verify || p.fragment
 	if p.rest != 0 && (verify || p.proto != protoTCP) {
 		// only a segment of TCP that is not looked at can stay in pieces
-		p.payload, p.rest = s.whole(p.payload, p.rest), 0
+		p.payload, p.rest = buffers.whole(p.payload, p.rest), 0
+		buffers = nil
 	}
 	if p.fragment {
-		p, ok = s.fragments.add(p)
-	}
-	if !ok || verify && !p.verified() {
-		return
+		p, status = s.fragments.assemble(p)
+		if status != packetOK {
+			s.diagnostics.drop(status)
+			return
+		}
+		buffers = nil
 	}
 	switch p.proto {
 	case protoTCP:
-		s.handleTCP(p)
+		s.handleTCP(p, buffers, verify)
 	case protoUDP:
-		s.handleUDP(p)
+		s.handleUDP(p, verify)
 	case protoICMPv4, protoICMPv6:
-		s.handleICMP(p)
+		s.handleICMP(p, verify)
+	default:
+		s.diagnostics.drop(packetDropped)
 	}
 }
 
 // whole returns in one piece what is b and rest bytes after it, in the bufs that follow the one that b is in
-func (s *stack) whole(b []byte, rest int) []byte {
+func (s *segmentBuffers) whole(b []byte, rest int) []byte {
 	if rest == 0 {
 		return b
 	}
@@ -260,7 +391,7 @@ func (s *stack) whole(b []byte, rest int) []byte {
 
 // keep adds to mb what is b and rest bytes after it, in the bufs that follow the one that b is in: nothing is copied,
 // the buffers are taken for it and no longer read into
-func (s *stack) keep(mb buf.MultiBuffer, b []byte, rest int) buf.MultiBuffer {
+func (s *segmentBuffers) keep(mb buf.MultiBuffer, b []byte, rest int) buf.MultiBuffer {
 	// b ends where what was read into the first one does, or before it
 	first := s.bufs[0]
 	from := first.Cap() - int32(cap(b))
@@ -278,7 +409,7 @@ func (s *stack) keep(mb buf.MultiBuffer, b []byte, rest int) buf.MultiBuffer {
 // local returns the address that packets to remote are sent from
 func (s *stack) local(remote netip.Addr) (netip.Addr, error) {
 	for _, a := range s.addresses {
-		if a.Is4() == remote.Is4() {
+		if remote.IsValid() && a.IsValid() && a.Is4() == remote.Is4() {
 			return a, nil
 		}
 	}
@@ -296,13 +427,20 @@ func ephemeral(free func(port uint16) bool) (uint16, bool) {
 	return 0, false
 }
 
-func (s *stack) handleTCP(p packet) {
+func (s *stack) handleTCP(p packet, buffers *segmentBuffers, verify bool) {
 	t := p.payload
 	if len(t) < tcpHeaderSize {
+		s.diagnostics.drop(packetTruncated)
 		return
 	}
 	size := int(t[12]>>4) * 4
-	if size < tcpHeaderSize || size > len(t) {
+	if size > len(t) {
+		s.diagnostics.drop(packetTruncated)
+		return
+	}
+	if size < tcpHeaderSize || t[13]&tcpSyn != 0 && t[13]&(tcpFin|tcpRst) != 0 ||
+		!validTCPOptions(t[tcpHeaderSize:size]) || verify && !p.verified() {
+		s.diagnostics.drop(packetInvalid)
 		return
 	}
 	f := flow{
@@ -317,38 +455,32 @@ func (s *stack) handleTCP(p packet) {
 		options: t[tcpHeaderSize:size],
 		payload: t[size:],
 		rest:    p.rest,
+		buffers: buffers,
 	}
 
-	s.mu.Lock()
+	s.mu.RLock()
 	c := s.conns[f]
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if c != nil && c.input(seg) {
 		return
 	}
 	if seg.flags&(tcpSyn|tcpAck|tcpRst) != tcpSyn || s.handle == nil {
+		s.diagnostics.drop(packetDropped)
 		if seg.flags&tcpRst == 0 {
 			s.refuse(f, seg)
 		}
 		return
 	}
 
-	if s.opening.Load() >= tcpOpening {
+	s.mu.Lock()
+	if s.closed.Load() || s.conns[f] != nil || s.opening.Load() >= tcpOpening {
+		s.mu.Unlock()
+		s.diagnostics.drop(packetDropped)
 		return
 	}
 	c = newTCPConn(s, f)
 	c.synchronize(seg)
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
-	}
-	s.conns[f] = c
-	s.mu.Unlock()
-	s.opening.Add(1)
-	c.mu.Lock()
-	c.sendSyn()
-	c.arm(tcpTick)
-	c.mu.Unlock()
+	s.open(c)
 }
 
 // refuse answers a segment of a connection that is not known with a reset
@@ -377,32 +509,39 @@ func (s *stack) refuse(f flow, seg segment) {
 
 // remove forgets a connection. c.mu is held
 func (s *stack) remove(c *tcpConn) {
+	s.mu.Lock()
 	if !c.established {
 		s.opening.Add(-1)
 	}
-	s.mu.Lock()
 	if s.conns[c.flow] == c {
 		delete(s.conns, c.flow)
 	}
 	s.mu.Unlock()
 }
 
-func (s *stack) handleUDP(p packet) {
+func (s *stack) handleUDP(p packet, verify bool) {
 	u := p.payload
 	if len(u) < udpHeaderSize {
+		s.diagnostics.drop(packetTruncated)
 		return
 	}
 	size := int(binary.BigEndian.Uint16(u[4:]))
-	if size < udpHeaderSize || size > len(u) {
+	if size > len(u) {
+		s.diagnostics.drop(packetTruncated)
+		return
+	}
+	if size < udpHeaderSize || verify && !p.verified() {
+		s.diagnostics.drop(packetInvalid)
 		return
 	}
 	var socket *udpSocket
 	if s.handle == nil {
 		// only for a port that was opened from here
-		s.mu.Lock()
+		s.mu.RLock()
 		socket = s.sockets[netip.AddrPortFrom(p.dst, binary.BigEndian.Uint16(u[2:]))]
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		if socket == nil {
+			s.diagnostics.drop(packetDropped)
 			return
 		}
 	}
@@ -411,8 +550,17 @@ func (s *stack) handleUDP(p packet) {
 	b.Write(u[udpHeaderSize:size])
 	src := net.UDPDestination(net.IPAddress(p.src.AsSlice()), net.Port(binary.BigEndian.Uint16(u)))
 	if socket == nil {
-		s.udp.HandlePacket(src, net.UDPDestination(net.IPAddress(p.dst.AsSlice()), net.Port(binary.BigEndian.Uint16(u[2:]))), b)
+		// Shutdown must see every flow created by HandlePacket.
+		s.mu.RLock()
+		if s.closed.Load() {
+			s.diagnostics.drop(packetDropped)
+			b.Release()
+		} else {
+			s.udp.HandlePacket(src, net.UDPDestination(net.IPAddress(p.dst.AsSlice()), net.Port(binary.BigEndian.Uint16(u[2:]))), b)
+		}
+		s.mu.RUnlock()
 	} else if b.UDP = &src; !socket.queue.push(b) {
+		s.diagnostics.drop(packetDropped)
 		b.Release()
 	}
 }
@@ -425,8 +573,15 @@ func (s *stack) writeUDP(payload []byte, src net.Destination, dst net.Destinatio
 }
 
 func (s *stack) sendUDP(payload []byte, src, dst netip.AddrPort) error {
+	if s.closed.Load() {
+		return io.ErrClosedPipe
+	}
 	srcIP, dstIP := src.Addr().Unmap(), dst.Addr().Unmap()
-	if !srcIP.IsValid() || !dstIP.IsValid() || srcIP.Is4() != dstIP.Is4() || len(payload) > math.MaxUint16-udpHeaderSize {
+	limit := math.MaxUint16 - udpHeaderSize
+	if srcIP.Is4() {
+		limit -= ipv4HeaderSize
+	}
+	if !srcIP.IsValid() || !dstIP.IsValid() || srcIP.Is4() != dstIP.Is4() || len(payload) > limit {
 		return errors.New("failed to write udp packet of ", len(payload), " bytes from ", src, " to ", dst)
 	}
 	var b [ipv6HeaderSize + udpHeaderSize]byte
@@ -469,7 +624,7 @@ func (s *stack) DialUDP() (net.PacketConn, error) {
 	u := &udpSocket{stack: s, queue: newPacketQueue(udpQueueLimit)}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return nil, io.ErrClosedPipe
 	}
 	port, ok := ephemeral(func(port uint16) bool {
@@ -557,13 +712,18 @@ func (u *udpSocket) SetWriteDeadline(time.Time) error {
 
 // handleICMP answers an echo request as its destination would, and takes the word that a packet of a connection
 // was too large for a link on its way or found no way at all
-func (s *stack) handleICMP(p packet) {
+func (s *stack) handleICMP(p packet, verify bool) {
 	m := p.payload
 	request, reply := byte(8), byte(0)
 	if p.proto == protoICMPv6 {
 		request, reply = 128, 129
 	}
 	if len(m) < 8 {
+		s.diagnostics.drop(packetTruncated)
+		return
+	}
+	if (p.proto == protoICMPv4) != p.src.Is4() || verify && !p.verified() {
+		s.diagnostics.drop(packetInvalid)
 		return
 	}
 	switch {
@@ -579,6 +739,7 @@ func (s *stack) handleICMP(p packet) {
 	}
 	if m[0] != request || m[1] != 0 || s.handle == nil && !slices.Contains(s.addresses, p.dst) {
 		// a stack that takes no connections is one host, not all of them
+		s.diagnostics.drop(packetDropped)
 		return
 	}
 	var b [ipv6HeaderSize]byte
@@ -601,9 +762,13 @@ func (s *stack) undelivered(b []byte, mtu int) {
 	var local, remote netip.Addr
 	switch {
 	case len(b) >= ipv4HeaderSize && b[0]>>4 == 4:
+		size := int(b[0]&0xf) * 4
+		if size < ipv4HeaderSize || size > len(b) || int(binary.BigEndian.Uint16(b[2:])) < size+8 || binary.BigEndian.Uint16(b[6:])&0x1fff != 0 {
+			return
+		}
 		proto, local, remote = b[9], netip.AddrFrom4([4]byte(b[12:16])), netip.AddrFrom4([4]byte(b[16:20]))
-		b = b[min(int(b[0]&0xf)*4, len(b)):]
-	case len(b) >= ipv6HeaderSize && b[0]>>4 == 6:
+		b = b[size:]
+	case len(b) >= ipv6HeaderSize && b[0]>>4 == 6 && binary.BigEndian.Uint16(b[4:]) >= 8:
 		proto, local, remote = b[6], netip.AddrFrom16([16]byte(b[8:24])), netip.AddrFrom16([16]byte(b[24:40]))
 		b = b[ipv6HeaderSize:]
 	}
