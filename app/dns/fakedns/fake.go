@@ -3,7 +3,6 @@ package fakedns
 import (
 	"context"
 	"math"
-	"math/big"
 	"sync"
 	"time"
 
@@ -72,6 +71,9 @@ func NewFakeDNSHolderConfigOnly(conf *FakeDnsPool) (*Holder, error) {
 }
 
 func (fkdns *Holder) initializeFromConfig() error {
+	if fkdns.config.LruSize <= 0 || fkdns.config.LruSize > math.MaxInt {
+		return errors.New("FakeDNS 缓存容量无效")
+	}
 	return fkdns.initialize(fkdns.config.IpPool, int(fkdns.config.LruSize))
 }
 
@@ -85,7 +87,7 @@ func (fkdns *Holder) initialize(ipPoolCidr string, lruSize int) error {
 
 	ones, bits := ipRange.Mask.Size()
 	rooms := bits - ones
-	if math.Log2(float64(lruSize)) >= float64(rooms) {
+	if lruSize <= 0 || (rooms < 64 && uint64(lruSize) >= uint64(1)<<rooms) {
 		return errors.New("LRU size is bigger than subnet size")
 	}
 	fkdns.domainToIP = cache.NewLru(lruSize)
@@ -106,24 +108,30 @@ func (fkdns *Holder) GetFakeIPForDomain(domain string) []net.Address {
 	if rooms < 64 {
 		currentTimeMillis %= (uint64(1) << rooms)
 	}
-	bigIntIP := big.NewInt(0).SetBytes(fkdns.ipRange.IP)
-	bigIntIP = bigIntIP.Add(bigIntIP, new(big.Int).SetUint64(currentTimeMillis))
+	// Keep the address width even for pools with leading zero octets.
+	candidate := append(net.IP(nil), fkdns.ipRange.IP...)
+	addOffset(candidate, currentTimeMillis)
 	var ip net.Address
 	for {
-		ip = net.IPAddress(bigIntIP.Bytes())
-
-		// if we run for a long time, we may go back to beginning and start seeing the IP in use
+		ip = net.IPAddress(candidate)
 		if _, ok := fkdns.domainToIP.PeekKeyFromValue(ip); !ok {
 			break
 		}
-
-		bigIntIP = bigIntIP.Add(bigIntIP, big.NewInt(1))
-		if !fkdns.ipRange.Contains(bigIntIP.Bytes()) {
-			bigIntIP = big.NewInt(0).SetBytes(fkdns.ipRange.IP)
+		addOffset(candidate, 1)
+		if !fkdns.ipRange.Contains(candidate) {
+			copy(candidate, fkdns.ipRange.IP)
 		}
 	}
 	fkdns.domainToIP.Put(domain, ip)
 	return []net.Address{ip}
+}
+
+func addOffset(ip net.IP, offset uint64) {
+	for i := len(ip) - 1; i >= 0 && offset != 0; i-- {
+		sum := uint16(ip[i]) + uint16(byte(offset))
+		ip[i] = byte(sum)
+		offset = (offset >> 8) + uint64(sum>>8)
+	}
 }
 
 // GetDomainFromFakeDNS checks if an IP is a fake IP and have corresponding domain name

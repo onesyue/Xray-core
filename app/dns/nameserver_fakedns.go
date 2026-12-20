@@ -35,6 +35,13 @@ func (f *FakeDNSServer) QueryIP(ctx context.Context, domain string, opt dns.IPOp
 		ips = fkr0.GetFakeIPForDomain3(domain, opt.IPv4Enable, opt.IPv6Enable)
 	} else {
 		ips = f.fakeDNSEngine.GetFakeIPForDomain(domain)
+		// Filtering must not hide invalid legacy engine output.
+		for _, addr := range ips {
+			if !addr.Family().IsIP() {
+				return nil, 0, errors.New("FakeDNS 返回了无效的地址")
+			}
+		}
+		ips = filterIP(ips, opt)
 	}
 
 	netIP, err := toNetIP(ips)

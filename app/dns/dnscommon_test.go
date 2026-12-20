@@ -18,12 +18,16 @@ func Test_parseResponse(t *testing.T) {
 	var p [][]byte
 
 	ans := new(dns.Msg)
+	ans.SetQuestion(testDomain, dns.TypeA)
+	ans.Response = true
 	ans.Id = 0
 	p = append(p, common.Must2(ans.Pack()))
 
 	p = append(p, []byte{})
 
 	ans = new(dns.Msg)
+	ans.SetQuestion(testDomain, dns.TypeA)
+	ans.Response = true
 	ans.Id = 1
 	ans.Answer = append(
 		ans.Answer,
@@ -35,6 +39,8 @@ func Test_parseResponse(t *testing.T) {
 	p = append(p, common.Must2(ans.Pack()))
 
 	ans = new(dns.Msg)
+	ans.SetQuestion(testDomain, dns.TypeAAAA)
+	ans.Response = true
 	ans.Id = 2
 	ans.Answer = append(
 		ans.Answer,
@@ -81,7 +87,14 @@ func Test_parseResponse(t *testing.T) {
 	}
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseResponse(p[i])
+			req := dnsRequest{domain: testDomain, reqType: dnsmessage.TypeA, msg: new(dnsmessage.Message)}
+			if tt.want != nil {
+				req.msg.ID = tt.want.ReqID
+			}
+			if tt.want != nil && len(tt.want.IP) > 0 && tt.want.IP[0].To4() == nil {
+				req.reqType = dnsmessage.TypeAAAA
+			}
+			got, err := parseResponse(p[i], &req)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("handleResponse() error = %v, wantErr %v", err, tt.wantErr)
 				return
