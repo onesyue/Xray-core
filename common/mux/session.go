@@ -3,8 +3,8 @@ package mux
 import (
 	"context"
 	"io"
-	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -13,13 +13,13 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/signal/done"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/transport"
 )
 
 type SessionManager struct {
 	sync.RWMutex
 	sessions map[uint16]*Session
-	count    uint16
+	count    uint32
 	closed   bool
 }
 
@@ -51,26 +51,35 @@ func (m *SessionManager) Count() int {
 	return int(m.count)
 }
 
-func (m *SessionManager) Allocate(Strategy *ClientStrategy, input buf.Reader, output buf.Writer) *Session {
+func (m *SessionManager) Allocate(strategy *ClientStrategy, input buf.Reader, output buf.Writer) *Session {
+	return m.allocate(strategy, input, output, protocol.TransferTypeStream)
+}
+
+func (m *SessionManager) allocate(strategy *ClientStrategy, input buf.Reader, output buf.Writer, transferType protocol.TransferType) *Session {
 	m.Lock()
 	defer m.Unlock()
 
-	MaxConcurrency := int(Strategy.MaxConcurrency)
-	MaxConnection := uint16(Strategy.MaxConnection)
-
-	if m.closed || (MaxConcurrency > 0 && len(m.sessions) >= MaxConcurrency) || (MaxConnection > 0 && m.count >= MaxConnection) {
+	if m.closed || len(m.sessions) == 1<<16 ||
+		(strategy.MaxConcurrency > 0 && uint32(len(m.sessions)) >= strategy.MaxConcurrency) ||
+		(strategy.MaxConnection > 0 && m.count >= strategy.MaxConnection) {
 		return nil
 	}
 
+	// Unlimited workers may wrap their 16-bit IDs while older sessions live.
 	m.count++
-	s := &Session{
-		input:  input,
-		output: output,
-		ID:     m.count,
-		parent: m,
-		done:   done.New(),
+	id := uint16(m.count)
+	for m.sessions[id] != nil {
+		id++
 	}
-	m.sessions[s.ID] = s
+	s := &Session{
+		input:        input,
+		output:       output,
+		transferType: transferType,
+		ID:           id,
+		parent:       m,
+		done:         done.New(),
+	}
+	m.sessions[id] = s
 	return s
 }
 
@@ -93,11 +102,14 @@ func (m *SessionManager) addXUDP(s *Session) bool {
 }
 
 func (m *SessionManager) addLocked(s *Session) bool {
-	if m.closed {
+	if m.closed || m.sessions[s.ID] != nil || s.closed.Load() || (s.parent != nil && s.parent != m) {
 		return false
 	}
 
 	m.count++
+	if s.parent == nil {
+		s.parent = m
+	}
 	m.sessions[s.ID] = s
 	return true
 }
@@ -107,19 +119,7 @@ func (m *SessionManager) Remove(locked bool, id uint16) {
 		m.Lock()
 		defer m.Unlock()
 	}
-	locked = true
-
-	if m.closed {
-		return
-	}
-
 	delete(m.sessions, id)
-
-	/*
-		if len(m.sessions) == 0 {
-			m.sessions = make(map[uint16]*Session, 16)
-		}
-	*/
 }
 
 func (m *SessionManager) Get(id uint16) (*Session, bool) {
@@ -132,6 +132,28 @@ func (m *SessionManager) Get(id uint16) (*Session, bool) {
 
 	s, found := m.sessions[id]
 	return s, found
+}
+
+// monitor owns the worker transport. Cancellation must interrupt both directions
+// even when the frame loop is blocked and cannot observe ctx.Done itself.
+func (m *SessionManager) monitor(ctx context.Context, cancel context.CancelFunc, link *transport.Link, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		before := m.Snapshot()
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+			if !m.CloseIfNoSessionAndIdle(before.Active, before.Count) {
+				continue
+			}
+			cancel()
+		}
+		_ = m.Close()
+		_ = common.Interrupt(link.Writer)
+		_ = common.Interrupt(link.Reader)
+		return
+	}
 }
 
 func (m *SessionManager) CloseIfNoSessionAndIdle(checkSize int, checkCount int) bool {
@@ -177,9 +199,44 @@ type Session struct {
 	parent       *SessionManager
 	ID           uint16
 	transferType protocol.TransferType
-	closed       bool
+	closed       atomic.Bool
+	readMu       sync.Mutex // XUDP handoff waits for the last read, never for a write
 	done         *done.Instance
 	XUDP         *XUDP
+}
+
+type recoverableReader interface {
+	ReturnAnError(error)
+	Recover() error
+}
+
+// An XUDP connection can be handed to a new session while the old handler
+// is still writing a response. Serialize reads across owners, not writes.
+type xudpReader struct{ *Session }
+
+func (r xudpReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	r.readMu.Lock()
+	defer r.readMu.Unlock()
+	if r.closed.Load() {
+		return nil, io.EOF
+	}
+	mb, err := r.input.ReadMultiBuffer()
+	if r.closed.Load() {
+		buf.ReleaseMulti(mb)
+		return nil, io.EOF
+	}
+	return mb, err
+}
+
+// detachXUDP waits outside both manager locks. If data won the race with
+// the stop signal, drain the pending EOF before sending the next request.
+func (s *Session) detachXUDP() {
+	_ = s.Close(false)
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+	if input, ok := s.input.(recoverableReader); ok {
+		_ = input.Recover()
+	}
 }
 
 // Close closes all resources associated with this session.
@@ -188,11 +245,9 @@ func (s *Session) Close(locked bool) error {
 		s.parent.Lock()
 		defer s.parent.Unlock()
 	}
-	locked = true
-	if s.closed {
+	if s.closed.Swap(true) {
 		return nil
 	}
-	s.closed = true
 	if s.done != nil {
 		s.done.Close()
 	}
@@ -200,23 +255,10 @@ func (s *Session) Close(locked bool) error {
 		common.Interrupt(s.input)
 		common.Close(s.output)
 	} else {
-		// Stop existing handle(), then trigger writer.Close().
-		// The input may be a timeout/accounting wrapper over the original pipe
-		// reader. Preserve the XUDP stop/recover handshake through wrappers.
-		switch input := s.input.(type) {
-		case *pipe.Reader:
+		if input, ok := s.input.(recoverableReader); ok {
 			input.ReturnAnError(io.EOF)
-			runtime.Gosched()
-			input.Recover()
-		case interface {
-			ReturnAnError(error)
-			Recover() error
-		}:
-			input.ReturnAnError(io.EOF)
-			runtime.Gosched()
-			input.Recover()
-		default:
-			common.Interrupt(s.input)
+		} else {
+			_ = common.Interrupt(s.input)
 		}
 		XUDPManager.Lock()
 		if s.XUDP.Status == Active {
@@ -226,7 +268,10 @@ func (s *Session) Close(locked bool) error {
 		}
 		XUDPManager.Unlock()
 	}
-	s.parent.Remove(locked, s.ID)
+	// Closing a rejected or detached session must not evict the current owner.
+	if s.parent.sessions[s.ID] == s {
+		delete(s.parent.sessions, s.ID)
+	}
 	return nil
 }
 

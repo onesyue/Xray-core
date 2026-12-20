@@ -13,7 +13,6 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/common/xudp"
 	"github.com/xtls/xray-core/proxy"
@@ -148,12 +147,11 @@ func (f *DialingWorkerFactory) Create() (*ClientWorker, error) {
 		return nil, err
 	}
 
-	go func(p proxy.Outbound, d internet.Dialer, c common.Closable) {
+	go func(p proxy.Outbound, d internet.Dialer) {
 		outbounds := []*session.Outbound{{
 			Target: net.TCPDestination(muxCoolAddress, muxCoolPort),
 		}}
-		ctx := session.ContextWithOutbounds(context.Background(), outbounds)
-		ctx, cancel := context.WithCancel(ctx)
+		ctx := session.ContextWithOutbounds(c.ctx, outbounds)
 
 		if errP := p.Process(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter}, d); errP != nil {
 			errC := errors.Cause(errP)
@@ -162,8 +160,7 @@ func (f *DialingWorkerFactory) Create() (*ClientWorker, error) {
 			}
 		}
 		common.Must(c.Close())
-		cancel()
-	}(f.Proxy, f.Dialer, c.done)
+	}(f.Proxy, f.Dialer)
 
 	return c, nil
 }
@@ -176,8 +173,8 @@ type ClientStrategy struct {
 type ClientWorker struct {
 	sessionManager *SessionManager
 	link           transport.Link
-	done           *done.Instance
-	timer          *time.Ticker
+	ctx            context.Context
+	cancel         context.CancelFunc
 	strategy       ClientStrategy
 }
 
@@ -191,16 +188,17 @@ func NewClientWorker(stream transport.Link, s ClientStrategy) (*ClientWorker, er
 	syncWriter := buf.NewBufferedWriter(stream.Writer)
 	_ = syncWriter.SetBuffered(false)
 	stream.Writer = syncWriter
+	ctx, cancel := context.WithCancel(context.Background())
 	c := &ClientWorker{
 		sessionManager: NewSessionManager(),
 		link:           stream,
-		done:           done.New(),
-		timer:          time.NewTicker(time.Second * 16),
+		ctx:            ctx,
+		cancel:         cancel,
 		strategy:       s,
 	}
 
 	go c.fetchOutput()
-	go c.monitor()
+	go c.sessionManager.monitor(ctx, cancel, &c.link, 16*time.Second)
 
 	return c, nil
 }
@@ -215,35 +213,16 @@ func (m *ClientWorker) ActiveConnections() uint32 {
 
 // Closed returns true if this Client is closed.
 func (m *ClientWorker) Closed() bool {
-	return m.done.Done()
+	return m.ctx.Err() != nil
 }
 
 func (m *ClientWorker) WaitClosed() <-chan struct{} {
-	return m.done.Wait()
+	return m.ctx.Done()
 }
 
 func (m *ClientWorker) Close() error {
-	return m.done.Close()
-}
-
-func (m *ClientWorker) monitor() {
-	defer m.timer.Stop()
-
-	for {
-		checkSize := m.sessionManager.Size()
-		checkCount := m.sessionManager.Count()
-		select {
-		case <-m.done.Wait():
-			m.sessionManager.Close()
-			common.Interrupt(m.link.Writer)
-			common.Interrupt(m.link.Reader)
-			return
-		case <-m.timer.C:
-			if m.sessionManager.CloseIfNoSessionAndIdle(checkSize, checkCount) {
-				common.Must(m.done.Close())
-			}
-		}
-	}
+	m.cancel()
+	return nil
 }
 
 func writeFirstPayload(reader buf.Reader, writer *Writer) error {
@@ -259,23 +238,21 @@ func writeFirstPayload(reader buf.Reader, writer *Writer) error {
 	return nil
 }
 
-func fetchInput(ctx context.Context, s *Session, output buf.Writer) {
-	outbounds := session.OutboundsFromContext(ctx)
-	ob := outbounds[len(outbounds)-1]
-	transferType := protocol.TransferTypeStream
-	if ob.Target.Network == net.Network_UDP {
-		transferType = protocol.TransferTypePacket
+func fetchInput(ctx context.Context, s *Session, output buf.Writer, target net.Destination) {
+	// Timeout-only sessions may outlive their parent connection.
+	if ctx.Done() != nil && !session.TimeoutOnlyFromContext(ctx) {
+		stop := context.AfterFunc(ctx, func() { _ = s.Close(false) })
+		defer stop()
 	}
-	s.transferType = transferType
 	var inbound *session.Inbound
 	if session.IsReverseMuxFromContext(ctx) {
 		inbound = session.InboundFromContext(ctx)
 	}
-	writer := NewWriter(s.ID, ob.Target, output, transferType, xudp.GetGlobalID(ctx), inbound)
+	writer := NewWriter(s.ID, target, output, s.transferType, xudp.GetGlobalID(ctx), inbound)
 	defer s.Close(false)
 	defer writer.Close()
 
-	errors.LogInfo(ctx, "dispatching request to ", ob.Target)
+	errors.LogInfo(ctx, "dispatching request to ", target)
 	if err := writeFirstPayload(s.input, writer); err != nil {
 		errors.LogInfoInner(ctx, err, "failed to write first payload")
 		writer.hasError = true
@@ -291,7 +268,7 @@ func fetchInput(ctx context.Context, s *Session, output buf.Writer) {
 
 func (m *ClientWorker) IsClosing() bool {
 	sm := m.sessionManager
-	if m.strategy.MaxConnection > 0 && sm.Count() >= int(m.strategy.MaxConnection) {
+	if m.strategy.MaxConnection > 0 && uint32(sm.Count()) >= m.strategy.MaxConnection {
 		return true
 	}
 	return false
@@ -316,12 +293,17 @@ func (m *ClientWorker) Dispatch(ctx context.Context, link *transport.Link) bool 
 		return false
 	}
 
-	sm := m.sessionManager
-	s := sm.Allocate(&m.strategy, link.Reader, link.Writer)
+	outbounds := session.OutboundsFromContext(ctx)
+	target := outbounds[len(outbounds)-1].Target
+	transferType := protocol.TransferTypeStream
+	if target.Network == net.Network_UDP {
+		transferType = protocol.TransferTypePacket
+	}
+	s := m.sessionManager.allocate(&m.strategy, link.Reader, link.Writer, transferType)
 	if s == nil {
 		return false
 	}
-	go fetchInput(ctx, s, m.link.Writer)
+	go fetchInput(ctx, s, m.link.Writer, target)
 	if _, ok := link.Reader.(*pipe.Reader); !ok {
 		select {
 		case <-ctx.Done():
@@ -382,9 +364,7 @@ func (m *ClientWorker) handleStatusEnd(meta *FrameMetadata, reader *buf.Buffered
 }
 
 func (m *ClientWorker) fetchOutput() {
-	defer func() {
-		common.Must(m.done.Close())
-	}()
+	defer m.cancel()
 
 	reader := &buf.BufferedReader{Reader: m.link.Reader}
 
