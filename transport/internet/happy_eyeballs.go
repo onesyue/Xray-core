@@ -2,6 +2,7 @@ package internet
 
 import (
 	"context"
+	"math"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -27,15 +28,25 @@ func TcpRaceDial(ctx context.Context, src net.Address, ips []net.IP, port net.Po
 }
 
 func tcpRaceDial(ctx context.Context, dialer SystemDialer, src net.Address, ips []net.IP, port net.Port, sockopt *SocketConfig) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		dialerCounters.canceledRaces.Add(1)
+		return nil, err
+	}
+	cfg := sockopt.GetHappyEyeballs()
+	if cfg.GetMaxConcurrentTry() == 0 {
+		return nil, errors.New("竞速拨号的最大并发数必须大于零")
+	}
+	if cfg.TryDelayMs > math.MaxInt64/uint64(time.Millisecond) {
+		return nil, errors.New("竞速拨号的尝试间隔超出范围")
+	}
+	ips = sortIPs(ips, cfg.PrioritizeIpv6, cfg.Interleave)
 	if len(ips) < 2 {
-		panic("at least 2 ips is required to race dial")
+		return nil, errors.New("竞速拨号至少需要两个有效地址")
 	}
 
 	// A losing dialer may still be using nested options after the caller
 	// gets the winner and reuses its configuration.
 	sockopt = proto.CloneOf(sockopt)
-	cfg := sockopt.HappyEyeballs
-	ips = sortIPs(ips, cfg.PrioritizeIpv6, cfg.Interleave)
 	delay := time.Duration(cfg.TryDelayMs) * time.Millisecond
 	attemptCtx, cancel := context.WithCancel(ctx)
 	// An unbuffered send transfers ownership to this loop. Once it exits no
@@ -86,8 +97,8 @@ func tcpRaceDial(ctx context.Context, dialer SystemDialer, src net.Address, ips 
 			if ctx.Err() != nil {
 				break
 			}
-			if next == len(ips) || active == cfg.MaxConcurrentTry {
-				panic("impossible situation")
+			if next >= len(ips) || active >= cfg.MaxConcurrentTry {
+				continue
 			}
 			dest := net.TCPDestination(net.IPAddress(ips[next]), port)
 			dialerCounters.attempts.Add(1)
@@ -103,7 +114,7 @@ func tcpRaceDial(ctx context.Context, dialer SystemDialer, src net.Address, ips 
 	return nil, ctx.Err()
 }
 
-// sortIPs sort IPs according to rfc 8305.
+// sortIPs interleaves valid addresses according to RFC 8305.
 func sortIPs(ips []net.IP, prioritizeIPv6 bool, interleave uint32) []net.IP {
 	if len(ips) == 0 {
 		return ips
@@ -111,16 +122,18 @@ func sortIPs(ips []net.IP, prioritizeIPv6 bool, interleave uint32) []net.IP {
 	ip4 := make([]net.IP, 0, len(ips))
 	ip6 := make([]net.IP, 0, len(ips))
 	for _, ip := range ips {
-		parsedIp := net.IPAddress(ip).IP()
-		if len(parsedIp) == net.IPv4len {
-			ip4 = append(ip4, parsedIp)
-		} else {
-			ip6 = append(ip6, parsedIp)
+		if v4 := ip.To4(); v4 != nil {
+			ip4 = append(ip4, v4)
+		} else if len(ip) == net.IPv6len {
+			ip6 = append(ip6, ip)
 		}
 	}
 
-	if len(ip4) == 0 || len(ip6) == 0 {
-		return ips
+	if len(ip4) == 0 {
+		return ip6
+	}
+	if len(ip6) == 0 {
+		return ip4
 	}
 
 	newIPs := make([]net.IP, 0, len(ips))
@@ -163,16 +176,7 @@ func sortIPs(ips []net.IP, prioritizeIPv6 bool, interleave uint32) []net.IP {
 }
 
 func tcpTryDial(ctx context.Context, dialer SystemDialer, src net.Address, dest net.Destination, sockopt *SocketConfig, index int, results chan<- dialResult) {
-	if ctx.Err() != nil {
-		return
-	}
-	conn, err := dialer.Dial(ctx, src, dest, sockopt)
-	if err != nil && conn != nil {
-		conn.Close()
-		conn = nil
-	} else if err == nil && conn == nil {
-		err = errors.New("系统拨号器未返回连接")
-	}
+	conn, err := dialSystemOnce(ctx, dialer, src, dest, sockopt)
 	select {
 	case results <- dialResult{conn: conn, err: err, index: index}:
 	case <-ctx.Done():
