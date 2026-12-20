@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -166,5 +167,79 @@ func TestDomainMatcherCachePreservesRuleBoundaries(t *testing.T) {
 	combined := build("regexp:^first$,Full:second.test")
 	if !separate.MatchAny("second.test") || combined.MatchAny("second.test") {
 		t.Fatal("one pattern containing a separator reused the matcher for two rules")
+	}
+}
+
+func TestDomainMatcherBoundaries(t *testing.T) {
+	t.Setenv("xray.location.asset", writeAssetFixtures(t)[0].dir)
+	rules, err := ParseDomainRules([]string{
+		"full:EXAMPLE.test.", "domain:Example.Test.", "keyword:ExAm",
+		"regexp:^api[0-9]+[.]test$", "geosite:shared", "dotless:foo|bar", "regexp:.*",
+	}, Domain_Substr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, factory := range map[string]DomainMatcherFactory{
+		"mph": &MphDomainMatcherFactory{}, "compact": &CompactMphDomainMatcherFactory{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, err := factory.BuildMatcher(rules)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				input string
+				want  []uint32
+			}{
+				{"EXAMPLE.test.", []uint32{0, 1, 2, 6}},
+				{"_svc.Example.Test", []uint32{1, 2, 6}},
+				{"BADexample.test", []uint32{2, 6}},
+				{"Api2.Test.", []uint32{3, 6}},
+				{"FIRST.EXAMPLE.", []uint32{2, 4, 6}},
+				{"FOO|bar", []uint32{5, 6}},
+				{strings.Repeat("a", 63), []uint32{6}},
+			} {
+				got := m.Match(tc.input)
+				slices.Sort(got)
+				if !slices.Equal(got, tc.want) || !m.MatchAny(tc.input) {
+					t.Errorf("Match(%q) = %v, want %v and MatchAny true", tc.input, got, tc.want)
+				}
+			}
+			for _, input := range []string{"", ".", "..", ".example.test", "example..test", "example.test..",
+				" example.test", "example.test\t", "a\x00.test", "a\u3000.test", "a\xff.test", "a:443", "a/test",
+				"-a.test", "a-.test", strings.Repeat("a", 64), strings.Repeat("abc.", 64)} {
+				if got := m.Match(input); len(got) != 0 || m.MatchAny(input) {
+					t.Errorf("invalid domain %q matched %v", input, got)
+				}
+			}
+			cached, err := factory.BuildMatcher(rules)
+			if err != nil || !slices.Contains(cached.Match("FIRST.EXAMPLE."), 4) || cached.MatchAny("") {
+				t.Fatalf("cached matcher did not preserve boundaries: %v", err)
+			}
+		})
+	}
+}
+
+func TestDomainMatcherRejectsMalformedRules(t *testing.T) {
+	for name, rule := range map[string]*DomainRule{
+		"nil rule":           nil,
+		"missing value":      {},
+		"nil custom wrapper": {Value: (*DomainRule_Custom)(nil)},
+		"nil site wrapper":   {Value: (*DomainRule_Geosite)(nil)},
+		"missing custom":     {Value: &DomainRule_Custom{}},
+		"missing site":       {Value: &DomainRule_Geosite{}},
+		"blank code":         {Value: &DomainRule_Geosite{Geosite: &GeoSiteRule{File: DefaultGeoSiteDat, Code: " "}}},
+		"empty substring":    {Value: &DomainRule_Custom{Custom: &Domain{Type: Domain_Substr}}},
+		"blank regex":        {Value: &DomainRule_Custom{Custom: &Domain{Type: Domain_Regex, Value: "\t"}}},
+		"empty label":        {Value: &DomainRule_Custom{Custom: &Domain{Type: Domain_Domain, Value: "a..test"}}},
+		"root":               {Value: &DomainRule_Custom{Custom: &Domain{Type: Domain_Full, Value: "."}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, f := range []DomainMatcherFactory{&MphDomainMatcherFactory{}, &CompactMphDomainMatcherFactory{}} {
+				if m, err := f.BuildMatcher([]*DomainRule{rule}); err == nil || m != nil {
+					t.Errorf("%T accepted malformed rule", f)
+				}
+			}
+		})
 	}
 }
