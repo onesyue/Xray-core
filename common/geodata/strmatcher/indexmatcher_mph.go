@@ -71,7 +71,7 @@ func (g *MphIndexMatcher) Match(input string) []uint32 {
 		result = g.mph.Match(input) // a new slice, returned without another copy
 	}
 	if g.ac != nil {
-		result = append(result, g.ac.Match(input)...)
+		result = append(result, g.ac.match(input, true)...)
 	}
 	if g.regex != nil {
 		result = append(result, g.regex.Match(input)...)

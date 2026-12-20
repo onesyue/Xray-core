@@ -53,6 +53,11 @@ func (g *DomainMatcherGroup) AddDomainMatcher(matcher DomainMatcher, value uint3
 func (g *DomainMatcherGroup) Match(input string) []uint32 {
 	matches := make([][]uint32, 0, 5)
 	node := g.root
+	// The empty pattern lives at the root. Like DomainMatcher, it matches
+	// only the empty input or an empty final label, never every domain.
+	if len(node.values) != 0 && DomainMatcher("").Match(input) {
+		matches = append(matches, node.values)
+	}
 	for i := len(input); i > 0; {
 		for j := i - 1; ; j-- {
 			if input[j] == '.' { // Domain label found
@@ -82,6 +87,9 @@ func (g *DomainMatcherGroup) Match(input string) []uint32 {
 // MatchAny implements MatcherGroup.MatchAny.
 func (g *DomainMatcherGroup) MatchAny(input string) bool {
 	node := g.root
+	if len(node.values) != 0 && DomainMatcher("").Match(input) {
+		return true
+	}
 	for i := len(input); i > 0; {
 		for j := i - 1; ; j-- {
 			if input[j] == '.' {

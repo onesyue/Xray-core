@@ -21,6 +21,11 @@ func (s *LinearAnyMatcher) Add(matcher Matcher) {
 		}
 		s.full.AddFullMatcher(matcher)
 	case DomainMatcher:
+		if matcher == "" {
+			// The label set never visits its root during lookup.
+			s.addFallback(matcher)
+			return
+		}
 		if s.domain == nil {
 			s.domain = NewDomainMatcherSet()
 		}
@@ -31,11 +36,15 @@ func (s *LinearAnyMatcher) Add(matcher Matcher) {
 		}
 		s.substr.AddSubstrMatcher(matcher)
 	default:
-		if s.regex == nil {
-			s.regex = new(SimpleMatcherSet)
-		}
-		s.regex.AddMatcher(matcher)
+		s.addFallback(matcher)
 	}
+}
+
+func (s *LinearAnyMatcher) addFallback(matcher Matcher) {
+	if s.regex == nil {
+		s.regex = new(SimpleMatcherSet)
+	}
+	s.regex.AddMatcher(matcher)
 }
 
 // MatchAny implements AnyMatcher.MatchAny.

@@ -220,6 +220,73 @@ func TestACAutomatonMatcherGroup(t *testing.T) {
 	}
 }
 
+func TestACAutomatonBoundaries(t *testing.T) {
+	ac := NewACAutomatonMatcherGroup()
+	ac.AddDomainMatcher("Example.COM", 1)
+	ac.AddDomainMatcher("example.com", 1)
+	ac.AddDomainMatcher("example.com.", 2)
+	ac.AddFullMatcher("EXAMPLE.COM.", 3)
+	ac.AddDomainMatcher("com.", 4)
+	common.Must(ac.Build())
+	for _, tc := range []struct {
+		name, input string
+		want        []uint32
+	}{
+		{"empty", "", nil},
+		{"folded duplicates", "A.ExAmPlE.cOm", []uint32{1, 1}},
+		{"empty prefix", ".example.com", []uint32{1, 1}},
+		{"not a label", "notexample.com", nil},
+		{"dotted", "Example.com.", []uint32{3, 2, 4}},
+		{"extra dot", "example.com..", nil},
+		{"leading dot", ".example.com.", []uint32{2, 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkGroupMatch(t, ac, tc.input, tc.want)
+		})
+	}
+}
+
+func TestACAutomatonEmptyPatterns(t *testing.T) {
+	ac := NewACAutomatonMatcherGroup()
+	ac.AddDomainMatcher("", 1)
+	ac.AddFullMatcher("", 2)
+	common.Must(ac.Build())
+	checkGroupMatch(t, ac, "", []uint32{2, 1})
+	checkGroupMatch(t, ac, ".", []uint32{1})
+	checkGroupMatch(t, ac, "example.com.", []uint32{1})
+	checkGroupMatch(t, ac, "example.com", nil)
+
+	ac = NewACAutomatonMatcherGroup()
+	ac.AddSubstrMatcher("", 0)
+	ac.AddSubstrMatcher("", 3)
+	common.Must(ac.Build())
+	checkGroupMatch(t, ac, "", []uint32{0, 3})
+	checkGroupMatch(t, ac, "abc", []uint32{0, 3})
+}
+
+func TestACAutomatonFailureChain(t *testing.T) {
+	ac := NewACAutomatonMatcherGroup()
+	ac.AddSubstrMatcher("abc", 1)
+	ac.AddSubstrMatcher("ab", 2)
+	ac.AddSubstrMatcher("a", 3)
+	ac.AddSubstrMatcher("A", 4)
+	common.Must(ac.Build())
+	checkGroupMatch(t, ac, "abC", []uint32{1, 2, 3, 4})
+}
+
+func TestACAutomatonRebuild(t *testing.T) {
+	ac := NewACAutomatonMatcherGroup()
+	ac.AddSubstrMatcher("a", 1)
+	common.Must(ac.Build())
+	// The second "a" follows a fallback to the same node until "aa" is added.
+	common.Must(ac.Build())
+	checkGroupMatch(t, ac, "aa", []uint32{1, 1})
+	ac.AddSubstrMatcher("aa", 2)
+	common.Must(ac.Build())
+	checkGroupMatch(t, ac, "a", []uint32{1})
+	checkGroupMatch(t, ac, "aa", []uint32{2, 1, 1})
+}
+
 func TestACAutomatonMatcherGroupSubstr(t *testing.T) {
 	patterns := []struct {
 		pattern string

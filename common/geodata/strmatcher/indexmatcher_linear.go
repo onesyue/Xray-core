@@ -2,11 +2,12 @@ package strmatcher
 
 // LinearIndexMatcher is an implementation of IndexMatcher.
 type LinearIndexMatcher struct {
-	count  uint32
-	full   *FullMatcherGroup
-	domain *DomainMatcherGroup
-	substr *SubstrMatcherGroup
-	regex  *SimpleMatcherGroup
+	count       uint32
+	full        *FullMatcherGroup
+	domain      *DomainMatcherGroup
+	substr      *SubstrMatcherGroup
+	regex       *SimpleMatcherGroup
+	emptySubstr []uint32
 }
 
 func NewLinearIndexMatcher() *LinearIndexMatcher {
@@ -30,6 +31,12 @@ func (g *LinearIndexMatcher) Add(matcher Matcher) uint32 {
 		}
 		g.domain.AddDomainMatcher(matcher, index)
 	case SubstrMatcher:
+		// LastIndex cannot advance past an empty substring. Count each
+		// registration once at LastIndex(input, ""), the end of the input.
+		if matcher == "" {
+			g.emptySubstr = append(g.emptySubstr, index)
+			break
+		}
 		if g.substr == nil {
 			g.substr = new(SubstrMatcherGroup)
 		}
@@ -68,6 +75,9 @@ func (g *LinearIndexMatcher) Match(input string) []uint32 {
 			result = append(result, matches)
 		}
 	}
+	if len(g.emptySubstr) != 0 {
+		result = append(result, g.emptySubstr)
+	}
 	if g.regex != nil {
 		if matches := g.regex.Match(input); len(matches) > 0 {
 			result = append(result, matches)
@@ -87,7 +97,7 @@ func (g *LinearIndexMatcher) MatchAny(input string) bool {
 	if g.substr != nil && g.substr.MatchAny(input) {
 		return true
 	}
-	return g.regex != nil && g.regex.MatchAny(input)
+	return len(g.emptySubstr) != 0 || g.regex != nil && g.regex.MatchAny(input)
 }
 
 // Size implements IndexMatcher.Size.

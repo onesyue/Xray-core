@@ -101,3 +101,37 @@ func TestEmptyDomainMatcherGroup(t *testing.T) {
 		t.Error("Expect [], but ", r)
 	}
 }
+
+func TestDomainMatcherGroupBoundaries(t *testing.T) {
+	g := NewDomainMatcherGroup()
+	for i, pattern := range []DomainMatcher{"", "example.com", "example.com.", "example.com.", "com.", "Example.COM"} {
+		g.AddDomainMatcher(pattern, uint32(i))
+	}
+	for _, tc := range []struct {
+		name, input string
+		want        []uint32
+	}{
+		{"empty", "", []uint32{0}},
+		{"root", ".", []uint32{0}},
+		{"label boundary", "notexample.com", nil},
+		{"raw case", "Example.COM", []uint32{5}},
+		{"no implicit folding", "EXAMPLE.COM", nil},
+		{"undotted", "x.example.com", []uint32{1}},
+		{"dotted duplicates", "x.example.com.", []uint32{2, 3, 4, 0}},
+		{"extra dot", "example.com..", []uint32{0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkGroupMatch(t, g, tc.input, tc.want)
+		})
+	}
+}
+
+func checkGroupMatch(t *testing.T, g MatcherGroup, input string, want []uint32) {
+	t.Helper()
+	if got := g.Match(input); !reflect.DeepEqual(got, want) {
+		t.Errorf("Match(%q) = %v, want %v", input, got, want)
+	}
+	if got := g.MatchAny(input); got != (len(want) != 0) {
+		t.Errorf("MatchAny(%q) = %v, want %v", input, got, !got)
+	}
+}

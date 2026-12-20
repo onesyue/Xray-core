@@ -93,3 +93,51 @@ func TestLinearIndexMatcher(t *testing.T) {
 		}
 	}
 }
+
+func TestIndexMatcherEmptyPatterns(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		g    IndexMatcher
+	}{
+		{"linear", NewLinearIndexMatcher()},
+		{"mph", NewMphIndexMatcher()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := tc.g
+			g.Add(SubstrMatcher(""))
+			g.Add(DomainMatcher(""))
+			g.Add(FullMatcher(""))
+			g.Add(SubstrMatcher(""))
+			g.Add(SubstrMatcher("foo"))
+			common.Must(g.Build())
+			checkGroupMatch(t, g, "", []uint32{3, 2, 1, 4})
+			checkGroupMatch(t, g, "foo.", []uint32{2, 5, 1, 4})
+			checkGroupMatch(t, g, "bar", []uint32{1, 4})
+			clear(g.Match("bar"))
+			checkGroupMatch(t, g, "bar", []uint32{1, 4})
+		})
+	}
+}
+
+func TestIndexMatcherSubstrPriority(t *testing.T) {
+	for _, g := range []IndexMatcher{NewLinearIndexMatcher(), NewMphIndexMatcher()} {
+		g.Add(SubstrMatcher("f"))
+		g.Add(SubstrMatcher("foo"))
+		g.Add(SubstrMatcher(""))
+		g.Add(SubstrMatcher("fo"))
+		g.Add(SubstrMatcher("f"))
+		common.Must(g.Build())
+		checkGroupMatch(t, g, "foo", []uint32{1, 2, 4, 5, 3})
+		checkGroupMatch(t, g, "ffoo", []uint32{1, 5, 1, 2, 4, 5, 3})
+	}
+}
+
+func TestLinearAnyEmptyDomain(t *testing.T) {
+	g := NewLinearAnyMatcher()
+	g.Add(DomainMatcher(""))
+	for _, input := range []string{"", ".", "foo.", "foo", "a.b"} {
+		if got := g.MatchAny(input); got != DomainMatcher("").Match(input) {
+			t.Errorf("MatchAny(%q) = %v", input, got)
+		}
+	}
+}
