@@ -2,7 +2,9 @@ package stats_test
 
 import (
 	"context"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	. "github.com/xtls/xray-core/app/stats"
@@ -12,6 +14,143 @@ import (
 
 func TestInterface(t *testing.T) {
 	_ = stats.Manager(new(Manager))
+}
+
+func TestManagerDiagnostics(t *testing.T) {
+	m, err := NewManager(t.Context(), &Config{})
+	common.Must(err)
+	_, err = m.RegisterCounter("private-name")
+	common.Must(err)
+	om, err := m.RegisterOnlineMap("private-name")
+	common.Must(err)
+	om.AddIP("private-address")
+	om.AddIP("private-address")
+	c, err := m.RegisterChannel("first")
+	common.Must(err)
+	var missing context.Context
+	c.Publish(missing, "disabled")
+	if m.DiagnosticSnapshot() != (StatsSnapshot{}) {
+		t.Fatal("diagnostics should be disabled by default")
+	}
+	m.SetDiagnosticsEnabled(true)
+	want := StatsSnapshot{Counters: 1, OnlineMaps: 1, OnlineEntries: 1, Channels: 1}
+	if got := m.DiagnosticSnapshot(); got != want {
+		t.Fatalf("registry snapshot = %+v, want %+v", got, want)
+	}
+	c.Publish(missing, nil)
+	c.Publish(t.Context(), "queued before start")
+	common.Must(m.UnregisterChannel("first"))
+	c.Publish(t.Context(), "closed")
+	next, err := m.GetOrRegisterChannel("second")
+	common.Must(err)
+	common.Must(next.Close())
+	next.Publish(t.Context(), nil)
+	m.SetDiagnosticsEnabled(true)
+	want.DroppedChannelEvents = 4
+	if got := m.DiagnosticSnapshot(); got != want {
+		t.Fatalf("drop accounting across registrations = %+v, want %+v", got, want)
+	}
+	common.Must(m.UnregisterCounter("private-name"))
+	common.Must(m.UnregisterOnlineMap("private-name"))
+	common.Must(m.Close())
+	m.SetDiagnosticsEnabled(false)
+	if m.DiagnosticSnapshot() != (StatsSnapshot{}) {
+		t.Fatal("disabled diagnostics exposed counts")
+	}
+	m.SetDiagnosticsEnabled(true)
+	if m.DiagnosticSnapshot() != (StatsSnapshot{}) {
+		t.Fatal("stale registry or drops after reset")
+	}
+}
+
+func TestChannelDropAccounting(t *testing.T) {
+	// Register outside synctest so the process-wide debug logger stays outside
+	// the bubble. Restart inside to create the queue and signals there.
+	m, err := NewManager(t.Context(), &Config{})
+	common.Must(err)
+	defer func() { common.Must(m.Close()) }()
+	m.SetDiagnosticsEnabled(true)
+	c, err := m.RegisterChannel("events")
+	common.Must(err)
+	common.Must(c.Close())
+	synctest.Test(t, func(t *testing.T) {
+		common.Must(c.Start())
+		defer func() { common.Must(c.Close()) }()
+		a, err := c.Subscribe()
+		common.Must(err)
+		b, err := c.Subscribe()
+		common.Must(err)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		c.Publish(ctx, "immediate")
+		synctest.Wait()
+		if len(a) != 1 || len(b) != 1 || m.DiagnosticSnapshot().DroppedChannelEvents != 0 {
+			t.Fatal("immediate non-blocking delivery was dropped")
+		}
+		for i := range cap(a) - 1 {
+			c.Publish(t.Context(), i)
+		}
+		synctest.Wait()
+		ctx, cancel = context.WithCancel(t.Context())
+		c.Publish(ctx, "blocked")
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if got := m.DiagnosticSnapshot().DroppedChannelEvents; got != 1 {
+			t.Fatalf("canceled publication should drop once across subscribers, got %d", got)
+		}
+		c.Publish(t.Context(), "pending")
+		synctest.Wait()
+		if m.DiagnosticSnapshot().DroppedChannelEvents != 1 {
+			t.Fatal("deferred delivery counted as a drop")
+		}
+		common.Must(c.Close())
+		if got := m.DiagnosticSnapshot().DroppedChannelEvents; got != 2 {
+			t.Fatalf("shutdown should drop the pending publication once, total = %d", got)
+		}
+		common.Must(c.Start())
+		c.Publish(t.Context(), nil)
+		synctest.Wait()
+		if got := m.DiagnosticSnapshot().DroppedChannelEvents; got != 3 {
+			t.Fatalf("publication without subscribers was not counted, total = %d", got)
+		}
+	})
+}
+
+func TestConcurrentRegistration(t *testing.T) {
+	m, err := NewManager(t.Context(), &Config{})
+	common.Must(err)
+	common.Must(m.Start())
+	m.SetDiagnosticsEnabled(true)
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Go(func() {
+			for range 30 {
+				counter, err := m.GetOrRegisterCounter("shared")
+				common.Must(err)
+				counter.Add(1)
+				om, err := m.GetOrRegisterOnlineMap("shared")
+				common.Must(err)
+				om.AddIP("shared")
+				c, err := m.GetOrRegisterChannel("shared")
+				common.Must(err)
+				c.Publish(t.Context(), nil)
+				s := m.DiagnosticSnapshot()
+				if s.Counters > 1 || s.Channels > 1 || s.OnlineMaps > 1 || s.OnlineEntries > s.OnlineMaps {
+					t.Errorf("inconsistent registry: %+v", s)
+				}
+				om.RemoveIP("shared")
+				common.Must(m.UnregisterChannel("shared"))
+				common.Must(m.UnregisterCounter("shared"))
+				common.Must(m.UnregisterOnlineMap("shared"))
+			}
+		})
+	}
+	wg.Wait()
+	if m.GetCounter("shared") != nil || m.GetOnlineMap("shared") != nil || m.GetChannel("shared") != nil {
+		t.Fatal("registration survived final unregister")
+	}
+	common.Must(m.Close())
 }
 
 func TestStatsChannelRunnable(t *testing.T) {
