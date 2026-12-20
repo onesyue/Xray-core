@@ -19,7 +19,8 @@ func RegisterLua(L *lua.LState) {
 			"Error":   Severity_Error,
 		} {
 			module.RawSetString(name, L.NewFunction(func(L *lua.LState) int {
-				if GetSeverity() < severity {
+				handler := HandlerForSeverity(severity)
+				if handler == nil {
 					return 0
 				}
 				var content strings.Builder
@@ -36,7 +37,7 @@ func RegisterLua(L *lua.LState) {
 				for i := 1; i <= L.GetTop(); i++ {
 					content.WriteString(luaLogString(L, L.Get(i)))
 				}
-				Record(&GeneralMessage{
+				handler.Handle(&GeneralMessage{
 					Severity: severity,
 					Content:  content.String(),
 				})

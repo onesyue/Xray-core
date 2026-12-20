@@ -164,6 +164,37 @@ func TestLuaLogSeverity(t *testing.T) {
 	}
 }
 
+func TestLuaLogHandlerSwapDuringFormatting(t *testing.T) {
+	previous := logHandler.Load()
+	t.Cleanup(func() { logHandler.Store(previous) })
+	first := &luaSeverityLogHandler{level: Severity_Debug}
+	next := &luaSeverityLogHandler{level: Severity_Error}
+	RegisterHandler(first)
+
+	L := lua.NewState()
+	defer L.Close()
+	RegisterLua(L)
+	L.SetGlobal("swap", L.NewFunction(func(L *lua.LState) int {
+		RegisterHandler(next)
+		L.Push(lua.LString("debug"))
+		return 1
+	}))
+	if err := L.DoString(`
+		local log = require("xray.log")
+		log.Debug(setmetatable({}, {__tostring = swap}))
+		log.Debug("filtered")
+		log.Error("error")
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if len(first.messages) != 1 || first.messages[0].String() != "[Debug] <string>: debug" {
+		t.Fatalf("original handler received %v", first.messages)
+	}
+	if len(next.messages) != 1 || next.messages[0].String() != "[Error] <string>: error" {
+		t.Fatalf("replacement handler received %v", next.messages)
+	}
+}
+
 type luaDiscardLogHandler struct{ level Severity }
 
 func (luaDiscardLogHandler) Handle(Message)       {}
