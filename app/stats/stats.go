@@ -3,6 +3,7 @@ package stats
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
@@ -11,19 +12,65 @@ import (
 
 // Manager is an implementation of stats.Manager.
 type Manager struct {
-	access     sync.RWMutex
-	counters   map[string]*Counter
-	onlineMaps map[string]*OnlineMap
-	channels   map[string]*Channel
-	running    bool
+	access      sync.RWMutex
+	counters    map[string]*Counter
+	onlineMaps  map[string]*OnlineMap
+	channels    map[string]*Channel
+	running     bool
+	diagnostics *channelDiagnostics
+}
+
+// StatsSnapshot contains registry sizes and delivery failures, never names,
+// addresses, counter values or message contents.
+type StatsSnapshot struct {
+	Counters, OnlineMaps, OnlineEntries, Channels int
+	// Count a publication once if rejected, sent without listeners, or if
+	// one or more deliveries were abandoned.
+	DroppedChannelEvents uint64
+}
+
+// Shared by the manager's channels so retiring a channel preserves its drops
+// without keeping the registry alive.
+type channelDiagnostics struct {
+	dropped atomic.Pointer[atomic.Uint64]
+}
+
+// SetDiagnosticsEnabled enables per-manager diagnostics. Disabling discards
+// the accumulated drops, including those from previously removed channels.
+func (m *Manager) SetDiagnosticsEnabled(enabled bool) {
+	if enabled {
+		m.diagnostics.dropped.CompareAndSwap(nil, new(atomic.Uint64))
+	} else {
+		m.diagnostics.dropped.Store(nil)
+	}
+}
+
+// DiagnosticSnapshot returns zero values while disabled. Entry counts are
+// sampled independently per online map, without inspecting any keys.
+func (m *Manager) DiagnosticSnapshot() (s StatsSnapshot) {
+	drops := m.diagnostics.dropped.Load()
+	if drops == nil {
+		return s
+	}
+	m.access.RLock()
+	defer m.access.RUnlock()
+	s.Counters = len(m.counters)
+	s.OnlineMaps = len(m.onlineMaps)
+	s.Channels = len(m.channels)
+	for _, om := range m.onlineMaps {
+		s.OnlineEntries += om.Count()
+	}
+	s.DroppedChannelEvents = drops.Load()
+	return s
 }
 
 // NewManager creates an instance of Statistics Manager.
 func NewManager(ctx context.Context, config *Config) (*Manager, error) {
 	m := &Manager{
-		counters:   make(map[string]*Counter),
-		onlineMaps: make(map[string]*OnlineMap),
-		channels:   make(map[string]*Channel),
+		counters:    make(map[string]*Counter),
+		onlineMaps:  make(map[string]*OnlineMap),
+		channels:    make(map[string]*Channel),
+		diagnostics: new(channelDiagnostics),
 	}
 
 	return m, nil
@@ -168,13 +215,7 @@ func (m *Manager) RegisterChannel(name string) (stats.Channel, error) {
 	if _, found := m.channels[name]; found {
 		return nil, errors.New("Channel ", name, " already registered.")
 	}
-	errors.LogDebug(context.Background(), "create new channel ", name)
-	c := NewChannel(&ChannelConfig{BufferSize: 64, Blocking: false})
-	m.channels[name] = c
-	if m.running {
-		return c, c.Start()
-	}
-	return c, nil
+	return m.registerChannelLocked(name)
 }
 
 // GetOrRegisterChannel implements stats.Manager.
@@ -185,8 +226,13 @@ func (m *Manager) GetOrRegisterChannel(name string) (stats.Channel, error) {
 	if c, found := m.channels[name]; found {
 		return c, nil
 	}
+	return m.registerChannelLocked(name)
+}
+
+func (m *Manager) registerChannelLocked(name string) (stats.Channel, error) {
 	errors.LogDebug(context.Background(), "create new channel ", name)
 	c := NewChannel(&ChannelConfig{BufferSize: 64, Blocking: false})
+	c.diagnostics = m.diagnostics
 	if m.running {
 		// Start before publishing so no goroutine can observe an unstarted channel.
 		if err := c.Start(); err != nil {
