@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/netip"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/xtls/xray-core/common"
@@ -25,6 +26,8 @@ import (
 
 // Handler is managing object that tie together tun interface, ip stack and dispatch connections to the routing
 type Handler struct {
+	lifecycle       sync.Mutex
+	closed          bool
 	ctx             context.Context
 	config          *Config
 	stack           Stack
@@ -97,6 +100,9 @@ func (t *Handler) Init(ctx context.Context, pm policy.Manager, dispatcher routin
 	}
 
 	t.ctx = core.ToBackgroundDetachedContext(ctx)
+	if d := diagnosticsFromContext(ctx); d != nil {
+		t.ctx = context.WithValue(t.ctx, diagnosticKey{}, d)
+	}
 	t.policyManager = pm
 	t.dispatcher = dispatcher
 
@@ -121,6 +127,14 @@ func (t *Handler) Init(ctx context.Context, pm policy.Manager, dispatcher routin
 }
 
 func (t *Handler) Start() error {
+	t.lifecycle.Lock()
+	defer t.lifecycle.Unlock()
+	if t.closed {
+		return errors.New("tun handler closed")
+	}
+	if t.stack != nil {
+		return nil
+	}
 	tunName := t.config.Name
 	tunInterface, err := NewTun(t.config)
 	if err != nil {
@@ -265,6 +279,12 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
 
 // Close implements common.Closable.
 func (t *Handler) Close() error {
+	t.lifecycle.Lock()
+	defer t.lifecycle.Unlock()
+	if t.closed {
+		return nil
+	}
+	t.closed = true
 	return errors.Combine(common.CloseIfExists(t.stack), common.CloseIfExists(t.tun))
 }
 

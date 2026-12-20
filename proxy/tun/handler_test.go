@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,9 +12,55 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 )
+
+type countedTun struct {
+	*link
+	closes atomic.Int32
+}
+
+func (l *countedTun) Close() error {
+	l.closes.Add(1)
+	return l.link.Close()
+}
+
+func TestHandlerDiagnosticsAndConcurrentClose(t *testing.T) {
+	ctx, snapshot := WithDiagnostics(context.WithValue(context.Background(), core.XrayKey(1), new(core.Instance)))
+	h := new(Handler)
+	if err := h.Init(ctx, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	l := &countedTun{link: newLink()}
+	s, err := NewStack(h.ctx, StackOptions{Tun: l, MTU: testMTU}, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.stack, h.tun = s, l
+	s.Input(nil)
+	if got := snapshot(); got != (DiagnosticSnapshot{DroppedPackets: 1, TruncatedPackets: 1}) {
+		t.Fatalf("detached handler context lost diagnostics: %+v", got)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := h.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := l.closes.Load(); got != 1 {
+		t.Fatalf("closed TUN %d times", got)
+	}
+	if h.Start() == nil {
+		t.Fatal("closed handler restarted")
+	}
+}
 
 type testCounter struct {
 	value int64
