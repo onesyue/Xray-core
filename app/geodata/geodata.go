@@ -22,22 +22,15 @@ type Instance struct {
 }
 
 func New(ctx context.Context, config *Config) (*Instance, error) {
+	if config == nil {
+		return nil, errors.New("地理数据配置为空")
+	}
 	if config.Cron == "" {
 		return &Instance{}, nil
 	}
 
 	g := &Instance{
 		assets: config.Assets,
-	}
-
-	if len(g.assets) > 0 {
-		var dispatcher routing.Dispatcher
-		if err := core.RequireFeatures(ctx, func(d routing.Dispatcher) {
-			dispatcher = d
-		}); err != nil {
-			return nil, errors.New("failed to get dispatcher for geodata downloader").Base(err)
-		}
-		g.downloader = newDownloader(ctx, dispatcher, config.Outbound)
 	}
 
 	g.tasker = cron.New(
@@ -47,9 +40,32 @@ func New(ctx context.Context, config *Config) (*Instance, error) {
 	if _, err := g.tasker.AddFunc(config.Cron, g.execute); err != nil {
 		return nil, errors.New("invalid geodata cron").Base(err)
 	}
+	if len(g.assets) > 0 {
+		for _, asset := range g.assets {
+			if asset == nil {
+				return nil, errors.New("地理数据资源为空")
+			}
+		}
+		if ctx == nil || core.FromContext(ctx) == nil {
+			return nil, errors.New("缺少核心实例")
+		}
+		if err := g.bindDownloader(ctx, core.FromContext(ctx), config.Outbound); err != nil {
+			return nil, errors.New("failed to get dispatcher for geodata downloader").Base(err)
+		}
+	}
 	errors.LogInfo(ctx, "scheduled geodata reload with cron: ", config.Cron)
 
 	return g, nil
+}
+
+// The dispatcher can be registered after this application. Construct both
+// clients only when the actual dependency is available.
+func (g *Instance) bindDownloader(ctx context.Context, s *core.Instance, outbound string) error {
+	return s.RequireFeatures(func(d routing.Dispatcher) {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.downloader = newDownloader(ctx, d, outbound)
+	}, false)
 }
 
 func (g *Instance) execute() {
@@ -101,6 +117,9 @@ func (g *Instance) Start() error {
 		return nil
 	}
 
+	if len(g.assets) != 0 && g.downloader == nil {
+		return errors.New("地理数据下载器尚未就绪")
+	}
 	if g.tasker != nil {
 		g.tasker.Start()
 	}

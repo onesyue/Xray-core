@@ -3,9 +3,10 @@ package core_test
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
+	stdnet "net"
 	"testing"
-	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/xtls/xray-core/app/dispatcher"
@@ -16,7 +17,6 @@ import (
 	core "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/testing/servers/tcp"
-	"github.com/xtls/xray-core/testing/servers/udp"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -88,13 +88,42 @@ func TestXrayDial(t *testing.T) {
 	}
 }
 
-func TestXrayDialUDPConn(t *testing.T) {
-	udpServer := udp.Server{
-		MsgProcessor: xor,
+// startUDPEcho owns one loopback socket. Closing the socket unblocks the
+// reader, and cleanup joins it before the next test can start.
+func startUDPEcho(t *testing.T, process func([]byte) []byte) net.Destination {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.LocalHostIP.IP()})
+	if err != nil {
+		t.Fatal("cannot start local datagram server")
 	}
-	dest, err := udpServer.Start()
-	common.Must(err)
-	defer udpServer.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 2048)
+		for {
+			n, peer, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				if !errors.Is(err, stdnet.ErrClosed) {
+					t.Error("datagram read failed")
+				}
+				return
+			}
+			if _, err := conn.WriteToUDP(process(buf[:n]), peer); err != nil {
+				t.Error("datagram reply failed")
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		conn.Close()
+		<-done
+	})
+	local := conn.LocalAddr().(*net.UDPAddr)
+	return net.UDPDestination(net.IPAddress(local.IP), net.Port(local.Port))
+}
+
+func TestXrayDialUDPConn(t *testing.T) {
+	dest := startUDPEcho(t, xor)
 
 	config := &core.Config{
 		App: []*serial.TypedMessage{
@@ -132,8 +161,6 @@ func TestXrayDialUDPConn(t *testing.T) {
 		}
 	}
 
-	time.Sleep(time.Millisecond * 500)
-
 	receive := make([]byte, size*2)
 	for i := 0; i < 2; i++ {
 		n, err := conn.Read(receive)
@@ -151,19 +178,8 @@ func TestXrayDialUDPConn(t *testing.T) {
 }
 
 func TestXrayDialUDP(t *testing.T) {
-	udpServer1 := udp.Server{
-		MsgProcessor: xor,
-	}
-	dest1, err := udpServer1.Start()
-	common.Must(err)
-	defer udpServer1.Close()
-
-	udpServer2 := udp.Server{
-		MsgProcessor: xor2,
-	}
-	dest2, err := udpServer2.Start()
-	common.Must(err)
-	defer udpServer2.Close()
+	dest1 := startUDPEcho(t, xor)
+	dest2 := startUDPEcho(t, xor2)
 
 	config := &core.Config{
 		App: []*serial.TypedMessage{
