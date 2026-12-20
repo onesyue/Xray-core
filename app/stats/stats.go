@@ -132,6 +132,22 @@ func (m *Manager) GetCounter(name string) stats.Counter {
 	return nil
 }
 
+// SnapshotCounter pins the registration through the read or atomic reset.
+// A missing name is never registered as a side effect.
+func (m *Manager) SnapshotCounter(name string, reset bool) (int64, bool) {
+	m.access.RLock()
+	defer m.access.RUnlock()
+
+	c := m.counters[name]
+	if c == nil {
+		return 0, false
+	}
+	if reset {
+		return c.Set(0), true
+	}
+	return c.Value(), true
+}
+
 // VisitCounters calls visitor function on all managed counters.
 func (m *Manager) VisitCounters(visitor func(string, stats.Counter) bool) {
 	m.access.RLock()
@@ -251,7 +267,7 @@ func (m *Manager) UnregisterChannel(name string) error {
 	if c, found := m.channels[name]; found {
 		errors.LogDebug(context.Background(), "remove channel ", name)
 		delete(m.channels, name)
-		return c.Close()
+		return c.close(true)
 	}
 	return nil
 }
@@ -312,7 +328,7 @@ func (m *Manager) Close() error {
 	for name, channel := range m.channels {
 		errors.LogDebug(context.Background(), "remove channel ", name)
 		delete(m.channels, name)
-		if err := channel.Close(); err != nil {
+		if err := channel.close(true); err != nil {
 			errs = append(errs, err)
 		}
 	}
