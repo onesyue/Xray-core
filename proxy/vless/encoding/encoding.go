@@ -3,6 +3,7 @@ package encoding
 import (
 	"context"
 	"io"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -10,7 +11,6 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/common/uuid"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/vless"
 )
@@ -60,8 +60,46 @@ func EncodeRequestHeader(writer io.Writer, request *protocol.RequestHeader, requ
 	return nil
 }
 
+// HandshakeStats counts VLESS request header failures since process start.
+// AuthRejections and Fallbacks are overlapping subsets of Failures. Fallbacks
+// count handoffs to fallback selection, not successful connections.
+type HandshakeStats struct {
+	Failures       uint64
+	AuthRejections uint64
+	Fallbacks      uint64
+}
+
+var headerStats struct {
+	failures, authRejections, fallbacks atomic.Uint64
+}
+
+// ReadHandshakeStats returns a copy. Each field is loaded independently.
+func ReadHandshakeStats() HandshakeStats {
+	return HandshakeStats{
+		Failures:       headerStats.failures.Load(),
+		AuthRejections: headerStats.authRejections.Load(),
+		Fallbacks:      headerStats.fallbacks.Load(),
+	}
+}
+
 // DecodeRequestHeader decodes and returns (if successful) a RequestHeader from an input stream.
 func DecodeRequestHeader(isfb bool, first *buf.Buffer, reader io.Reader, validator vless.Validator) ([]byte, *protocol.RequestHeader, *Addons, bool, error) {
+	id, request, addons, fallback, err := decodeRequestHeader(isfb, first, reader, validator)
+	if err != nil {
+		headerStats.failures.Add(1)
+		if fallback {
+			headerStats.fallbacks.Add(1)
+		}
+	}
+	return id, request, addons, fallback, err
+}
+
+func decodeRequestHeader(isfb bool, first *buf.Buffer, reader io.Reader, validator vless.Validator) ([]byte, *protocol.RequestHeader, *Addons, bool, error) {
+	// Peek only at the version and user ID. The addons length can come
+	// from the next read when the caller supplies a split header.
+	if isfb && first.Len() < 17 {
+		return nil, nil, nil, true, errors.New("首包过短，直接回落")
+	}
 	buffer := buf.StackNew()
 	defer buffer.Release()
 
@@ -92,8 +130,8 @@ func DecodeRequestHeader(isfb bool, first *buf.Buffer, reader io.Reader, validat
 		}
 
 		if request.User = validator.Get(id); request.User == nil {
-			u := uuid.UUID(id)
-			return nil, nil, nil, isfb, errors.New("invalid request user id: " + u.String())
+			headerStats.authRejections.Add(1)
+			return nil, nil, nil, isfb, errors.New("无效的 VLESS 用户标识")
 		}
 
 		if isfb {

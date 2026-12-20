@@ -294,19 +294,13 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		Buffer: buf.MultiBuffer{first},
 	}
 
-	var userSentID []byte // not MemoryAccount.ID
-	var request *protocol.RequestHeader
-	var requestAddons *encoding.Addons
-	var err error
-
 	napfb := h.fallbacks
-	isfb := napfb != nil
-
-	if isfb && firstLen < 18 {
-		err = errors.New("fallback directly")
-	} else {
-		userSentID, request, requestAddons, isfb, err = encoding.DecodeRequestHeader(isfb, first, reader, h.validator)
+	prefix := first
+	if napfb != nil && firstLen < 18 {
+		// Direct fallback. Keep all bytes in reader and skip the ID lookup.
+		prefix = nil
 	}
+	userSentID, request, requestAddons, isfb, err := encoding.DecodeRequestHeader(napfb != nil, prefix, reader, h.validator)
 
 	if err != nil {
 		if isfb {

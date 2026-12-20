@@ -24,75 +24,111 @@ func ProcessUUID(id [16]byte) [16]byte {
 	return id
 }
 
-// MemoryValidator stores valid VLESS users.
+// ValidatorStats is a per-validator snapshot of rejected management operations.
+// Authentication failures are counted separately by the request decoder.
+type ValidatorStats struct {
+	InvalidUsers    uint64
+	DuplicateEmails uint64
+	RejectedDeletes uint64
+}
+
+// MemoryValidator stores valid VLESS users. Its zero value is ready for use.
 type MemoryValidator struct {
-	// Considering email's usage here, map + sync.Mutex/RWMutex may have better performance.
-	email sync.Map
-	users sync.Map
+	// Both indexes must be published and removed together.
+	mu    sync.RWMutex
+	email map[string]*protocol.MemoryUser
+	users map[[16]byte]*protocol.MemoryUser
+	stats ValidatorStats
+}
+
+// Stats returns a copy without exposing user data or mutable counters.
+func (v *MemoryValidator) Stats() ValidatorStats {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.stats
 }
 
 // Add a VLESS user, Email must be empty or unique.
 func (v *MemoryValidator) Add(u *protocol.MemoryUser) error {
-	if u.Email != "" {
-		_, loaded := v.email.LoadOrStore(strings.ToLower(u.Email), u)
-		if loaded {
-			return errors.New("User ", u.Email, " already exists.")
-		}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	var account *MemoryAccount
+	if u != nil {
+		account, _ = u.Account.(*MemoryAccount)
 	}
-	v.users.Store(ProcessUUID(u.Account.(*MemoryAccount).ID.UUID()), u)
+	if account == nil || account.ID == nil {
+		v.stats.InvalidUsers++
+		return errors.New("无效的 VLESS 用户")
+	}
+	if v.users == nil {
+		v.users = make(map[[16]byte]*protocol.MemoryUser)
+		v.email = make(map[string]*protocol.MemoryUser)
+	}
+	if u.Email != "" {
+		key := strings.ToLower(u.Email)
+		if v.email[key] != nil {
+			v.stats.DuplicateEmails++
+			return errors.New("用户已存在")
+		}
+		v.email[key] = u
+	}
+	v.users[ProcessUUID(account.ID.UUID())] = u
 	return nil
 }
 
 // Del a VLESS user with a non-empty Email.
 func (v *MemoryValidator) Del(e string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	if e == "" {
-		return errors.New("Email must not be empty.")
+		v.stats.RejectedDeletes++
+		return errors.New("邮箱不能为空")
 	}
-	le := strings.ToLower(e)
-	u, _ := v.email.Load(le)
+	key := strings.ToLower(e)
+	u := v.email[key]
 	if u == nil {
-		return errors.New("User ", e, " not found.")
+		v.stats.RejectedDeletes++
+		return errors.New("用户不存在")
 	}
-	v.email.Delete(le)
-	v.users.Delete(ProcessUUID(u.(*protocol.MemoryUser).Account.(*MemoryAccount).ID.UUID()))
+	delete(v.email, key)
+	id := ProcessUUID(u.Account.(*MemoryAccount).ID.UUID())
+	// A later registration can share the same ID after route normalization.
+	if v.users[id] == u {
+		delete(v.users, id)
+	}
 	return nil
 }
 
 // Get a VLESS user with UUID, nil if user doesn't exist.
 func (v *MemoryValidator) Get(id uuid.UUID) *protocol.MemoryUser {
-	u, _ := v.users.Load(ProcessUUID(id))
-	if u != nil {
-		return u.(*protocol.MemoryUser)
-	}
-	return nil
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.users[ProcessUUID(id)]
 }
 
 // Get a VLESS user with email, nil if user doesn't exist.
 func (v *MemoryValidator) GetByEmail(email string) *protocol.MemoryUser {
-	email = strings.ToLower(email)
-	u, _ := v.email.Load(email)
-	if u != nil {
-		return u.(*protocol.MemoryUser)
-	}
-	return nil
+	key := strings.ToLower(email)
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.email[key]
 }
 
-// Get all users
+// GetAll returns named users.
 func (v *MemoryValidator) GetAll() []*protocol.MemoryUser {
-	u := make([]*protocol.MemoryUser, 0, 100)
-	v.email.Range(func(key, value interface{}) bool {
-		u = append(u, value.(*protocol.MemoryUser))
-		return true
-	})
-	return u
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	users := make([]*protocol.MemoryUser, 0, len(v.email))
+	for _, u := range v.email {
+		users = append(users, u)
+	}
+	return users
 }
 
-// Get users count
+// GetCount returns the number of named users.
 func (v *MemoryValidator) GetCount() int64 {
-	var c int64 = 0
-	v.email.Range(func(key, value interface{}) bool {
-		c++
-		return true
-	})
-	return c
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return int64(len(v.email))
 }
