@@ -60,3 +60,20 @@ func (s *LinearAnyMatcher) MatchAny(input string) bool {
 	}
 	return s.regex != nil && s.regex.MatchAny(input)
 }
+
+// MatchAnyWithStats reports the same decision as MatchAny and its fallback cost.
+func (s *LinearAnyMatcher) MatchAnyWithStats(input string) LookupStats {
+	index := *s
+	index.regex = nil
+	stats := LookupStats{Matched: index.MatchAny(input)}
+	if !stats.Matched && s.regex != nil {
+		for _, matcher := range s.regex.matchers {
+			stats.FallbackChecks++
+			if matcher.Match(input) {
+				stats.Matched = true
+				break
+			}
+		}
+	}
+	return stats
+}

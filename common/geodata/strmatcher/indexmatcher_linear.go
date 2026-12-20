@@ -1,5 +1,26 @@
 package strmatcher
 
+// BuildStats counts registrations, including duplicates, without retaining
+// patterns. FallbackPatterns counts regular expressions and custom matchers.
+type BuildStats struct {
+	FullPatterns     int
+	DomainPatterns   int
+	SubstrPatterns   int
+	FallbackPatterns int
+
+	// HashCollisions counts suffix hash multipliers rejected by the MPH builder.
+	HashCollisions int
+	// SeedCollisions counts rejected placement seeds in the final MPH table.
+	SeedCollisions uint64
+}
+
+// LookupStats describes one existence check. FallbackChecks counts individual
+// fallback matchers evaluated before a hit or exhaustion.
+type LookupStats struct {
+	Matched        bool
+	FallbackChecks int
+}
+
 // LinearIndexMatcher is an implementation of IndexMatcher.
 type LinearIndexMatcher struct {
 	count       uint32
@@ -56,6 +77,25 @@ func (*LinearIndexMatcher) Build() error {
 	return nil
 }
 
+// BuildWithStats builds the index and reports its pattern counts on demand.
+func (g *LinearIndexMatcher) BuildWithStats() (BuildStats, error) {
+	stats := BuildStats{SubstrPatterns: len(g.emptySubstr)}
+	if g.full != nil {
+		for _, values := range g.full.matchers {
+			stats.FullPatterns += len(values)
+		}
+	}
+	if g.substr != nil {
+		stats.SubstrPatterns += len(g.substr.patterns)
+	}
+	if g.regex != nil {
+		stats.FallbackPatterns = len(g.regex.matchers)
+	}
+	// Avoid a separate traversal of the domain trie.
+	stats.DomainPatterns = int(g.count) - stats.FullPatterns - stats.SubstrPatterns - stats.FallbackPatterns
+	return stats, g.Build()
+}
+
 // Match implements IndexMatcher.Match.
 func (g *LinearIndexMatcher) Match(input string) []uint32 {
 	// Allocate capacity to prevent matches escaping to heap
@@ -103,4 +143,26 @@ func (g *LinearIndexMatcher) MatchAny(input string) bool {
 // Size implements IndexMatcher.Size.
 func (g *LinearIndexMatcher) Size() uint32 {
 	return g.count
+}
+
+// MatchAnyWithStats reports the same decision as MatchAny and its fallback cost.
+func (g *LinearIndexMatcher) MatchAnyWithStats(input string) LookupStats {
+	// Probe the original index path once, deferring fallback to the counted loop.
+	index := *g
+	index.regex = nil
+	return lookupWithFallback(index.MatchAny(input), g.regex, input)
+}
+
+func lookupWithFallback(matched bool, fallback *SimpleMatcherGroup, input string) LookupStats {
+	stats := LookupStats{Matched: matched}
+	if !matched && fallback != nil {
+		for _, entry := range fallback.matchers {
+			stats.FallbackChecks++
+			if entry.matcher.Match(input) {
+				stats.Matched = true
+				break
+			}
+		}
+	}
+	return stats
 }
