@@ -82,11 +82,7 @@ func (g *MphIndexMatcher) BuildWithStats() (BuildStats, error) {
 			}
 		}
 	}
-	if g.ac != nil {
-		for i := range g.ac.values {
-			stats.SubstrPatterns += len(g.ac.values[i][Substr])
-		}
-	}
+	stats.SubstrPatterns = g.ac.Stats().SubstrPatterns
 	if g.regex != nil {
 		stats.FallbackPatterns = len(g.regex.matchers)
 	}

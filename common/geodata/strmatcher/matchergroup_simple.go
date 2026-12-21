@@ -13,6 +13,9 @@ type SimpleMatcherGroup struct {
 
 // AddMatcher implements MatcherGroupForAll.AddMatcher.
 func (g *SimpleMatcherGroup) AddMatcher(matcher Matcher, value uint32) {
+	if nilPointer(matcher) {
+		return
+	}
 	g.matchers = append(g.matchers, matcherEntry{
 		matcher: matcher,
 		value:   value,

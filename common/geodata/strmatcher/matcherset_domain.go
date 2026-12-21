@@ -51,7 +51,13 @@ func (s *DomainMatcherSet) AddDomainMatcher(matcher DomainMatcher) {
 
 // MatchAny implements MatcherSet.MatchAny.
 func (s *DomainMatcherSet) MatchAny(input string) bool {
+	if s == nil || s.root == nil {
+		return false
+	}
 	node := s.root
+	if node.matched && DomainMatcher("").Match(input) {
+		return true
+	}
 	for i := len(input); i > 0; {
 		for j := i - 1; ; j-- {
 			if input[j] == '.' {

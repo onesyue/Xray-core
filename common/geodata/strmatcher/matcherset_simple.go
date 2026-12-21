@@ -8,6 +8,9 @@ type SimpleMatcherSet struct {
 
 // AddMatcher implements MatcherSetForAll.AddMatcher.
 func (s *SimpleMatcherSet) AddMatcher(matcher Matcher) {
+	if nilPointer(matcher) {
+		return
+	}
 	s.matchers = append(s.matchers, matcher)
 }
 

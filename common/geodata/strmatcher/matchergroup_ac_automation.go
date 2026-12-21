@@ -6,7 +6,7 @@ import (
 )
 
 const (
-	acValidCharCount = 39 // aA-zZ (26), 0-9 (10), - (1), . (1), invalid(1)
+	acValidCharCount = 39 // aA-zZ (26), 0-9 (10), - (1), . (1), escape (1)
 	acMatchTypeCount = 3  // Full, Domain and Substr
 )
 
@@ -29,8 +29,7 @@ type acValue [acMatchTypeCount][]uint32 // MatcherType -> Registered Matcher Val
 // ACAutomatonMatcherGroup is an implementation of MatcherGroup.
 // It uses an AC Automata to provide support for Full, Domain and Substr matcher. Trie node is char based.
 //
-// NOTICE: ACAutomatonMatcherGroup currently uses a restricted charset (LDH Subset),
-// upstream should manually in a way to ensure all patterns and inputs passed to it to be in this charset.
+// ASCII letters are case-insensitive. Other bytes, including UTF-8, match exactly.
 type ACAutomatonMatcherGroup struct {
 	nodes    []acNode  // NodeIdx -> acNode
 	values   []acValue // MatchIdx -> acValue
@@ -63,14 +62,12 @@ func (ac *ACAutomatonMatcherGroup) addPattern(pattern string, matcherType Type, 
 	var nodeIdx uint32
 	for i := len(pattern) - 1; i >= 0; i-- {
 		edgeIdx := acCharset[pattern[i]]
-		node := &ac.nodes[nodeIdx]
-		nextIdx := node.next[edgeIdx]
-		if node.edge[edgeIdx] != acTrieEdge { // A previous Build may have filled in a fail edge.
-			nextIdx = ac.addNode()
-			ac.nodes[nodeIdx].next[edgeIdx] = nextIdx
-			ac.nodes[nodeIdx].edge[edgeIdx] = acTrieEdge
+		if edgeIdx == 0 {
+			hi, lo := acEscape(pattern[i])
+			nodeIdx = ac.addEdge(nodeIdx, hi)
+			nodeIdx = ac.addEdge(nodeIdx, lo)
 		}
-		nodeIdx = nextIdx
+		nodeIdx = ac.addEdge(nodeIdx, edgeIdx)
 	}
 	node := &ac.nodes[nodeIdx]
 	if nodeIdx == 0 {
@@ -79,6 +76,50 @@ func (ac *ACAutomatonMatcherGroup) addPattern(pattern string, matcherType Type, 
 		node.match = ac.addMatchEntry()
 	}
 	ac.values[node.match][matcherType] = append(ac.values[node.match][matcherType], value)
+}
+
+// In traversal order, bytes outside the domain alphabet use two nonzero
+// nibbles followed by edge zero. A match ending in zero must therefore
+// include both nibbles. Only inspect matches at complete byte boundaries.
+func acEscape(c byte) (int, int) {
+	return 1 + int(c>>4), 1 + int(c&15)
+}
+
+func (ac *ACAutomatonMatcherGroup) addEdge(idx uint32, edge int) uint32 {
+	if ac.nodes[idx].edge[edge] == acTrieEdge {
+		return ac.nodes[idx].next[edge]
+	}
+	// A previous Build may have filled in a fail edge.
+	next := ac.addNode()
+	ac.nodes[idx].next[edge] = next
+	ac.nodes[idx].edge[edge] = acTrieEdge
+	return next
+}
+
+func (ac *ACAutomatonMatcherGroup) advance(node *acNode, c byte, full acEdge) (*acNode, acEdge) {
+	edge := acCharset[c]
+	if edge == 0 {
+		hi, lo := acEscape(c)
+		full &= node.edge[hi]
+		node = &ac.nodes[node.next[hi]]
+		full &= node.edge[lo]
+		node = &ac.nodes[node.next[lo]]
+	}
+	return &ac.nodes[node.next[edge]], full & node.edge[edge]
+}
+
+// Stats counts registered patterns, including duplicates and empty patterns.
+// It can run alongside lookups after Build and does not retain pattern data.
+func (ac *ACAutomatonMatcherGroup) Stats() BuildStats {
+	var stats BuildStats
+	if ac != nil {
+		for i := range ac.values {
+			stats.FullPatterns += len(ac.values[i][Full])
+			stats.DomainPatterns += len(ac.values[i][Domain])
+			stats.SubstrPatterns += len(ac.values[i][Substr])
+		}
+	}
+	return stats
 }
 
 func (ac *ACAutomatonMatcherGroup) addNode() uint32 {
@@ -155,9 +196,7 @@ func (ac *ACAutomatonMatcherGroup) match(input string, indexOrder bool) []uint32
 	// 2. the match string is through a fail edge. NOT FULL MATCH
 	// 2.1 Through a fail edge, but there exists a valid node. SUBSTR
 	for i := len(input) - 1; i >= 0; i-- {
-		edge := acCharset[input[i]]
-		fullMatch &= node.edge[edge]
-		node = &ac.nodes[node.next[edge]] // Advance to next node
+		node, fullMatch = ac.advance(node, input[i], fullMatch)
 		start := len(substrMatches)
 		if node.match != 0 {
 			values := &ac.values[node.match]
@@ -213,9 +252,7 @@ func (ac *ACAutomatonMatcherGroup) MatchAny(input string) bool {
 	fullMatch := acTrieEdge
 	node := &ac.nodes[0]
 	for i := len(input) - 1; i >= 0; i-- {
-		edge := acCharset[input[i]]
-		fullMatch &= node.edge[edge]
-		node = &ac.nodes[node.next[edge]]
+		node, fullMatch = ac.advance(node, input[i], fullMatch)
 		if node.fail != 0 { // There is a match on this node's fail path
 			return true
 		}
@@ -236,9 +273,6 @@ func (ac *ACAutomatonMatcherGroup) MatchAny(input string) bool {
 //   - Letters A to Z (no distinction is made between uppercase and lowercase)
 //   - Digits 0 to 9
 //   - Hyphens(-) and Periods(.)
-//
-// If for future the strmatcher are used for other scenarios than domain,
-// we could add a new Charset interface to represent variable charsets.
 var acCharset = [256]int{
 	'A': 1,
 	'a': 1,

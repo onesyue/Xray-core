@@ -33,11 +33,15 @@ type Matcher interface {
 }
 
 // MatcherGroup is an advanced type of matcher to accept a bunch of basic Matchers (of certain type, not all matcher types).
+// Finish registration and any required Build before sharing a group for concurrent lookups.
+// Custom matchers must also support concurrent calls to Match.
 // For example:
 //   - FullMatcherGroup accepts FullMatcher and uses a hash table to facilitate lookup.
 //   - DomainMatcherGroup accepts DomainMatcher and uses a trie to optimize both memory consumption and lookup speed.
 type MatcherGroup interface {
 	// Match returns all matched matchers with their corresponding values.
+	// Group results can share storage with the group. Treat them as read-only
+	// unless the implementation guarantees caller ownership, as IndexMatcher and ValueMatcher do.
 	Match(input string) []uint32
 
 	// MatchAny returns true as soon as one matching matcher is found.

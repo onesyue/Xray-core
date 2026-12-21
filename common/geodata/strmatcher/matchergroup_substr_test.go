@@ -2,11 +2,38 @@ package strmatcher_test
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/xtls/xray-core/common"
 	. "github.com/xtls/xray-core/common/geodata/strmatcher"
 )
+
+func TestSubstrMatcherBoundaries(t *testing.T) {
+	group := new(SubstrMatcherGroup)
+	linear := NewLinearValueMatcher()
+	for i, pattern := range []SubstrMatcher{"", "界", "", "甲"} {
+		group.AddSubstrMatcher(pattern, uint32(i))
+		linear.Add(pattern, uint32(i))
+	}
+	common.Must(linear.Build())
+	for _, g := range []MatcherGroup{group, linear} {
+		checkGroupMatch(t, g, "", []uint32{0, 2})
+		checkGroupMatch(t, g, "甲界", []uint32{3, 1, 0, 2})
+		// The second match would sort before the first with 16-bit offsets.
+		input := "x甲" + strings.Repeat("-", 65536-len("x甲")) + "界"
+		checkGroupMatch(t, g, input, []uint32{3, 1, 0, 2})
+	}
+}
+
+func TestSubstrMatcherLargeIndex(t *testing.T) {
+	g := new(SubstrMatcherGroup)
+	for i := range 1 << 16 {
+		g.AddSubstrMatcher("miss", uint32(i))
+	}
+	g.AddSubstrMatcher("hit", 123)
+	checkGroupMatch(t, g, "hit", []uint32{123})
+}
 
 func TestSubstrMatcherGroup(t *testing.T) {
 	patterns := []struct {
