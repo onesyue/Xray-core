@@ -68,8 +68,12 @@ func TestSummarizeTypedMessage(t *testing.T) {
 		want TypedMessageSummary
 	}{
 		{"空指针", nil, TypedMessageSummary{}},
+		{"空类型名", &TypedMessage{}, TypedMessageSummary{Present: true}},
 		{"畸形类型名", &TypedMessage{Type: "token=测试口令"}, TypedMessageSummary{Present: true}},
 		{"未注册类型", &TypedMessage{Type: "example.Secret"}, TypedMessageSummary{Present: true, ValidTypeName: true}},
+		{"字段号为零", &TypedMessage{Type: registered, Value: []byte{0}}, TypedMessageSummary{Present: true, ValueBytes: 1, ValidTypeName: true, Registered: true}},
+		{"字符串编码无效", &TypedMessage{Type: registered, Value: []byte{0x0a, 1, 0xff}}, TypedMessageSummary{Present: true, ValueBytes: 3, ValidTypeName: true, Registered: true}},
+		{"有效字段后截断", &TypedMessage{Type: registered, Value: []byte{0x0a, 1, 'a', 0x12, 2, 1}}, TypedMessageSummary{Present: true, ValueBytes: 6, ValidTypeName: true, Registered: true}},
 		{"截断字段", &TypedMessage{Type: registered, Value: []byte{0x12, 2, 1}}, TypedMessageSummary{Present: true, ValueBytes: 3, ValidTypeName: true, Registered: true}},
 		{"长度溢出", &TypedMessage{Type: registered, Value: []byte{0x12, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2}}, TypedMessageSummary{Present: true, ValueBytes: 11, ValidTypeName: true, Registered: true}},
 		{"有效空载荷", &TypedMessage{Type: registered}, TypedMessageSummary{Present: true, ValidTypeName: true, Registered: true, Decodable: true}},
@@ -82,11 +86,11 @@ func TestSummarizeTypedMessage(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("摘要不符，得到 %+v", got)
 			}
-			if name != tc.msg.GetType() || !bytes.Equal(data, tc.msg.GetValue()) {
-				t.Fatal("诊断不应改写输入")
-			}
 			if msg, err := tc.msg.GetInstance(); (err == nil) != got.Decodable || (msg != nil) != got.Decodable {
 				t.Fatal("摘要与实际解码结果不一致")
+			}
+			if name != tc.msg.GetType() || !bytes.Equal(data, tc.msg.GetValue()) {
+				t.Fatal("诊断和解码不应改写输入")
 			}
 		})
 	}

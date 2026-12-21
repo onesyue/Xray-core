@@ -151,7 +151,8 @@ func LogErrorInner(ctx context.Context, inner error, msg ...interface{}) {
 }
 
 func doLog(ctx context.Context, inner error, severity log.Severity, msg ...interface{}) {
-	if log.GetSeverity() < severity {
+	handler := log.HandlerForSeverity(severity)
+	if handler == nil {
 		return
 	}
 	pc, _, _, _ := runtime.Caller(2)
@@ -166,15 +167,15 @@ func doLog(ctx context.Context, inner error, severity log.Severity, msg ...inter
 	err := &Error{
 		message: msg,
 		caller:  details,
-		inner:   inner,
 	}
+	err.Base(inner)
 	if ctx != nil && ctx != context.Background() {
 		id := uint32(c.IDFromContext(ctx))
 		if id > 0 {
 			err.prefix = append(err.prefix, id)
 		}
 	}
-	log.Record(&log.GeneralMessage{
+	handler.Handle(&log.GeneralMessage{
 		Severity: severity,
 		Content:  err,
 	})

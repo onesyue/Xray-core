@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	. "github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/log"
 )
 
 func TestError(t *testing.T) {
@@ -91,6 +92,77 @@ func TestTypedNilWrapping(t *testing.T) {
 	}
 	if err := Combine(missing, io.EOF); !AllEqual(io.EOF, err) || err.Error() != "multierr: EOF | " {
 		t.Fatalf("unexpected combined error %v", err)
+	}
+}
+
+type nilCauseWrapper struct{ error }
+
+func (w *nilCauseWrapper) Unwrap() error { return w.error }
+
+func TestCauseStopsBeforeNil(t *testing.T) {
+	var missing *countingError
+	for _, inner := range []error{nil, missing} {
+		last := &nilCauseWrapper{inner}
+		if got := Cause(New("outer").Base(last)); got != last {
+			t.Fatalf("Cause returned %T, want the last non-nil wrapper", got)
+		}
+	}
+}
+
+type innerLogHandler struct {
+	level log.Severity
+	next  log.Handler
+	msg   log.Message
+}
+
+func (h *innerLogHandler) Severity() log.Severity {
+	if h.next != nil {
+		log.RegisterHandler(h.next)
+	}
+	return h.level
+}
+
+func (h *innerLogHandler) Handle(msg log.Message) { h.msg = msg }
+
+func TestLogInnerTypedNil(t *testing.T) {
+	previous := log.HandlerForSeverity(log.Severity_Unknown)
+	t.Cleanup(func() { log.RegisterHandler(previous) })
+	handler := &innerLogHandler{level: log.Severity_Debug}
+	log.RegisterHandler(handler)
+
+	var missing *countingError
+	LogErrorInner(nil, missing, "outer")
+	msg := handler.msg.(*log.GeneralMessage)
+	err := msg.Content.(*Error)
+	if inner := errors.Unwrap(err); inner != nil {
+		t.Fatalf("logged error retained a typed nil of type %T", inner)
+	}
+	if got := msg.String(); got != "[Error] common/errors_test: outer" {
+		t.Fatalf("unexpected message %q", got)
+	}
+}
+
+func TestLogHandlerSwapDuringSeverityCheck(t *testing.T) {
+	previous := log.HandlerForSeverity(log.Severity_Unknown)
+	t.Cleanup(func() { log.RegisterHandler(previous) })
+	next := &innerLogHandler{level: log.Severity_Error}
+	first := &innerLogHandler{level: log.Severity_Debug, next: next}
+	log.RegisterHandler(first)
+
+	LogDebugInner(nil, io.EOF, "debug")
+	if first.msg == nil || next.msg != nil {
+		t.Fatal("debug message did not go to the handler that accepted it")
+	}
+	if err := first.msg.(*log.GeneralMessage).Content.(*Error); errors.Unwrap(err) != io.EOF {
+		t.Fatal("logged error lost its cause")
+	}
+	LogDebug(nil, "filtered")
+	if next.msg != nil {
+		t.Fatal("replacement handler received a filtered message")
+	}
+	LogError(nil, "error")
+	if next.msg == nil {
+		t.Fatal("replacement handler missed the next error")
 	}
 }
 
