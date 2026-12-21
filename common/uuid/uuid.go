@@ -63,7 +63,8 @@ func ParseBytes(b []byte) (UUID, error) {
 	return uuid, nil
 }
 
-// ParseString converts a UUID in string form to object.
+// ParseString accepts 32 hex digits with optional separators between groups.
+// Names of 1 to 30 bytes map to version 5 UUIDs.
 func ParseString(str string) (UUID, error) {
 	var uuid UUID
 
@@ -84,21 +85,24 @@ func ParseString(str string) (UUID, error) {
 
 	b := uuid.Bytes()
 
-	for _, byteGroup := range byteGroups {
-		if len(text) > 0 && text[0] == '-' {
+	for i, byteGroup := range byteGroups {
+		if i > 0 && len(text) > 0 && text[0] == '-' {
 			text = text[1:]
 		}
 
 		if len(text) < byteGroup {
-			return uuid, errors.New("invalid UUID: ", str)
+			return UUID{}, errors.New("invalid UUID: ", str)
 		}
 
 		if _, err := hex.Decode(b[:byteGroup/2], text[:byteGroup]); err != nil {
-			return uuid, err
+			return UUID{}, err
 		}
 
 		text = text[byteGroup:]
 		b = b[byteGroup/2:]
+	}
+	if len(text) != 0 {
+		return UUID{}, errors.New("invalid UUID: ", str)
 	}
 
 	return uuid, nil

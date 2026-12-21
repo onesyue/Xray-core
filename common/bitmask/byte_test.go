@@ -67,6 +67,12 @@ func TestByteEdgeTransitions(t *testing.T) {
 				t.Errorf("repeated Set, Clear, Toggle = %#x, %#x, %#x, want %#x, %#x, %#x",
 					set, cleared, toggled, tc.set, tc.cleared, tc.initial)
 			}
+			set.Clear(tc.mask)
+			cleared.Set(tc.mask)
+			if set != tc.cleared || cleared != tc.set {
+				t.Errorf("Set then Clear = %#x, Clear then Set = %#x, want %#x and %#x",
+					set, cleared, tc.cleared, tc.set)
+			}
 		})
 	}
 }
