@@ -185,10 +185,8 @@ var (
 
 // NewClientWorker creates a new mux.Client.
 func NewClientWorker(stream transport.Link, s ClientStrategy) (*ClientWorker, error) {
-	syncWriter := buf.NewBufferedWriter(stream.Writer)
-	_ = syncWriter.SetBuffered(false)
-	stream.Writer = syncWriter
 	ctx, cancel := context.WithCancel(context.Background())
+	stream.Writer = &boundedWriter{writer: stream.Writer, cancel: cancel}
 	c := &ClientWorker{
 		sessionManager: NewSessionManager(),
 		link:           stream,
@@ -241,7 +239,7 @@ func writeFirstPayload(reader buf.Reader, writer *Writer) error {
 func fetchInput(ctx context.Context, s *Session, output buf.Writer, target net.Destination) {
 	// Timeout-only sessions may outlive their parent connection.
 	if ctx.Done() != nil && !session.TimeoutOnlyFromContext(ctx) {
-		stop := context.AfterFunc(ctx, func() { _ = s.Close(false) })
+		stop := context.AfterFunc(ctx, s.abort)
 		defer stop()
 	}
 	var inbound *session.Inbound
@@ -367,6 +365,7 @@ func (m *ClientWorker) fetchOutput() {
 	defer m.cancel()
 
 	reader := &buf.BufferedReader{Reader: m.link.Reader}
+	defer func() { buf.ReleaseMulti(reader.Buffer) }()
 
 	var meta FrameMetadata
 	for {

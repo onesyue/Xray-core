@@ -10,6 +10,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 )
 
@@ -168,5 +169,82 @@ func TestFrameEncodingErrorReleasesData(t *testing.T) {
 	}
 	if b.Cap() != 0 {
 		t.Fatal("encoding failure retained packet")
+	}
+}
+
+func TestBufferedStreamFrameBound(t *testing.T) {
+	payload := make([]byte, 65535)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	wire := append([]byte{0xff, 0xff}, payload...)
+	wire = append(wire, 0, 1, 9)
+	reader := &buf.BufferedReader{Buffer: buf.MultiBuffer{buf.FromBytes(wire)}}
+	frame := NewStreamReader(reader)
+	for len(payload) != 0 {
+		mb, err := frame.ReadMultiBuffer()
+		n := mb.Len()
+		if err != nil || n == 0 || n > 8*1024 || int(n) > len(payload) || !bytes.Equal([]byte(mb.String()), payload[:n]) {
+			buf.ReleaseMulti(mb)
+			t.Fatalf("invalid stream chunk of length %d: %v", n, err)
+		}
+		buf.ReleaseMulti(mb)
+		payload = payload[n:]
+	}
+	if _, err := frame.ReadMultiBuffer(); err != io.EOF {
+		t.Fatalf("missing end of frame: %v", err)
+	}
+	next, err := NewStreamReader(reader).ReadMultiBuffer()
+	defer buf.ReleaseMulti(next)
+	if err != nil || next.Len() != 1 || next[0].Byte(0) != 9 {
+		t.Fatalf("following frame corrupted: %v", err)
+	}
+}
+
+func TestPacketWriteBound(t *testing.T) {
+	var wire buf.MultiBufferContainer
+	defer closeTestResource(t, &wire)
+	target := net.UDPDestination(net.LocalHostIP, 1)
+	w := NewWriter(1, target, &wire, protocol.TransferTypePacket, [8]byte{}, nil)
+	for _, size := range []int32{buf.Size + 1, 1 << 16} {
+		packet, tail := buf.NewWithSize(size), buf.New()
+		packet.Extend(size)
+		tail.Extend(1)
+		if err := w.WriteMultiBuffer(buf.MultiBuffer{packet, tail}); err == nil || wire.Len() != 0 {
+			t.Fatalf("oversized packet of %d bytes was accepted", size)
+		}
+		if packet.Cap() != 0 || tail.Cap() != 0 {
+			t.Fatal("rejected packet or remaining data not released")
+		}
+	}
+	valid := buf.New()
+	valid.Extend(buf.Size)
+	if err := w.WriteMultiBuffer(buf.MultiBuffer{valid}); err != nil {
+		t.Fatal(err)
+	}
+	var meta FrameMetadata
+	if err := meta.Unmarshal(&wire, false); err != nil || meta.SessionStatus != SessionStatusNew {
+		t.Fatalf("first valid packet lost its opening metadata: %v", err)
+	}
+	mb, err := NewPacketReader(&wire, &target).ReadMultiBuffer()
+	defer buf.ReleaseMulti(mb)
+	if err != nil || mb.Len() != buf.Size {
+		t.Fatalf("packet at size limit failed: %v", err)
+	}
+}
+
+func TestFrameWriteMetadataBounds(t *testing.T) {
+	frame := buf.New()
+	defer frame.Release()
+	target := net.TCPDestination(net.DomainAddress(strings.Repeat("a", 251)), 1)
+	meta := FrameMetadata{SessionStatus: SessionStatusNew, Target: target, Inbound: &session.Inbound{Source: target}}
+	if err := meta.WriteTo(frame); err == nil {
+		t.Fatal("encoded metadata larger than 512 bytes")
+	}
+	frame.Clear()
+	dest := net.UDPDestination(net.DomainAddress(strings.Repeat("a", 513)), 1)
+	frame.UDP = &dest
+	if err := (FrameMetadata{SessionStatus: SessionStatusKeep}).WriteTo(frame); err == nil {
+		t.Fatal("invalid packet destination silently truncated")
 	}
 }

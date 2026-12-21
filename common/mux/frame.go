@@ -17,6 +17,13 @@ import (
 type SessionStatus byte
 
 const (
+	maxMetadataSize = 512
+	// The wire length is 16 bits. Limit individual stream writes in both
+	// directions without rejecting larger frames sent by other peers.
+	streamChunkSize = 8 * 1024
+)
+
+const (
 	SessionStatusNew       SessionStatus = 0x01
 	SessionStatusKeep      SessionStatus = 0x02
 	SessionStatusEnd       SessionStatus = 0x03
@@ -102,10 +109,15 @@ func (f FrameMetadata) WriteTo(b *buf.Buffer) error {
 		}
 	} else if b.UDP != nil {
 		b.WriteByte(byte(TargetNetworkUDP))
-		addrParser.WriteAddressPort(b, b.UDP.Address, b.UDP.Port)
+		if err := addrParser.WriteAddressPort(b, b.UDP.Address, b.UDP.Port); err != nil {
+			return err
+		}
 	}
 
 	len1 := b.Len()
+	if len1-len0 > maxMetadataSize {
+		return errors.New("invalid metalen ", len1-len0)
+	}
 	binary.BigEndian.PutUint16(lenBytes, uint16(len1-len0))
 	return nil
 }
@@ -119,7 +131,7 @@ func (f *FrameMetadata) Unmarshal(reader io.Reader, readSourceAndLocal bool) err
 		}
 		return err
 	}
-	if metaLen > 512 {
+	if metaLen > maxMetadataSize {
 		diagnostics.invalidMetadata.Add(1)
 		return errors.New("invalid metalen ", metaLen)
 	}
