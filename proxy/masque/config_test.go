@@ -7,8 +7,41 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/masque"
+	"github.com/xtls/xray-core/transport/internet/tls"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestConstructorsRejectMissingSettings(t *testing.T) {
+	_, err := NewClient(t.Context(), nil)
+	require.ErrorContains(t, err, "server")
+	_, err = NewServer(t.Context(), nil)
+	require.ErrorContains(t, err, "config")
+	client := &ClientConfig{Server: &protocol.ServerEndpoint{Port: 443}}
+	_, err = NewClient(t.Context(), client)
+	require.ErrorContains(t, err, "address")
+	client.Server.Address = net.NewIPOrDomain(net.LocalHostIP)
+	server := &ServerConfig{Address: []string{"10.0.0.1/30"}}
+	for _, test := range []struct {
+		name     string
+		settings *internet.MemoryStreamConfig
+		want     string
+	}{
+		{"nil stream", nil, "stream"},
+		{"nil transport", &internet.MemoryStreamConfig{ProtocolSettings: (*masque.Config)(nil)}, "transport"},
+		{"missing features", &internet.MemoryStreamConfig{ProtocolSettings: &masque.Config{}, SecuritySettings: &tls.Config{}}, "missing"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := session.ContextWithStreamSettings(t.Context(), test.settings)
+			_, err := NewClient(ctx, client)
+			require.ErrorContains(t, err, test.want)
+			_, err = NewServer(ctx, server)
+			require.ErrorContains(t, err, test.want)
+		})
+	}
+}
 
 func TestClientConfigDiagnostics(t *testing.T) {
 	require.Error(t, (*ClientConfig)(nil).Validate())

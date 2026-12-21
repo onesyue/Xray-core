@@ -37,8 +37,11 @@ func newValidator() *validator {
 }
 
 func (v *validator) add(user *protocol.MemoryUser) error {
+	if user == nil {
+		return errors.New("missing MASQUE user")
+	}
 	account, ok := user.Account.(*MemoryAccount)
-	if !ok {
+	if !ok || account == nil {
 		return errors.New("not a MASQUE account")
 	}
 	if user.Email == "" || strings.Contains(user.Email, ":") {

@@ -6,8 +6,15 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common/geodata"
+	"github.com/xtls/xray-core/core"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestMissingConfigBeforeFeatureResolution(t *testing.T) {
+	obj, err := core.CreateObject(new(core.Instance), (*Config)(nil))
+	require.Error(t, err)
+	require.Nil(t, obj)
+}
 
 func TestConfigDiagnostics(t *testing.T) {
 	require.NoError(t, new(Config).Validate())
@@ -48,6 +55,7 @@ func TestInvalidSniffingConfig(t *testing.T) {
 			err := c.Validate()
 			require.Error(t, err)
 			require.NotContains(t, err.Error()+c.DiagnosticSummary(), "private")
+			require.Error(t, new(Loopback).init(c, &dispatchStub{}))
 		})
 	}
 }

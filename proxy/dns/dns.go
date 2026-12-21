@@ -24,6 +24,7 @@ import (
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -68,12 +69,16 @@ func recordResult(err error, success, failure *atomic.Uint64) {
 
 func init() {
 	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
+		cfg := config.(*Config)
+		if cfg == nil {
+			return nil, errors.New("missing DNS config")
+		}
 		h := new(Handler)
 		if err := core.RequireFeatures(ctx, func(dnsClient dns.Client, policyManager policy.Manager) error {
 			core.OptionalFeatures(ctx, func(fdns dns.FakeDNSEngine) {
 				h.fdns = fdns
 			})
-			return h.Init(config.(*Config), dnsClient, policyManager)
+			return h.Init(cfg, dnsClient, policyManager)
 		}); err != nil {
 			return nil, err
 		}
@@ -222,6 +227,37 @@ func (w *responseWriter) WriteMessage(b *buf.Buffer) error {
 	return w.writer.WriteMessage(b)
 }
 
+// After cancellation new responses are rejected under mu. Only an in-flight
+// write can still be stuck behind a full downstream pipe.
+func (w *responseWriter) unblock(out buf.Writer) {
+	if w.mu.TryLock() {
+		w.mu.Unlock()
+		return
+	}
+	// A wrapper's Close may flush under the blocked write's lock. Reach the
+	// underlying writer directly, bounding traversal in case of a cycle.
+	for range 16 {
+		switch v := out.(type) {
+		case *buf.EndpointOverrideWriter:
+			out = v.Writer
+		case interface{ UnwrapWriter() buf.Writer }:
+			out = v.UnwrapWriter()
+		case *pipe.Writer:
+			// Interrupt would discard already queued responses.
+			_ = v.Close()
+			return
+		case common.Interruptible:
+			v.Interrupt()
+			return
+		case net.Conn:
+			_ = v.Close()
+			return
+		default:
+			return
+		}
+	}
+}
+
 // Process implements proxy.Outbound.
 func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.Dialer) error {
 	if err := ctx.Err(); err != nil && !session.TimeoutOnlyFromContext(ctx) {
@@ -261,7 +297,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	ob.Name = "dns"
 	diag, _ := ctx.Value(diagnosticKey{}).(*diagnosticCounters)
 	if session.TimeoutOnlyFromContext(ctx) {
-		ctx = context.Background()
+		ctx = context.WithoutCancel(ctx)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 
@@ -307,7 +343,11 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		}
 	}
 
-	writer = &responseWriter{ctx: ctx, writer: writer}
+	responses := &responseWriter{ctx: ctx, writer: writer}
+	defer func() {
+		cancel()
+		responses.unblock(link.Writer)
+	}()
 	terminate := func() {
 		cancel()
 		_ = conn.Close()
@@ -368,7 +408,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 				}
 			case RuleAction_Return:
 				b.Release()
-				err := h.rejectNonIPQuery(id, qType, domain, writer, rCode)
+				err := h.rejectNonIPQuery(id, qType, domain, responses, rCode)
 				if diag != nil {
 					recordResult(err, &diag.rejected, &diag.queryErrors)
 				}
@@ -378,7 +418,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			case RuleAction_Hijack:
 				b.Release()
 				if qType != dnsmessage.TypeA && qType != dnsmessage.TypeAAAA {
-					err := h.rejectNonIPQuery(id, qType, domain, writer, rCode)
+					err := h.rejectNonIPQuery(id, qType, domain, responses, rCode)
 					if diag != nil {
 						recordResult(err, &diag.fallbacks, &diag.fallbackErrors)
 					}
@@ -386,7 +426,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 						return err
 					}
 				} else {
-					go h.handleIPQuery(ctx, id, qType, domain, writer, timer, diag)
+					go h.handleIPQuery(ctx, id, qType, domain, responses, timer, diag)
 				}
 			case RuleAction_Direct:
 				if err := forward(b); err != nil {
@@ -413,7 +453,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 
 			timer.Update()
 
-			if err := writer.WriteMessage(b); err != nil {
+			if err := responses.WriteMessage(b); err != nil {
 				return err
 			}
 		}
@@ -593,7 +633,8 @@ func (c *outboundConn) dial() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if conn == nil {
+	counter, wrapped := conn.(*stat.CounterConnection)
+	if conn == nil || (wrapped && (counter == nil || counter.Connection == nil)) {
 		return nil, errors.New("missing DNS outbound connection")
 	}
 	c.access.Lock()

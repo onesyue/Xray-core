@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -16,10 +17,37 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet/masque"
 	"golang.zx2c4.com/wireguard/tun"
 )
+
+func TestServerCanceledBeforeAccept(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, new(Server).Process(ctx, net.Network_TCP, nil, nil), context.Canceled)
+}
+
+func TestServerRejectsIncompleteSession(t *testing.T) {
+	s := new(Server)
+	require.Error(t, s.Process(t.Context(), net.Network_TCP, &masque.ServerConn{}, nil))
+	inbound := new(session.Inbound)
+	ctx := session.ContextWithInbound(t.Context(), inbound)
+	require.Error(t, s.Process(ctx, net.Network_TCP, (*masque.ServerConn)(nil), nil))
+	require.Error(t, s.Process(ctx, net.Network_TCP, &masque.ServerConn{}, nil))
+	require.Empty(t, inbound.Name)
+}
+
+func TestServerRejectsInvalidDestination(t *testing.T) {
+	conn := &stackConn{}
+	s := &Server{ctx: t.Context(), tunnels: map[netip.Addr]*serverTunnel{
+		netip.MustParseAddr("10.13.0.2"): newServerTunnel(nil, &protocol.MemoryUser{}),
+	}}
+	s.HandleConnection(conn, net.TCPDestination(nil, 443))
+	require.EqualValues(t, 1, conn.closed.Load())
+}
 
 type fakeTunnelConn struct {
 	mu      sync.Mutex
@@ -207,12 +235,29 @@ func TestServerRoutesTunnelPackets(t *testing.T) {
 		aConn.reads <- p
 	}
 	aConn.Close()
-	require.NoError(t, s.readFromTunnel(a))
+	require.NoError(t, s.readFromTunnel(t.Context(), a))
 
 	require.Eventually(t, func() bool { return len(bConn.packets()) == 2 }, time.Second, time.Millisecond)
 	require.Equal(t, [][]byte{toB, toB6}, bConn.packets())
 	require.Equal(t, [][]byte{toServer, toInternet}, dev.packets())
 	require.Empty(t, aConn.packets())
+}
+
+func TestCancellationUnblocksTunnelRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		conn := newFakeTunnelConn()
+		defer conn.Close()
+		tun := newServerTunnel(conn, &protocol.MemoryUser{})
+		done := make(chan error, 1)
+		go func() { done <- new(Server).readFromTunnel(ctx, tun) }()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		require.True(t, conn.isClosed())
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
 }
 
 func TestServerRoutesStackPackets(t *testing.T) {
@@ -256,20 +301,39 @@ func TestServerSlowTunnelDoesNotBlockOthers(t *testing.T) {
 	require.Equal(t, [][]byte{toB}, bConn.packets())
 }
 
+func TestTunnelCloseReleasesQueuedPackets(t *testing.T) {
+	tun := newServerTunnel(nil, &protocol.MemoryUser{})
+	b := buf.New()
+	b.Write([]byte{1})
+	require.True(t, tun.send(b))
+	tun.close()
+	require.Empty(t, tun.queue)
+	require.True(t, b.IsEmpty())
+	tun.close()
+}
+
 func TestServerClosesTunnelConnections(t *testing.T) {
 	s, _ := newTestServer(t)
 	a, _ := addTunnel(t, s)
 	conn := newFakeTunnelConn()
-	require.True(t, a.track(conn))
+	tracked, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	require.True(t, a.track(conn, cancel))
 	other := newFakeTunnelConn()
-	require.True(t, a.track(other))
+	untracked, stop := context.WithCancel(t.Context())
+	defer stop()
+	require.True(t, a.track(other, stop))
 	a.untrack(other)
 
 	s.release(a)
+	require.ErrorIs(t, tracked.Err(), context.Canceled)
+	require.NoError(t, untracked.Err())
 	require.True(t, conn.isClosed())
 	require.False(t, other.isClosed())
-	require.False(t, a.track(newFakeTunnelConn()))
-	require.False(t, a.send(buf.New()))
+	require.False(t, a.track(newFakeTunnelConn(), stop))
+	b := buf.New()
+	defer b.Release()
+	require.False(t, a.send(b))
 }
 
 func TestServerReleasesAddresses(t *testing.T) {
@@ -351,6 +415,43 @@ func (c *stackConn) Close() error {
 
 func (c *stackConn) RemoteAddr() net.Addr {
 	return &net.TCPAddr{IP: net.IP{10, 13, 0, 2}, Port: 1234}
+}
+
+type waitingDispatcher struct {
+	routing.Dispatcher
+	started chan struct{}
+}
+
+func (d *waitingDispatcher) DispatchLink(ctx context.Context, _ net.Destination, _ *transport.Link) error {
+	close(d.started)
+	<-ctx.Done()
+	return nil
+}
+
+func TestReleaseCancelsPendingDispatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		dispatcher := &waitingDispatcher{started: make(chan struct{})}
+		tun := newServerTunnel(nil, &protocol.MemoryUser{})
+		tun.addrs = []netip.Addr{netip.MustParseAddr("10.13.0.2")}
+		s := &Server{ctx: ctx, dispatcher: dispatcher, tunnels: make(map[netip.Addr]*serverTunnel)}
+		require.True(t, s.register(tun))
+		done := make(chan struct{})
+		go func() {
+			s.HandleConnection(&stackConn{}, net.TCPDestination(net.LocalHostIP, 443))
+			close(done)
+		}()
+		<-dispatcher.started
+		s.release(tun)
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("dispatch still waiting after tunnel release")
+		}
+		require.NoError(t, ctx.Err())
+	})
 }
 
 // closingDispatcher does what an outbound does when the other side has no more to send.
