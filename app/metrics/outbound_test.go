@@ -98,7 +98,7 @@ func TestMetricsCloseActiveConnection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := testListener()
 		server := &http.Server{Handler: http.NotFoundHandler()}
-		p := &MetricsHandler{listener: l, server: server}
+		p := &MetricsHandler{handler: &Outbound{listener: l}, server: server}
 		go p.serve(l, server)
 		a, b := net.Pipe()
 		defer b.Close()
