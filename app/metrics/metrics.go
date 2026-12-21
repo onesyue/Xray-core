@@ -23,29 +23,54 @@ import (
 )
 
 type MetricsHandler struct {
+	instance *core.Instance
+	tag      string
+	listen   string
+
+	mu sync.Mutex // serialize Start and Close
+	// Feature resolution may finish after construction. Never hold access
+	// while calling a manager or serving requests.
+	access       sync.RWMutex
 	ohm          outbound.Manager
 	statsManager feature_stats.Manager
-	ctx          context.Context
-	tag          string
-	listen       string
-	mu           sync.Mutex
 	server       *http.Server
 	tcpListener  xnet.Listener
-	listener     *OutboundListener
+	handler      *Outbound
 }
 
 // NewMetricsHandler creates a new MetricsHandler based on the given config.
 func NewMetricsHandler(ctx context.Context, config *Config) (*MetricsHandler, error) {
-	c := &MetricsHandler{
-		ctx:    ctx,
-		tag:    config.Tag,
-		listen: config.Listen,
+	if config == nil || ctx == nil {
+		return nil, errors.New("缺少指标配置或上下文")
 	}
-	common.Must(core.RequireFeatures(ctx, func(om outbound.Manager, sm feature_stats.Manager) {
+	instance := core.FromContext(ctx)
+	if instance == nil {
+		return nil, errors.New("缺少核心实例")
+	}
+	c := &MetricsHandler{
+		instance: instance,
+		tag:      config.Tag,
+		listen:   config.Listen,
+	}
+	err := c.instance.RequireFeatures(func(om outbound.Manager, sm feature_stats.Manager) {
+		c.access.Lock()
 		c.statsManager = sm
 		c.ohm = om
-	}))
+		c.access.Unlock()
+	}, false)
+	if err != nil {
+		return nil, err
+	}
 	return c, nil
+}
+
+func (p *MetricsHandler) registry() feature_stats.Manager {
+	if p == nil {
+		return nil
+	}
+	p.access.RLock()
+	defer p.access.RUnlock()
+	return p.statsManager
 }
 
 func (p *MetricsHandler) Type() interface{} {
@@ -53,89 +78,101 @@ func (p *MetricsHandler) Type() interface{} {
 }
 
 func (p *MetricsHandler) Start() error {
+	if p == nil {
+		return errors.New("缺少指标处理器")
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.server != nil {
+	p.access.RLock()
+	running, manager := p.server != nil, p.ohm
+	p.access.RUnlock()
+	if running {
 		return nil
+	}
+	if p.tag != "" && manager == nil {
+		return errors.New("缺少出站处理器管理器")
+	}
+	if p.tag == "" && p.listen == "" {
+		return errors.New("metrics must have a tag or listen address")
 	}
 	server := &http.Server{Handler: p.httpHandler()}
 
-	// direct listen a port if listen is set
+	var tcp xnet.Listener
 	if p.listen != "" {
-		TCPlistener, err := xnet.Listen("tcp", p.listen)
+		var err error
+		tcp, err = xnet.Listen("tcp", p.listen)
 		if err != nil {
 			return err
 		}
-		p.tcpListener = TCPlistener
+	}
+
+	var handler *Outbound
+	if p.tag != "" {
+		handler = &Outbound{tag: p.tag, listener: &OutboundListener{
+			buffer: make(chan xnet.Conn, 4),
+			done:   done.New(),
+		}}
+		if err := manager.RemoveHandler(context.Background(), p.tag); err != nil {
+			errors.LogInfo(context.Background(), "failed to remove existing handler")
+		}
+		if err := manager.AddHandler(context.Background(), handler); err != nil {
+			// A competing registration may own the tag. Close only our resources.
+			_ = handler.Close()
+			if tcp != nil {
+				if closeErr := tcp.Close(); closeErr != nil {
+					return errors.Combine(err, closeErr)
+				}
+			}
+			return err
+		}
+	}
+
+	p.access.Lock()
+	p.server, p.tcpListener, p.handler = server, tcp, handler
+	p.access.Unlock()
+	if tcp != nil {
 		errors.LogInfo(context.Background(), "Metrics server listening on ", p.listen)
-
-		p.server = server
-		go p.serve(TCPlistener, server)
+		go p.serve(tcp, server)
 	}
-
-	if p.tag == "" {
-		if p.tcpListener == nil {
-			return errors.New("metrics must have a tag or listen address")
-		}
-		return nil
+	if handler != nil {
+		go p.serve(handler.listener, server)
 	}
-
-	listener := &OutboundListener{
-		buffer: make(chan xnet.Conn, 4),
-		done:   done.New(),
-	}
-	p.listener = listener
-
-	p.server = server
-	go p.serve(listener, server)
-
-	if err := p.ohm.RemoveHandler(context.Background(), p.tag); err != nil {
-		errors.LogInfo(context.Background(), "failed to remove existing handler")
-	}
-
-	if err := p.ohm.AddHandler(context.Background(), &Outbound{
-		tag:      p.tag,
-		listener: listener,
-	}); err != nil {
-		if closeErr := p.closeLocked(); closeErr != nil {
-			errors.LogErrorInner(context.Background(), closeErr, "failed to close metrics server after start failure")
-		}
-		return err
-	}
-
 	return nil
 }
 
 func (p *MetricsHandler) Close() error {
+	if p == nil {
+		return nil
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.closeLocked()
-}
-
-func (p *MetricsHandler) closeLocked() error {
-	if p.server == nil {
+	p.access.Lock()
+	server, tcp, handler, manager := p.server, p.tcpListener, p.handler, p.ohm
+	p.server, p.tcpListener, p.handler = nil, nil, nil
+	p.access.Unlock()
+	if server == nil {
 		return nil
 	}
 	var errs []error
 	// Close active connections as well as listeners. Serve may not yet
 	// have registered either listener, so close both explicitly too.
-	if err := p.server.Close(); !isClosedListenerError(err) {
+	if err := server.Close(); !isClosedListenerError(err) {
 		errs = append(errs, err)
 	}
-	p.server = nil
-	if p.tcpListener != nil {
-		if err := p.tcpListener.Close(); !isClosedListenerError(err) {
+	if tcp != nil {
+		if err := tcp.Close(); !isClosedListenerError(err) {
 			errs = append(errs, err)
 		}
-		p.tcpListener = nil
 	}
-	if p.listener != nil {
-		errs = append(errs, p.listener.Close())
-		p.listener = nil
-	}
-	if p.ohm != nil && p.tag != "" {
-		if err := p.ohm.RemoveHandler(context.Background(), p.tag); err != nil {
-			errors.LogInfo(context.Background(), "failed to remove metrics handler")
+	if handler != nil {
+		errs = append(errs, handler.Close())
+		// A lookup followed by removal by tag could delete a replacement.
+		if owner, ok := manager.(interface {
+			RemoveHandlerIfCurrent(context.Context, outbound.Handler) error
+		}); ok {
+			if err := owner.RemoveHandlerIfCurrent(context.Background(), handler); err != nil {
+				errors.LogInfo(context.Background(), "failed to remove metrics handler")
+			}
 		}
 	}
 	return errors.Combine(errs...)
@@ -205,7 +242,11 @@ func (p *MetricsHandler) stats() map[string]map[string]map[string]int64 {
 		"outbound": {},
 		"user":     {},
 	}
-	p.statsManager.VisitCounters(func(name string, counter feature_stats.Counter) bool {
+	manager := p.registry()
+	if manager == nil {
+		return resp
+	}
+	manager.VisitCounters(func(name string, counter feature_stats.Counter) bool {
 		nameSplit := strings.Split(name, ">>>")
 		if len(nameSplit) < 4 || counter == nil {
 			return true
@@ -229,7 +270,10 @@ func (p *MetricsHandler) stats() map[string]map[string]map[string]int64 {
 }
 
 func (p *MetricsHandler) observatoryStatus(ctx context.Context) interface{} {
-	feature := core.MustFromContext(p.ctx).GetFeature(extension.ObservatoryType())
+	if p == nil || p.instance == nil {
+		return nil
+	}
+	feature := p.instance.GetFeature(extension.ObservatoryType())
 	observer, ok := feature.(extension.Observatory)
 	if !ok {
 		return nil
