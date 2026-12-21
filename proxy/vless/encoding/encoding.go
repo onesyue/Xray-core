@@ -11,6 +11,7 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
+	"github.com/xtls/xray-core/common/uuid"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/vless"
 )
@@ -107,7 +108,7 @@ func decodeRequestHeader(isfb bool, first *buf.Buffer, reader io.Reader, validat
 	// Peek only at the version and user ID. The addons length can come
 	// from the next read when the caller supplies a split header.
 	if isfb && first.Len() < 17 {
-		return nil, nil, nil, true, errors.New("首包过短，直接回落")
+		return nil, nil, nil, true, errors.New("first packet is too short; falling back")
 	}
 	buffer := buf.StackNew()
 	defer buffer.Release()
@@ -140,7 +141,8 @@ func decodeRequestHeader(isfb bool, first *buf.Buffer, reader io.Reader, validat
 
 		if request.User = validator.Get(id); request.User == nil {
 			headerStats.authRejections.Add(1)
-			return nil, nil, nil, isfb, errors.New("无效的 VLESS 用户标识")
+			u := uuid.UUID(id)
+			return nil, nil, nil, isfb, errors.New("invalid request user id: " + u.String())
 		}
 
 		if isfb {
