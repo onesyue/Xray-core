@@ -3,6 +3,7 @@ package strmatcher
 import (
 	"errors"
 	"math/bits"
+	"reflect"
 	"regexp"
 	"regexp/syntax"
 	"slices"
@@ -351,6 +352,9 @@ func (*RegexMatcher) Type() Type {
 }
 
 func (m *RegexMatcher) Pattern() string {
+	if m == nil || m.pattern == nil {
+		return ""
+	}
 	return m.pattern.String()
 }
 
@@ -359,7 +363,7 @@ func (m *RegexMatcher) String() string {
 }
 
 func (m *RegexMatcher) Match(s string) bool {
-	if !m.mayMatch(s) {
+	if m == nil || m.pattern == nil || !m.mayMatch(s) {
 		return false
 	}
 	for _, l := range m.literals {
@@ -442,6 +446,9 @@ func ToDomain(pattern string) (string, error) {
 			}
 		}
 		if !isASCII {
+			if !utf8.ValidString(pattern) {
+				return "", errors.New("domain pattern contains invalid UTF-8")
+			}
 			var err error
 			pattern, err = idna.Punycode.ToASCII(pattern)
 			if err != nil {
@@ -455,6 +462,12 @@ func ToDomain(pattern string) (string, error) {
 		break
 	}
 	return pattern, nil
+}
+
+// Check for typed nil pointers at registration so lookups need no reflection.
+func nilPointer(v any) bool {
+	rv := reflect.ValueOf(v)
+	return v == nil || rv.Kind() == reflect.Pointer && rv.IsNil()
 }
 
 // MatcherGroupForAll is an interface indicating a MatcherGroup could accept all types of matchers.
@@ -486,6 +499,9 @@ type MatcherGroupForRegex interface {
 // It returns error if the MatcherGroup does not accept the provided Matcher's type.
 // This function is provided to help writing code to test a MatcherGroup.
 func AddMatcherToGroup(g MatcherGroup, matcher Matcher, value uint32) error {
+	if nilPointer(g) || nilPointer(matcher) {
+		return errors.New("nil matcher group or matcher")
+	}
 	if g, ok := g.(IndexMatcher); ok {
 		g.Add(matcher)
 		return nil
@@ -584,6 +600,9 @@ type MatcherSetForRegex interface {
 // It returns error if the MatcherSet does not accept the provided Matcher's type.
 // This function is provided to help writing code to test a MatcherSet.
 func AddMatcherToSet(s MatcherSet, matcher Matcher) error {
+	if nilPointer(s) || nilPointer(matcher) {
+		return errors.New("nil matcher set or matcher")
+	}
 	if s, ok := s.(IndexMatcher); ok {
 		s.Add(matcher)
 		return nil

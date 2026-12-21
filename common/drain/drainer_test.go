@@ -51,6 +51,44 @@ func (r *intermittentReader) Read(p []byte) (int, error) {
 	return 1, nil
 }
 
+func TestDrainMaxIntBudget(t *testing.T) {
+	d, err := drain.NewBehaviorSeedLimitedDrainer(1, math.MaxInt, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.AcknowledgeReceive(math.MaxInt - 2)
+	r := strings.NewReader("abZ")
+	if err := d.Drain(r); err == nil || errors.Unwrap(err) != nil || r.Len() != 1 {
+		t.Fatalf("drain error = %v, bytes left = %d", err, r.Len())
+	}
+	if got, ok := drain.Inspect(d); !ok || got.RemainingBytes != 2 {
+		t.Fatalf("drain changed budget: %+v", got)
+	}
+}
+
+func TestNilDrainInputs(t *testing.T) {
+	var missing *drain.BehaviorSeedLimitedDrainer
+	missing.AcknowledgeReceive(1)
+	if err := missing.Drain(nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []drain.Drainer{nil, missing, (*drain.NopDrainer)(nil)} {
+		if err := drain.WithError(d, nil, io.ErrClosedPipe); err != io.ErrClosedPipe {
+			t.Fatalf("WithError(%T) replaced cause with %v", d, err)
+		}
+	}
+	for _, r := range []io.Reader{nil, (*strings.Reader)(nil)} {
+		d := &drain.BehaviorSeedLimitedDrainer{DrainSize: 1}
+		if err := d.Drain(r); errors.Unwrap(err) == nil {
+			t.Fatalf("missing reader %T: want a wrapped error, got %v", r, err)
+		}
+		d.AcknowledgeReceive(1)
+		if err := d.Drain(r); err != nil {
+			t.Fatalf("exhausted budget: %v", err)
+		}
+	}
+}
+
 func TestDrainNoProgress(t *testing.T) {
 	d := &drain.BehaviorSeedLimitedDrainer{DrainSize: 2}
 	stalled := new(intermittentReader)

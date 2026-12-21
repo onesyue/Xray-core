@@ -24,6 +24,7 @@ type LookupStats struct {
 // LinearIndexMatcher is an implementation of IndexMatcher.
 type LinearIndexMatcher struct {
 	count       uint32
+	domainCount uint32
 	full        *FullMatcherGroup
 	domain      *DomainMatcherGroup
 	substr      *SubstrMatcherGroup
@@ -51,6 +52,7 @@ func (g *LinearIndexMatcher) Add(matcher Matcher) uint32 {
 			g.domain = NewDomainMatcherGroup()
 		}
 		g.domain.AddDomainMatcher(matcher, index)
+		g.domainCount++
 	case SubstrMatcher:
 		// LastIndex cannot advance past an empty substring. Count each
 		// registration once at LastIndex(input, ""), the end of the input.
@@ -91,8 +93,8 @@ func (g *LinearIndexMatcher) BuildWithStats() (BuildStats, error) {
 	if g.regex != nil {
 		stats.FallbackPatterns = len(g.regex.matchers)
 	}
-	// Avoid a separate traversal of the domain trie.
-	stats.DomainPatterns = int(g.count) - stats.FullPatterns - stats.SubstrPatterns - stats.FallbackPatterns
+	// Reserved indexes for nil matchers do not represent domain patterns.
+	stats.DomainPatterns = int(g.domainCount)
 	return stats, g.Build()
 }
 

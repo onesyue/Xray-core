@@ -264,6 +264,36 @@ func TestACAutomatonEmptyPatterns(t *testing.T) {
 	checkGroupMatch(t, ac, "abc", []uint32{0, 3})
 }
 
+func TestACAutomatonEscapedBytes(t *testing.T) {
+	ac := NewACAutomatonMatcherGroup()
+	ac.AddFullMatcher("A.中文", 1)
+	ac.AddDomainMatcher("中文", 2)
+	ac.AddSubstrMatcher("中", 3)
+	ac.AddSubstrMatcher("_", 4)
+	ac.AddSubstrMatcher("\xff", 5)
+	ac.AddSubstrMatcher("aa", 6)
+	ac.AddSubstrMatcher("中", 7)
+	common.Must(ac.Build())
+	checkGroupMatch(t, ac, "a.中文", []uint32{1, 2, 3, 7})
+	checkGroupMatch(t, ac, "a.汉字", nil)
+	checkGroupMatch(t, ac, "中_文", []uint32{3, 7, 4})
+	checkGroupMatch(t, ac, "x!\xfe", nil)
+	checkGroupMatch(t, ac, "x_\xff", []uint32{4, 5})
+	// The two intermediate edges for a NUL byte must never match "aa".
+	checkGroupMatch(t, ac, "\x00", nil)
+	checkGroupMatch(t, ac, "aa\x00", []uint32{6})
+	if got := ac.Stats(); got != (BuildStats{FullPatterns: 1, DomainPatterns: 1, SubstrPatterns: 5}) {
+		t.Fatalf("stats = %+v", got)
+	}
+	if n := testing.AllocsPerRun(100, func() {
+		ac.MatchAny("a.中文")
+		ac.MatchAny("a.汉字")
+		ac.Stats()
+	}); n != 0 {
+		t.Fatalf("MatchAny and Stats allocated %v times", n)
+	}
+}
+
 func TestACAutomatonFailureChain(t *testing.T) {
 	ac := NewACAutomatonMatcherGroup()
 	ac.AddSubstrMatcher("abc", 1)

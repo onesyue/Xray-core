@@ -31,6 +31,19 @@ func TestSnapshotCapacities(t *testing.T) {
 	}
 }
 
+func TestAllocAfterDirectPut(t *testing.T) {
+	size := Snapshot()[0]
+	p := GetPool(size)
+	for _, entry := range []any{make([]byte, 0, size), []byte(nil), []byte{1}, make([]byte, size+1), "not a buffer"} {
+		p.Put(entry)
+		// sync.Pool may drop entries at any time. Only the size is guaranteed.
+		b := Alloc(size)
+		if len(b) != int(size) || cap(b) != int(size) {
+			t.Fatalf("after Put(%T): len=%d cap=%d, want %d", entry, len(b), cap(b), size)
+		}
+	}
+}
+
 func TestAllocationBoundaries(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
