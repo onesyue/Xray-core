@@ -76,9 +76,13 @@ func GetPool(size int32) *sync.Pool {
 //
 // xray:api:stable
 func Alloc(size int32) []byte {
-	pool := GetPool(size)
-	if pool != nil {
-		return pool.Get().([]byte)
+	if idx := bucketIndex(size); idx >= 0 {
+		// GetPool also allows direct Put calls, bypassing Free.
+		b, _ := pool[idx].Get().([]byte)
+		if cap(b) == int(poolSize[idx]) {
+			return b[:cap(b)]
+		}
+		return make([]byte, poolSize[idx])
 	}
 	if size < 0 {
 		return nil

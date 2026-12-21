@@ -3,6 +3,7 @@ package drain
 import (
 	"io"
 	"math"
+	"reflect"
 
 	"github.com/xtls/xray-core/common/dice"
 	"github.com/xtls/xray-core/common/errors"
@@ -31,7 +32,7 @@ func NewBehaviorSeedLimitedDrainer(behaviorSeed int64, drainFoundation, maxBaseD
 }
 
 func (d *BehaviorSeedLimitedDrainer) AcknowledgeReceive(size int) {
-	if size <= 0 {
+	if d == nil || size <= 0 {
 		return
 	}
 	if size >= d.DrainSize {
@@ -42,7 +43,7 @@ func (d *BehaviorSeedLimitedDrainer) AcknowledgeReceive(size int) {
 }
 
 func (d *BehaviorSeedLimitedDrainer) Drain(reader io.Reader) error {
-	if d.DrainSize > 0 {
+	if d != nil && d.DrainSize > 0 {
 		err := drainReadN(reader, d.DrainSize)
 		if err == nil {
 			return errors.New("drained connection")
@@ -53,6 +54,9 @@ func (d *BehaviorSeedLimitedDrainer) Drain(reader io.Reader) error {
 }
 
 func drainReadN(reader io.Reader, n int) error {
+	if nilPointer(reader) {
+		return errors.New("nil drain reader")
+	}
 	_, err := io.CopyN(io.Discard, &progressReader{reader: reader}, int64(n))
 	return err
 }
@@ -80,7 +84,16 @@ func (r *progressReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// An interface may hold a typed nil pointer, e.g. a missing *strings.Reader.
+func nilPointer(v any) bool {
+	rv := reflect.ValueOf(v)
+	return v == nil || rv.Kind() == reflect.Pointer && rv.IsNil()
+}
+
 func WithError(drainer Drainer, reader io.Reader, err error) error {
+	if nilPointer(drainer) {
+		return err
+	}
 	drainErr := drainer.Drain(reader)
 	if drainErr == nil {
 		return err
