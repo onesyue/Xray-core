@@ -11,6 +11,7 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/dns"
 	"golang.org/x/net/dns/dnsmessage"
+	"golang.org/x/sync/singleflight"
 )
 
 type CachedNameserver interface {
@@ -44,9 +45,6 @@ func (c *CacheController) sendRequests(ctx context.Context, reqs []*dnsRequest, 
 			var rec *IPRecord
 			if err == nil {
 				rec, err = parseResponse(payload, req)
-			}
-			if err == nil {
-				c.updateRecord(req, rec)
 			}
 			responses <- dnsResponse{req.reqType, rec, err}
 		}()
@@ -111,7 +109,7 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
 			}
 			errors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn)
 			log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheOptimiste, Error: err})
-			go pull(ctx, s, fqdn, option)
+			startQueries(ctx, s, fqdn, option, true)
 			return cloneIPs(ips), 1, err
 		}
 	}
@@ -119,111 +117,165 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
 	return fetch(ctx, s, fqdn, option)
 }
 
-func pull(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) {
-	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
-	defer cancel()
+type familyResult struct {
+	rec    *IPRecord
+	err    error
+	cached bool
+}
 
-	fetch(nctx, s, fqdn, option)
+// Share each wire question independently. A dual-stack lookup can join
+// either or both single-family lookups without sharing their merged result.
+func startQueries(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption, refresh bool) (a, aaaa <-chan singleflight.Result) {
+	if option.IPv4Enable {
+		a = startQuery(ctx, s, fqdn, dnsmessage.TypeA, refresh)
+	}
+	if option.IPv6Enable {
+		aaaa = startQuery(ctx, s, fqdn, dnsmessage.TypeAAAA, refresh)
+	}
+	return
+}
+
+func startQuery(ctx context.Context, s CachedNameserver, fqdn string, qtype dnsmessage.Type, refresh bool) <-chan singleflight.Result {
+	cache := s.getCacheController()
+	key := fqdn + "4"
+	if qtype == dnsmessage.TypeAAAA {
+		key = fqdn + "6"
+	}
+	return cache.requestGroup.DoChan(key, func() (any, error) {
+		// A previous flight may have published this family after the miss
+		// or while the other family is still pending. Never reuse stale here.
+		if !cache.disableCache {
+			if entry := cache.findRecords(fqdn); entry != nil {
+				rec := entry.A
+				if qtype == dnsmessage.TypeAAAA {
+					rec = entry.AAAA
+				}
+				if rec != nil && time.Now().Before(rec.Expire) {
+					return familyResult{rec: rec, cached: true}, nil
+				}
+			}
+		}
+		// Only the leader needs a detached refresh deadline. DoChan buffers
+		// the result, so stale callers need no goroutine to wait for it.
+		if refresh {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+			defer cancel()
+		}
+		response := queryFamily(ctx, s, fqdn, qtype)
+		if response.err != nil {
+			if ctx.Err() != context.Canceled && !go_errors.Is(response.err, context.Canceled) {
+				cache.stats.upstreamErrors.Add(1)
+			}
+			// Only the leader's own cancellation permits a waiter to retry.
+			return familyResult{err: response.err}, ctx.Err()
+		}
+		if code := response.rec.RCode; code != dnsmessage.RCodeSuccess && code != dnsmessage.RCodeNameError {
+			cache.stats.upstreamErrors.Add(1)
+		}
+		cache.updateRecord(&dnsRequest{domain: fqdn, reqType: qtype}, response.rec)
+		return familyResult{rec: response.rec}, nil
+	})
+}
+
+func queryFamily(ctx context.Context, s CachedNameserver, fqdn string, qtype dnsmessage.Type) dnsResponse {
+	if err := ctx.Err(); err != nil {
+		return dnsResponse{qtype, nil, err}
+	}
+	// A transport may complete after cancellation. Only the current flight
+	// can publish its reply, and a late worker must still be able to exit.
+	responses := make(chan dnsResponse, 1)
+	option := dns.IPOption{IPv4Enable: qtype == dnsmessage.TypeA, IPv6Enable: qtype == dnsmessage.TypeAAAA}
+	if err := s.sendQuery(ctx, responses, fqdn, option); err != nil {
+		return dnsResponse{qtype, nil, err}
+	}
+	select {
+	case <-ctx.Done():
+		return dnsResponse{qtype, nil, ctx.Err()}
+	case response := <-responses:
+		if err := ctx.Err(); err != nil {
+			return dnsResponse{qtype, nil, err}
+		}
+		if response.err == nil && (response.rec == nil || response.qtype != qtype) {
+			return dnsResponse{qtype, nil, dns.ErrEmptyResponse}
+		}
+		return response
+	}
 }
 
 func fetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) ([]net.IP, uint32, error) {
-	key := fqdn
-	switch {
-	case option.IPv4Enable && option.IPv6Enable:
-		key = key + "46"
-	case option.IPv4Enable:
-		key = key + "4"
-	case option.IPv6Enable:
-		key = key + "6"
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
 	}
-
-	for retry := false; ; retry = true {
-		if err := ctx.Err(); err != nil {
-			return nil, 0, err
-		}
-		done := s.getCacheController().requestGroup.DoChan(key, func() (any, error) {
-			ret := doFetch(ctx, s, fqdn, option)
-			return ret, ctx.Err()
-		})
+	start := time.Now()
+	type family struct {
+		qtype   dnsmessage.Type
+		done    <-chan singleflight.Result
+		retried bool
+		result  familyResult
+	}
+	a, aaaa := family{qtype: dnsmessage.TypeA}, family{qtype: dnsmessage.TypeAAAA}
+	a.done, aaaa.done = startQueries(ctx, s, fqdn, option, false)
+	for a.done != nil || aaaa.done != nil {
+		var v singleflight.Result
+		var current *family
 		select {
 		case <-ctx.Done():
 			return nil, 0, ctx.Err()
-		case v := <-done:
-			ret := v.Val.(result)
-			// If the caller that started a shared lookup left, let a live
-			// waiter take ownership once, within its own deadline.
-			if !retry && v.Shared && v.Err != nil && ret.error != nil && ctx.Err() == nil {
-				continue
-			}
-			return cloneIPs(ret.ips), ret.ttl, ret.error
+		case v = <-a.done:
+			current = &a
+		case v = <-aaaa.done:
+			current = &aaaa
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		if v.Err != nil && v.Shared && !current.retried {
+			// The leader left. Retry only the interrupted family once,
+			// preserving any successful sibling.
+			current.retried = true
+			current.done = startQuery(ctx, s, fqdn, current.qtype, false)
+			continue
+		}
+		current.done = nil
+		current.result = v.Val.(familyResult)
 	}
-}
-
-type result struct {
-	ips []net.IP
-	ttl uint32
-	error
-}
-
-func doFetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) result {
-	start := time.Now()
 	cache := s.getCacheController()
-	// Both workers must be able to finish even if their caller cancels.
-	responses := make(chan dnsResponse, 2)
-	if err := s.sendQuery(ctx, responses, fqdn, option); err != nil {
-		return result{error: err}
-	}
+	ips, ttl, err := cache.mergeFetched(a.result, aaaa.result, time.Now())
+	log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSQueried, Elapsed: time.Since(start), Error: err})
+	return cloneIPs(ips), ttl, err
+}
 
-	var rec4, rec6 *IPRecord
+func (c *CacheController) mergeFetched(a, aaaa familyResult, now time.Time) ([]net.IP, uint32, error) {
 	var failure error
-	pending := 1
-	if option.IPv4Enable && option.IPv6Enable {
-		pending++
-	}
-	for ; pending > 0; pending-- {
-		select {
-		case <-ctx.Done():
-			if ctx.Err() == context.DeadlineExceeded {
-				cache.stats.upstreamErrors.Add(uint64(pending))
-			}
-			return result{error: ctx.Err()}
-		case response := <-responses:
-			if response.err != nil {
-				if ctx.Err() != context.Canceled && !go_errors.Is(response.err, context.Canceled) {
-					cache.stats.upstreamErrors.Add(1)
-				}
-				failure = response.err
-				continue
-			}
-			if code := response.rec.RCode; code != dnsmessage.RCodeSuccess && code != dnsmessage.RCodeNameError {
-				cache.stats.upstreamErrors.Add(1)
-			}
-			if response.qtype == dnsmessage.TypeA {
-				rec4 = response.rec
-			} else {
-				rec6 = response.rec
-			}
+	for _, answer := range []*familyResult{&a, &aaaa} {
+		if answer.err != nil {
+			failure = answer.err
+		}
+		// The first answer may expire while waiting for its sibling.
+		// A wire TTL of zero is different: deliver it once, without caching.
+		if rec := answer.rec; rec != nil && !rec.Expire.IsZero() && !c.usable(rec, now) {
+			answer.rec = nil
 		}
 	}
-
-	// A missing family means a miss during cache lookup, but an actual
-	// transport failure must not hide a successful parallel reply.
-	option.IPv4Enable = rec4 != nil
-	option.IPv6Enable = rec6 != nil
-	ips, ttl, err := merge(option, rec4, rec6)
-	if len(ips) == 0 && failure != nil {
-		err = failure
+	// A partial cache hit must not mask a failed lookup. A successful
+	// parallel wire response can still stand on its own.
+	if failure != nil && (a.cached || aaaa.cached) {
+		return nil, 0, failure
 	}
-	var rTTL uint32
-	if ttl > 0 {
-		rTTL = uint32(ttl)
-	} else if len(ips) > 0 {
-		// The first reply can expire while waiting for the other family.
-		rTTL = 1
+	option := dns.IPOption{IPv4Enable: a.rec != nil, IPv6Enable: aaaa.rec != nil}
+	ips, ttl, err := mergeAt(option, a.rec, aaaa.rec, now)
+	if len(ips) == 0 {
+		if failure != nil {
+			return nil, 0, failure
+		}
+		if err == errRecordNotFound {
+			return nil, 0, dns.ErrEmptyResponse
+		}
+	} else if ttl == 0 {
+		ttl = 1
 	}
-	log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSQueried, Elapsed: time.Since(start), Error: err})
-	return result{ips, rTTL, err}
+	return ips, uint32(ttl), err
 }
 
 func merge(option dns.IPOption, rec4, rec6 *IPRecord) ([]net.IP, int64, error) {
