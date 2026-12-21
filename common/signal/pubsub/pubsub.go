@@ -6,16 +6,28 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common"
-	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/common/task"
 )
 
 type Subscriber struct {
 	buffer chan interface{}
-	done   *done.Instance
+	state  *subscriberState
+}
+
+// Copies of a Subscriber share the same queue and close state.
+type subscriberState struct {
+	mu     sync.Mutex
+	closed bool
 }
 
 func (s *Subscriber) push(msg interface{}) {
+	// Keep the check and nonblocking send together so Close cannot return
+	// between them. Messages already queued remain available to the reader.
+	s.state.mu.Lock()
+	defer s.state.mu.Unlock()
+	if s.state.closed {
+		return
+	}
 	select {
 	case s.buffer <- msg:
 	default:
@@ -27,11 +39,16 @@ func (s *Subscriber) Wait() <-chan interface{} {
 }
 
 func (s *Subscriber) Close() error {
-	return s.done.Close()
+	s.state.mu.Lock()
+	s.state.closed = true
+	s.state.mu.Unlock()
+	return nil
 }
 
 func (s *Subscriber) IsClosed() bool {
-	return s.done.Done()
+	s.state.mu.Lock()
+	defer s.state.mu.Unlock()
+	return s.state.closed
 }
 
 type Service struct {
@@ -84,7 +101,7 @@ func (s *Service) Cleanup() error {
 func (s *Service) Subscribe(name string) *Subscriber {
 	sub := &Subscriber{
 		buffer: make(chan interface{}, 16),
-		done:   done.New(),
+		state:  new(subscriberState),
 	}
 	s.Lock()
 	s.subs[name] = append(s.subs[name], sub)
@@ -98,8 +115,6 @@ func (s *Service) Publish(name string, message interface{}) {
 	defer s.RUnlock()
 
 	for _, sub := range s.subs[name] {
-		if !sub.IsClosed() {
-			sub.push(message)
-		}
+		sub.push(message)
 	}
 }

@@ -1,20 +1,19 @@
 package done
 
-import (
-	"sync"
-)
+import "sync"
 
 // Instance is a utility for notifications of something being done.
+// Use New to create one. Copies share the channel and its close guard.
 type Instance struct {
-	access sync.Mutex
-	c      chan struct{}
-	closed bool
+	c    chan struct{}
+	once *sync.Once
 }
 
 // New returns a new Done.
 func New() *Instance {
 	return &Instance{
-		c: make(chan struct{}),
+		c:    make(chan struct{}),
+		once: new(sync.Once),
 	}
 }
 
@@ -33,17 +32,10 @@ func (d *Instance) Wait() <-chan struct{} {
 	return d.c
 }
 
-// Close marks this Done 'done'. This method may be called multiple times. All calls after first call will have no effect on its status.
+// Close wakes all waiters. Repeated calls and calls on a zero Instance have no effect.
 func (d *Instance) Close() error {
-	d.access.Lock()
-	defer d.access.Unlock()
-
-	if d.closed {
-		return nil
+	if d.once != nil {
+		d.once.Do(func() { close(d.c) })
 	}
-
-	d.closed = true
-	close(d.c)
-
 	return nil
 }

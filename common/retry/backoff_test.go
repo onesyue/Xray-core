@@ -3,6 +3,7 @@ package retry
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -12,6 +13,64 @@ import (
 )
 
 var transient = errors.New("transient")
+
+func TestExponentialBackoffBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		attempt int
+		delay   uint32
+		want    uint32
+	}{
+		{"immediate first retry", 0, math.MaxUint32, 0},
+		{"zero delay", math.MaxInt, 0, 0},
+		{"linear schedule", 3, 100, 300},
+		{"below limit", 2, math.MaxUint32 / 2, math.MaxUint32 - 1},
+		{"exact limit", 3, math.MaxUint32 / 3, math.MaxUint32},
+		{"would wrap to zero", 2, 1 << 31, math.MaxUint32},
+		{"would wrap to positive", 3, 1 << 31, math.MaxUint32},
+		{"wide attempt", math.MaxInt/2 + 1, 4, math.MaxUint32},
+		{"largest product", math.MaxInt, math.MaxUint32, math.MaxUint32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := ExponentialBackoff(math.MaxInt, tc.delay).(*retryer)
+			if got := r.nextDelay(tc.attempt); got != tc.want {
+				t.Fatalf("delay for attempt %d = %d ms, want %d ms", tc.attempt, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSaturatedBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const base = 1 << 31
+		s := ExponentialBackoff(4, base)
+		start := time.Now()
+		calls := 0
+		err := s.On(func() error {
+			calls++
+			if calls == 4 {
+				return nil
+			}
+			return transient
+		})
+		want := (base + math.MaxUint32) * time.Millisecond
+		if err != nil || calls != 4 || time.Since(start) != want {
+			t.Fatalf("On returned %v after %d calls and %v, want success after 4 calls and %v", err, calls, time.Since(start), want)
+		}
+
+		// The deadline falls inside the saturated wait before the fourth call.
+		ctx, cancel := context.WithTimeout(context.Background(), (base+1)*time.Millisecond)
+		defer cancel()
+		calls = 0
+		err = s.OnContext(ctx, nil, func() error {
+			calls++
+			return transient
+		})
+		if err != context.DeadlineExceeded || calls != 3 {
+			t.Fatalf("OnContext returned %v after %d calls, want deadline after 3", err, calls)
+		}
+	})
+}
 
 func TestCancelInPredicate(t *testing.T) {
 	for _, tc := range []struct {
