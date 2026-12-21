@@ -11,9 +11,10 @@ import (
 )
 
 type dialResult struct {
-	err   error
-	conn  net.Conn
-	index int
+	err      error
+	conn     net.Conn
+	index    int
+	accepted chan bool
 }
 
 func TcpRaceDial(ctx context.Context, src net.Address, ips []net.IP, port net.Port, sockopt *SocketConfig, _ string) (net.Conn, error) {
@@ -49,8 +50,8 @@ func tcpRaceDial(ctx context.Context, dialer SystemDialer, src net.Address, ips 
 	sockopt = proto.CloneOf(sockopt)
 	delay := time.Duration(cfg.TryDelayMs) * time.Millisecond
 	attemptCtx, cancel := context.WithCancel(ctx)
-	// An unbuffered send transfers ownership to this loop. Once it exits no
-	// worker can leave a live connection behind in the channel.
+	// Only a worker whose result is received waits for an ownership decision.
+	// Keep results unbuffered so nobody waits for a decision after we exit.
 	results := make(chan dialResult)
 	var active uint32
 	defer func() {
@@ -67,10 +68,12 @@ func tcpRaceDial(ctx context.Context, dialer SystemDialer, src net.Address, ips 
 		select {
 		case <-ctx.Done():
 		case r := <-results:
-			if ctx.Err() != nil {
-				if r.conn != nil {
-					r.conn.Close()
-				}
+			canceled := ctx.Err() != nil
+			if r.conn != nil {
+				// Close can block. Leave rejected connections with their worker.
+				r.accepted <- !canceled
+			}
+			if canceled {
 				break
 			}
 			active--
@@ -177,11 +180,20 @@ func sortIPs(ips []net.IP, prioritizeIPv6 bool, interleave uint32) []net.IP {
 
 func tcpTryDial(ctx context.Context, dialer SystemDialer, src net.Address, dest net.Destination, sockopt *SocketConfig, index int, results chan<- dialResult) {
 	conn, err := dialSystemOnce(ctx, dialer, src, dest, sockopt)
+	r := dialResult{conn: conn, err: err, index: index}
+	if conn != nil {
+		r.accepted = make(chan bool, 1)
+	}
 	select {
-	case results <- dialResult{conn: conn, err: err, index: index}:
-	case <-ctx.Done():
-		if conn != nil {
-			conn.Close()
+	case results <- r:
+		// After delivery only the coordinator can decide. Even a winner's
+		// attempt context is canceled when the race returns.
+		if conn == nil || <-r.accepted {
+			return
 		}
+	case <-ctx.Done():
+	}
+	if conn != nil {
+		conn.Close()
 	}
 }

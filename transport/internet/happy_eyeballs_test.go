@@ -171,6 +171,69 @@ func TestRaceDialAlreadyCanceled(t *testing.T) {
 	checkDialerStats(t, want)
 }
 
+// Cancel on the coordinator's next check after the dial succeeds. The
+// worker checks its own child context before handing off the connection.
+type cancelOnHandoff struct {
+	context.Context
+	cancel context.CancelFunc
+	dialed atomic.Bool
+}
+
+func (c *cancelOnHandoff) Err() error {
+	if c.dialed.Load() {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+type blockingCloseConn struct {
+	countedConn
+	release chan struct{}
+}
+
+func (c *blockingCloseConn) Close() error {
+	<-c.release
+	return c.countedConn.Close()
+}
+
+func TestHappyEyeballsCancelDuringHandoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		want := GetDialerStats()
+		parent, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx := &cancelOnHandoff{Context: parent, cancel: cancel}
+		late := &blockingCloseConn{release: make(chan struct{})}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			conn, err := raceTwo(ctx, 1, func(context.Context, net.Destination, *SocketConfig) (net.Conn, error) {
+				synctest.Wait() // The coordinator is waiting for this result.
+				ctx.dialed.Store(true)
+				return late, nil
+			})
+			if conn != nil || !errors.Is(err, context.Canceled) {
+				t.Errorf("交接时取消应返回取消错误，实际为 %T, %v", conn, err)
+			}
+		}()
+		<-parent.Done()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Error("取消返回被连接关闭阻塞")
+		}
+		close(late.release)
+		synctest.Wait()
+		if got := late.closes.Load(); got != 1 {
+			t.Errorf("取消后连接关闭了 %d 次，预期一次", got)
+		}
+		want.HappyEyeballsAttempts++
+		want.HappyEyeballsCanceledAttempts++
+		want.HappyEyeballsCanceledRaces++
+		checkDialerStats(t, want)
+	})
+}
+
 func TestRaceDialFailedConnection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		want := GetDialerStats()
