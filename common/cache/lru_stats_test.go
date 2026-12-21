@@ -61,7 +61,7 @@ func (m *measuredLru) PeekKeyFromValue(value any) (any, bool) {
 func (m *measuredLru) Put(key, value any) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, present := m.cache.keyToElement.Load(key)
+	_, present := m.cache.keyToElement[key]
 	before := m.cache.doubleLinkedlist.Len()
 	m.cache.Put(key, value)
 	// A new key with no net growth displaced one entry, even at capacity zero.

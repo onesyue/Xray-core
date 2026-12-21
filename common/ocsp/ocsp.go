@@ -25,6 +25,12 @@ var cacheFiles sync.RWMutex
 // while the competing response is being verified.
 var cachePublish sync.Mutex
 
+// Both URLs come from the leaf certificate. Bound each download, including
+// redirects and body reads, even when the server never finishes its response.
+var ocspClient = &http.Client{Timeout: 15 * time.Second}
+
+const maxDownloadBytes = 1 << 20
+
 func readCacheFile(path string) ([]byte, error) {
 	cacheFiles.RLock()
 	defer cacheFiles.RUnlock()
@@ -168,18 +174,13 @@ func fetchResponse(issuedCert, issuerCert *x509.Certificate, cachePath *string) 
 		if len(issuedCert.IssuingCertificateURL) == 0 {
 			return nil, errors.New("证书未指定颁发者证书地址")
 		}
-		resp, errC := http.Get(issuedCert.IssuingCertificateURL[0])
+		resp, errC := ocspClient.Get(issuedCert.IssuingCertificateURL[0])
 		if errC != nil {
 			return nil, errors.New("获取颁发者证书失败")
 		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return nil, errors.New("获取颁发者证书失败，状态码为 ", resp.StatusCode)
-		}
-
-		issuerBytes, errC := io.ReadAll(resp.Body)
+		issuerBytes, errC := readDownload(resp, "获取颁发者证书")
 		if errC != nil {
-			return nil, errors.New(errC)
+			return nil, errC
 		}
 
 		issuerCert, errC = x509.ParseCertificate(issuerBytes)
@@ -193,22 +194,34 @@ func fetchResponse(issuedCert, issuerCert *x509.Certificate, cachePath *string) 
 		return nil, err
 	}
 	reader := bytes.NewReader(ocspReq)
-	req, err := http.Post(issuedCert.OCSPServer[0], "application/ocsp-request", reader)
+	resp, err := ocspClient.Post(issuedCert.OCSPServer[0], "application/ocsp-request", reader)
 	if err != nil {
 		return nil, errors.New("请求 OCSP 响应失败")
 	}
-	defer req.Body.Close()
-	if req.StatusCode != http.StatusOK {
-		return nil, errors.New("请求 OCSP 响应失败，状态码为 ", req.StatusCode)
-	}
-	ocspResBytes, err := io.ReadAll(req.Body)
+	ocspResBytes, err := readDownload(resp, "请求 OCSP 响应")
 	if err != nil {
-		return nil, errors.New(err)
+		return nil, err
 	}
 	if cachePath != nil {
 		return writeCache(*cachePath, ocspResBytes, issuedCert, issuerCert)
 	}
 	return validateResponse(ocspResBytes, issuedCert, issuerCert)
+}
+
+func readDownload(resp *http.Response, operation string) ([]byte, error) {
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.New(operation, "失败，状态码为 ", resp.StatusCode)
+	}
+	// Read one extra byte so an oversized response cannot pass as a valid prefix.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadBytes+1))
+	if err != nil {
+		return nil, errors.New(err)
+	}
+	if len(data) > maxDownloadBytes {
+		return nil, errors.New(operation, "失败，数据超过大小限制")
+	}
+	return data, nil
 }
 
 // parsePEMBundle parses a certificate bundle from top to bottom and returns
