@@ -38,6 +38,7 @@ import (
 	"github.com/xtls/xray-core/proxy/vless/encoding"
 	"github.com/xtls/xray-core/proxy/vless/encryption"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
@@ -525,6 +526,9 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 
 	if err := connection.SetReadDeadline(time.Time{}); err != nil {
 		errors.LogWarningInner(ctx, err, "unable to set back read deadline")
+	}
+	if rawConn, _, _ := proxy.UnwrapRawConn(connection); rawConn != nil {
+		internet.SetTCPQuickAck(rawConn)
 	}
 	errors.LogInfo(ctx, "received request for ", request.Destination())
 

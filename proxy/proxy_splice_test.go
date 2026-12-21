@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net"
 	"testing"
 )
 
@@ -185,5 +187,115 @@ func TestCopyRawConnCountedFailsClosedWhenTheChargeIsRefused(t *testing.T) {
 	}
 	if reported != int64(dst.Len()) {
 		t.Fatalf("accounting reported %d bytes, destination holds %d: every copied byte is still billed even when the copy is torn down", reported, dst.Len())
+	}
+}
+
+type discardReadFromSink struct {
+	total int64
+	buf   []byte
+}
+
+func (s *discardReadFromSink) ReadFrom(r io.Reader) (int64, error) {
+	var copied int64
+	for {
+		n, err := r.Read(s.buf)
+		copied += int64(n)
+		s.total += int64(n)
+		if err == io.EOF {
+			return copied, nil
+		}
+		if err != nil {
+			return copied, err
+		}
+	}
+}
+
+func TestCopyRawConnCounted4MiBQuantumAndZeroChunkAlloc(t *testing.T) {
+	if rawCopyAccountingChunk != 4<<20 {
+		t.Fatalf("rawCopyAccountingChunk = %d, want %d (4 MiB)", rawCopyAccountingChunk, 4<<20)
+	}
+
+	const payloadSize = 2*rawCopyAccountingChunk + (512 << 10)
+	payload := bytes.Repeat([]byte{0xa5}, payloadSize)
+	reader := bytes.NewReader(payload)
+	sink := &discardReadFromSink{buf: make([]byte, 64<<10)}
+
+	var chunks []int64
+	if err := copyRawConnCounted(context.Background(), sink, reader, nil, func(n int64) {
+		chunks = append(chunks, n)
+	}); err != nil {
+		t.Fatalf("copyRawConnCounted() 4 MiB transfer error = %v", err)
+	}
+	wantChunks := []int64{4 << 20, 4 << 20, 512 << 10}
+	if len(chunks) != len(wantChunks) {
+		t.Fatalf("chunks = %v, want %v", chunks, wantChunks)
+	}
+	for i, want := range wantChunks {
+		if chunks[i] != want {
+			t.Fatalf("chunks[%d] = %d, want %d", i, chunks[i], want)
+		}
+	}
+	if sink.total != payloadSize {
+		t.Fatalf("total copied = %d, want %d", sink.total, payloadSize)
+	}
+
+	// Verify hoisted io.LimitedReader incurs at most 1 setup allocation regardless of chunk count.
+	allocs := testing.AllocsPerRun(20, func() {
+		reader.Reset(payload)
+		sink.total = 0
+		if err := copyRawConnCounted(context.Background(), sink, reader, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs > 1 {
+		t.Fatalf("copyRawConnCounted allocs across 3 chunks = %.1f, want <= 1 (hoisted LimitedReader)", allocs)
+	}
+}
+
+func TestCopyRawConnCountedAcceptsPipeAndLoopbackTCPConn(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	msg := []byte("quickack-pipe-safe")
+	go func() {
+		_, _ = c1.Write(msg)
+		_ = c1.Close()
+	}()
+	var pipeDst bytes.Buffer
+	if err := copyRawConnCounted(context.Background(), &pipeDst, c2, nil, nil); err != nil {
+		t.Fatalf("copyRawConnCounted over net.Pipe() error = %v", err)
+	}
+	if !bytes.Equal(pipeDst.Bytes(), msg) {
+		t.Fatalf("pipe copy got %q, want %q", pipeDst.Bytes(), msg)
+	}
+
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenTCP: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		cli, dialErr := net.DialTCP("tcp4", nil, ln.Addr().(*net.TCPAddr))
+		if dialErr != nil {
+			return
+		}
+		_, _ = cli.Write(msg)
+		_ = cli.Close()
+	}()
+
+	srv, err := ln.AcceptTCP()
+	if err != nil {
+		t.Fatalf("AcceptTCP: %v", err)
+	}
+	defer srv.Close()
+
+	var tcpDst bytes.Buffer
+	if err := copyRawConnCounted(context.Background(), &tcpDst, srv, nil, nil); err != nil {
+		t.Fatalf("copyRawConnCounted over *net.TCPConn error = %v", err)
+	}
+	if !bytes.Equal(tcpDst.Bytes(), msg) {
+		t.Fatalf("tcp copy got %q, want %q", tcpDst.Bytes(), msg)
 	}
 }

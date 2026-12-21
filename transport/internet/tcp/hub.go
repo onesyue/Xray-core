@@ -95,6 +95,7 @@ func (v *Listener) keepAccepting() {
 			}
 			continue
 		}
+		internet.SetTCPQuickAck(conn)
 
 		go func() {
 			if v.tlsConfig != nil {

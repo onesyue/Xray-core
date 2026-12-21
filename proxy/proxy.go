@@ -987,7 +987,7 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 	}
 }
 
-const rawCopyAccountingChunk = 1 << 20
+const rawCopyAccountingChunk = 4 << 20
 
 type readFromWriter interface {
 	ReadFrom(io.Reader) (int64, error)
@@ -1011,28 +1011,33 @@ type readDeadlineSetter interface {
 }
 
 func copyRawConnCounted(ctx context.Context, dst readFromWriter, src io.Reader, pacer dispatcher.SplicePacer, onChunk func(int64)) error {
+	if conn, ok := src.(net.Conn); ok {
+		internet.SetTCPQuickAck(conn)
+	}
 	rd, hasReadDeadline := src.(readDeadlineSetter)
 	if hasReadDeadline {
 		defer func() { _ = rd.SetReadDeadline(time.Time{}) }()
 	}
+	var limited io.LimitedReader
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		// The pacer can be retuned without reconnecting. Refresh its bound
-		// before each copy: retaining the initial unlimited 1 MiB chunk would
+		// before each copy: retaining the initial unlimited 4 MiB chunk would
 		// keep overshooting a later low ceiling by that entire chunk.
 		chunk := int64(rawCopyAccountingChunk)
 		if pacer != nil {
-			if n := pacer.SpliceChunkBytes(); n > 0 && int64(n) < chunk {
-				chunk = int64(n)
+			if p := pacer.SpliceChunkBytes(); p > 0 && int64(p) < chunk {
+				chunk = int64(p)
 			}
 		}
 		if hasReadDeadline && rawCopyReadSlice > 0 {
 			_ = rd.SetReadDeadline(time.Now().Add(rawCopyReadSlice))
 		}
-		limited := &io.LimitedReader{R: src, N: chunk}
-		written, err := dst.ReadFrom(limited)
+		limited.R = src
+		limited.N = chunk
+		written, err := dst.ReadFrom(&limited)
 		if written > 0 {
 			if onChunk != nil {
 				onChunk(written)

@@ -208,6 +208,7 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 	}
 	dialer := &net.Dialer{
 		Timeout:         time.Second * 16,
+		FallbackDelay:   150 * time.Millisecond,
 		LocalAddr:       resolveSrcAddr(dest.Network, src),
 		KeepAlive:       keepAlive,
 		KeepAliveConfig: keepAliveConfig,
@@ -253,7 +254,11 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		}
 	}
 
-	return dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+	conn, err := dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+	if err == nil {
+		SetTCPQuickAck(conn)
+	}
+	return conn, err
 }
 
 func (d *DefaultSystemDialer) DestIpAddress() net.IP {
@@ -278,12 +283,21 @@ func (v *SimpleSystemDialer) Dial(ctx context.Context, src net.Address, dest net
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	var (
+		conn net.Conn
+		err  error
+	)
 	if d, ok := v.adapter.(interface {
 		DialContext(context.Context, string, string) (net.Conn, error)
 	}); ok {
-		return d.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+		conn, err = d.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+	} else {
+		conn, err = v.adapter.Dial(dest.Network.SystemString(), dest.NetAddr())
 	}
-	return v.adapter.Dial(dest.Network.SystemString(), dest.NetAddr())
+	if err == nil && dest.Network == net.Network_TCP {
+		SetTCPQuickAck(conn)
+	}
+	return conn, err
 }
 
 func (d *SimpleSystemDialer) DestIpAddress() net.IP {
