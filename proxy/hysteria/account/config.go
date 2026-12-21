@@ -1,6 +1,7 @@
 package account
 
 import (
+	"errors"
 	"sync"
 
 	"github.com/xtls/xray-core/common/net"
@@ -11,6 +12,9 @@ import (
 )
 
 func (a *Account) AsAccount() (protocol.Account, error) {
+	if a.GetAuth() == "" {
+		return nil, errors.New("hysteria: missing account auth")
+	}
 	var VR net.Port
 	if id, err := uuid.Parse(a.Auth); err == nil {
 		VR = net.PortFromBytes(id[6:8])
@@ -27,13 +31,14 @@ type MemoryAccount struct {
 }
 
 func (a *MemoryAccount) Equals(other protocol.Account) bool {
-	if b, ok := other.(*MemoryAccount); ok {
-		return a.Auth == b.Auth
-	}
-	return false
+	b, _ := other.(*MemoryAccount)
+	return a != nil && b != nil && a.Auth == b.Auth
 }
 
 func (a *MemoryAccount) ToProto() proto.Message {
+	if a == nil {
+		return nil
+	}
 	return &Account{
 		Auth: a.Auth,
 	}
@@ -49,16 +54,27 @@ func NewValidator() *Validator {
 	return &Validator{}
 }
 
-func (v *Validator) Add(user *protocol.MemoryUser) (err error) {
+func (v *Validator) Add(user *protocol.MemoryUser) error {
+	if user == nil {
+		return errors.New("hysteria: missing user")
+	}
+	a, _ := user.Account.(*MemoryAccount)
+	if a == nil || a.Auth == "" {
+		return errors.New("hysteria: invalid account")
+	}
 	v.mu.Lock()
-	v.users.Store(user.Account.(*MemoryAccount).Auth, user)
-	if id, err := uuid.Parse(user.Account.(*MemoryAccount).Auth); err == nil {
+	defer v.mu.Unlock()
+	// Lookup treats UUID spellings and VR variants as the same identity.
+	if v.Get(a.Auth) != nil {
+		return errors.New("hysteria: duplicate account")
+	}
+	v.users.Store(a.Auth, user)
+	if id, err := uuid.Parse(a.Auth); err == nil {
 		id[6] = 0
 		id[7] = 0
 		v.ids.Store(id, user)
 	}
-	v.mu.Unlock()
-	return
+	return nil
 }
 
 func (v *Validator) DelByEmail(email string) (err error) {

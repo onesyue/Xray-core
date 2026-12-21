@@ -1,15 +1,41 @@
 package hysteria
 
 import (
+	"context"
 	"fmt"
 	"math"
-	"strings"
 
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/proxy/hysteria/account"
+	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/hysteria"
 	"google.golang.org/protobuf/proto"
 )
+
+func policyFromContext(ctx context.Context) (policy.Manager, error) {
+	stream, _ := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
+	if stream == nil {
+		return nil, fmt.Errorf("hysteria: missing stream settings")
+	}
+	transport, _ := stream.ProtocolSettings.(*hysteria.Config)
+	if transport == nil {
+		return nil, fmt.Errorf("not hysteria transport")
+	}
+	instance := core.FromContext(ctx)
+	if instance == nil {
+		return nil, fmt.Errorf("hysteria: missing core instance")
+	}
+	manager, _ := instance.GetFeature(policy.ManagerType()).(policy.Manager)
+	if manager == nil {
+		return nil, fmt.Errorf("hysteria: missing policy manager")
+	}
+	return manager, nil
+}
 
 // Validate checks the outbound endpoint without resolving or dialing it.
 func (c *ClientConfig) Validate() error {
@@ -26,7 +52,7 @@ func (c *ClientConfig) Validate() error {
 			return nil
 		}
 	case *net.IPOrDomain_Domain:
-		if a != nil && a.Domain != "" && !strings.ContainsAny(a.Domain, " \t\r\n\x00") {
+		if a != nil && validDomain(a.Domain) {
 			return nil
 		}
 	}
@@ -46,17 +72,16 @@ func (c *ServerConfig) Validate() error {
 	if c == nil {
 		return fmt.Errorf("hysteria: missing config")
 	}
-	seen := make(map[string]bool, len(c.Users))
+	var seen account.Validator
 	for i, user := range c.Users {
 		raw := user.GetAccount()
 		var a account.Account
 		if raw.GetType() != serial.GetMessageType(&a) || proto.Unmarshal(raw.Value, &a) != nil || a.Auth == "" {
 			return fmt.Errorf("hysteria: invalid users[%d].account", i)
 		}
-		if seen[a.Auth] {
+		if err := seen.Add(&protocol.MemoryUser{Account: &account.MemoryAccount{Auth: a.Auth}}); err != nil {
 			return fmt.Errorf("hysteria: duplicate users[%d].account", i)
 		}
-		seen[a.Auth] = true
 	}
 	return nil
 }

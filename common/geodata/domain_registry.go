@@ -2,12 +2,14 @@ package geodata
 
 import (
 	"context"
+	"reflect"
 	"sync"
 	"sync/atomic"
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/common/uuid"
+	"google.golang.org/protobuf/proto"
 )
 
 type DomainRegistry struct {
@@ -20,12 +22,18 @@ func (r *DomainRegistry) BuildDomainMatcher(rules []*DomainRule) (DomainMatcher,
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.factory == nil {
+		r.factory = newDomainMatcherFactory()
+	}
 	m, err := r.factory.BuildMatcher(rules)
 	if err != nil {
 		return nil, err
 	}
 
 	d := NewDynamicDomainMatcher(rules, m)
+	if r.matchers == nil {
+		r.matchers = utils.NewWeakCacheMap[uuid.UUID, DynamicDomainMatcher]()
+	}
 	r.matchers.Store(uuid.New(), d)
 	return d, nil
 }
@@ -34,6 +42,9 @@ func (r *DomainRegistry) Reload() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.matchers == nil {
+		return nil
+	}
 	var matchers []*DynamicDomainMatcher
 	r.matchers.Range(func(_ uuid.UUID, matcher *DynamicDomainMatcher) bool {
 		matchers = append(matchers, matcher)
@@ -64,10 +75,7 @@ func (r *DomainRegistry) Reload() error {
 }
 
 func newDomainRegistry() *DomainRegistry {
-	return &DomainRegistry{
-		factory:  newDomainMatcherFactory(),
-		matchers: utils.NewWeakCacheMap[uuid.UUID, DynamicDomainMatcher](),
-	}
+	return &DomainRegistry{}
 }
 
 var DomainReg = newDomainRegistry()
@@ -83,20 +91,32 @@ type DynamicDomainMatcher struct {
 
 // Match implements DomainMatcher.
 func (d *DynamicDomainMatcher) Match(input string) []uint32 {
-	return d.state.Load().matcher.Match(input)
+	if state := d.state.Load(); state != nil {
+		return state.matcher.Match(input)
+	}
+	return nil
 }
 
 // MatchAny implements DomainMatcher.
 func (d *DynamicDomainMatcher) MatchAny(input string) bool {
-	return d.state.Load().matcher.MatchAny(input)
+	state := d.state.Load()
+	return state != nil && state.matcher.MatchAny(input)
 }
 
 func (d *DynamicDomainMatcher) Reload(newMatcher DomainMatcher) {
+	// An absent replacement must not discard the last working matcher.
+	if v := reflect.ValueOf(newMatcher); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
+		return
+	}
 	d.state.Store(&domainMatcherState{matcher: newMatcher})
 }
 
 func NewDynamicDomainMatcher(rules []*DomainRule, matcher DomainMatcher) *DynamicDomainMatcher {
-	d := &DynamicDomainMatcher{rules: rules}
+	// Reload may run long after the caller reuses its config and nested messages.
+	d := &DynamicDomainMatcher{rules: make([]*DomainRule, len(rules))}
+	for i, rule := range rules {
+		d.rules[i] = proto.CloneOf(rule)
+	}
 	d.Reload(matcher)
 	return d
 }

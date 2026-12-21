@@ -9,6 +9,7 @@ import (
 	"math"
 	"strings"
 	"sync/atomic"
+	"unicode"
 
 	"github.com/apernet/quic-go/quicvarint"
 	"github.com/xtls/xray-core/common/errors"
@@ -54,27 +55,53 @@ func invalidUser(ctx context.Context) error {
 	return errors.New("invalid hysteria user")
 }
 
+// A single final dot is allowed. Keep the original spelling on the wire.
+func validDomain(host string) bool {
+	host = strings.TrimSuffix(host, ".")
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if r != '-' && r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func validTarget(dest net.Destination) bool {
 	if (dest.Network != net.Network_TCP && dest.Network != net.Network_UDP) || dest.Port == 0 || dest.Address == nil {
 		return false
 	}
 	if dest.Address.Family().IsDomain() {
-		host := dest.Address.Domain()
-		return host != "" && !strings.ContainsAny(host, " \t\r\n\x00")
+		return validDomain(dest.Address.Domain())
 	}
-	return true
+	return dest.Address.Family().IsIP()
 }
 
 func parseTarget(network net.Network, addr string) (net.Destination, error) {
 	host, port, err := net.SplitHostPort(addr)
-	if err != nil || strings.TrimSpace(host) == "" || strings.ContainsAny(host, " \t\r\n\x00") {
+	if err != nil || host == "" {
 		return net.Destination{}, errors.New("invalid hysteria destination")
 	}
 	p, err := net.PortFromString(port)
 	if err != nil || p == 0 {
 		return net.Destination{}, errors.New("invalid hysteria destination")
 	}
-	return net.Destination{Network: network, Address: net.ParseAddress(host), Port: p}, nil
+	var address net.Address
+	if ip := net.ParseIP(host); ip != nil {
+		address = net.IPAddress(ip)
+	} else if addr[0] != '[' && validDomain(host) {
+		address = net.DomainAddress(host)
+	} else {
+		return net.Destination{}, errors.New("invalid hysteria destination")
+	}
+	return net.Destination{Network: network, Address: address, Port: p}, nil
 }
 
 func writeFrame(w io.Writer, frame []byte) error {

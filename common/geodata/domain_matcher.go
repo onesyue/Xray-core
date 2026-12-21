@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata/strmatcher"
@@ -24,6 +26,63 @@ type DomainMatcher interface {
 
 type DomainMatcherFactory interface {
 	BuildMatcher(rules []*DomainRule) (DomainMatcher, error)
+}
+
+// Normalize once before any rule (including a catch-all regex) sees the name.
+// Service labels and literal dotless rules need more than just letters and digits.
+func normalizeDomain(input string) string {
+	name := strings.TrimSuffix(input, ".")
+	if name == "" || len(name) > 253 || !utf8.ValidString(name) {
+		return ""
+	}
+	for label := range strings.SplitSeq(name, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return ""
+		}
+	}
+	for _, r := range name {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune(":/\\@[]?#", r) {
+			return ""
+		}
+	}
+	return strings.ToLower(name)
+}
+
+type normalizedDomainMatcher struct{ inner DomainMatcher }
+
+func (m normalizedDomainMatcher) Match(input string) []uint32 {
+	name := normalizeDomain(input)
+	if name == "" {
+		return nil
+	}
+	return m.inner.Match(name)
+}
+
+func (m normalizedDomainMatcher) MatchAny(input string) bool {
+	name := normalizeDomain(input)
+	return name != "" && m.inner.MatchAny(name)
+}
+
+// Check the oneof wrappers before either cache key construction or asset I/O.
+func validateDomainRules(rules []*DomainRule) error {
+	if len(rules) == 0 {
+		return errors.New("empty domain rule list")
+	}
+	for i, r := range rules {
+		switch v := r.GetValue().(type) {
+		case *DomainRule_Custom:
+			if v == nil || strings.TrimSpace(v.Custom.GetValue()) == "" {
+				return errors.New("empty domain pattern at index ", i)
+			}
+		case *DomainRule_Geosite:
+			if v == nil || strings.TrimSpace(v.Geosite.GetFile()) == "" || strings.TrimSpace(v.Geosite.GetCode()) == "" {
+				return errors.New("invalid geosite rule at index ", i)
+			}
+		default:
+			return errors.New("missing domain rule at index ", i)
+		}
+	}
+	return nil
 }
 
 type MphDomainMatcherFactory struct {
@@ -63,16 +122,19 @@ func buildDomainRulesKey(rules []*DomainRule) string {
 
 // BuildMatcher implements DomainMatcherFactory.
 func (f *MphDomainMatcherFactory) BuildMatcher(rules []*DomainRule) (DomainMatcher, error) {
-	if len(rules) == 0 {
-		return nil, errors.New("empty domain rule list")
+	if err := validateDomainRules(rules); err != nil {
+		return nil, err
 	}
 	key := buildDomainRulesKey(rules)
 	if key != "" {
 		f.Lock()
 		defer f.Unlock()
+		if f.shared == nil {
+			f.shared = utils.NewWeakCacheMap[string, strmatcher.MphValueMatcher]()
+		}
 		if g, ok := f.shared.Load(key); ok {
 			errors.LogDebug(context.Background(), "geodata mph domain matcher cache HIT for ", len(rules), " rules")
-			return g, nil
+			return normalizedDomainMatcher{g}, nil
 		}
 		errors.LogDebug(context.Background(), "geodata mph domain matcher cache MISS for ", len(rules), " rules")
 	}
@@ -100,7 +162,7 @@ func (f *MphDomainMatcherFactory) BuildMatcher(rules []*DomainRule) (DomainMatch
 	if key != "" {
 		f.shared.Store(key, g)
 	}
-	return g, nil
+	return normalizedDomainMatcher{g}, nil
 }
 
 type CompactMphDomainMatcherFactory struct {
@@ -114,6 +176,9 @@ func (f *CompactMphDomainMatcherFactory) getOrCreateFrom(rule *GeoSiteRule) (*st
 	f.Lock()
 	defer f.Unlock()
 
+	if f.shared == nil {
+		f.shared = utils.NewWeakCacheMap[string, strmatcher.MphValueMatcher]()
+	}
 	if s, ok := f.shared.Load(key); ok {
 		errors.LogDebug(context.Background(), "geodata geosite matcher cache HIT ", key)
 		return s, nil
@@ -133,8 +198,8 @@ func (f *CompactMphDomainMatcherFactory) getOrCreateFrom(rule *GeoSiteRule) (*st
 
 // BuildMatcher implements DomainMatcherFactory.
 func (f *CompactMphDomainMatcherFactory) BuildMatcher(rules []*DomainRule) (DomainMatcher, error) {
-	if len(rules) == 0 {
-		return nil, errors.New("empty domain rule list")
+	if err := validateDomainRules(rules); err != nil {
+		return nil, err
 	}
 	compact := new(CompactMphDomainMatcher)
 	for i, r := range rules {
@@ -158,7 +223,7 @@ func (f *CompactMphDomainMatcherFactory) BuildMatcher(rules []*DomainRule) (Doma
 			panic("unknown domain rule type")
 		}
 	}
-	return compact, nil
+	return normalizedDomainMatcher{compact}, nil
 }
 
 type CompactMphDomainMatcher struct {
@@ -198,18 +263,28 @@ func loadSiteMatchers(rule *GeoSiteRule, add func(strmatcher.Matcher)) error {
 }
 
 func parseDomain(d *Domain) (strmatcher.Matcher, error) {
-	if d == nil {
-		return nil, errors.New("domain must not be nil")
+	if strings.TrimSpace(d.GetValue()) == "" {
+		return nil, errors.New("empty domain pattern")
 	}
 	switch d.Type {
 	case Domain_Substr:
 		return strmatcher.Substr.New(strings.ToLower(d.Value))
 	case Domain_Regex:
 		return strmatcher.Regex.New(d.Value)
-	case Domain_Domain:
-		return strmatcher.Domain.New(strings.ToLower(d.Value))
-	case Domain_Full:
-		return strmatcher.Full.New(strings.ToLower(d.Value))
+	case Domain_Domain, Domain_Full:
+		// A leading dot has special meaning in existing suffix patterns.
+		value, leadingDot := strings.CutPrefix(d.Value, ".")
+		name := normalizeDomain(value)
+		if name == "" {
+			return nil, errors.New("invalid domain pattern")
+		}
+		if leadingDot {
+			name = "." + name
+		}
+		if d.Type == Domain_Domain {
+			return strmatcher.Domain.New(name)
+		}
+		return strmatcher.Full.New(name)
 	default:
 		return nil, errors.New("unknown domain type: ", d.Type)
 	}
@@ -218,8 +293,8 @@ func parseDomain(d *Domain) (strmatcher.Matcher, error) {
 func newDomainMatcherFactory() DomainMatcherFactory {
 	switch runtime.GOOS {
 	case "ios", "android":
-		return &CompactMphDomainMatcherFactory{shared: utils.NewWeakCacheMap[string, strmatcher.MphValueMatcher]()}
+		return &CompactMphDomainMatcherFactory{}
 	default:
-		return &MphDomainMatcherFactory{shared: utils.NewWeakCacheMap[string, strmatcher.MphValueMatcher]()}
+		return &MphDomainMatcherFactory{}
 	}
 }
