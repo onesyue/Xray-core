@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	appstats "github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/core"
 	feature_stats "github.com/xtls/xray-core/features/stats"
@@ -27,16 +28,32 @@ func NewStatsServer(manager feature_stats.Manager) StatsServiceServer {
 	}
 }
 
-func (s *statsServer) GetStats(ctx context.Context, request *GetStatsRequest) (*GetStatsResponse, error) {
-	c := s.stats.GetCounter(request.Name)
-	if c == nil {
-		return nil, status.Error(codes.NotFound, request.Name+" not found.")
+// A reset must return the value from the swap itself, even when several
+// requests drain the same counter concurrently.
+func snapshotValue(c feature_stats.Counter, reset bool) int64 {
+	if reset {
+		return c.Set(0)
 	}
-	var value int64
-	if request.Reset_ {
-		value = c.Set(0)
-	} else {
-		value = c.Value()
+	return c.Value()
+}
+
+func (s *statsServer) snapshotCounter(name string, reset bool) (int64, bool) {
+	// A wrapper embedding Manager may override GetCounter. Only the
+	// concrete manager can safely skip that lookup and pin the registration.
+	if m, ok := s.stats.(*appstats.Manager); ok {
+		return m.SnapshotCounter(name, reset)
+	}
+	c := s.stats.GetCounter(name)
+	if c == nil {
+		return 0, false
+	}
+	return snapshotValue(c, reset), true
+}
+
+func (s *statsServer) GetStats(ctx context.Context, request *GetStatsRequest) (*GetStatsResponse, error) {
+	value, ok := s.snapshotCounter(request.Name, request.Reset_)
+	if !ok {
+		return nil, status.Error(codes.NotFound, request.Name+" not found.")
 	}
 	return &GetStatsResponse{
 		Stat: &Stat{
@@ -86,6 +103,7 @@ func (s *statsServer) GetAllOnlineUsers(ctx context.Context, request *GetAllOnli
 }
 
 func (s *statsServer) GetUsersStats(ctx context.Context, request *GetUsersStatsRequest) (*GetUsersStatsResponse, error) {
+	const prefixUser = "user>>>"
 	userMap := make(map[string]*UserStat)
 
 	s.stats.VisitOnlineMaps(func(name string, om feature_stats.OnlineMap) bool {
@@ -93,8 +111,14 @@ func (s *statsServer) GetUsersStats(ctx context.Context, request *GetUsersStatsR
 			return true
 		}
 
-		_, rest, _ := strings.Cut(name, ">>>")
-		email, _, _ := strings.Cut(rest, ">>>")
+		rest, ok := strings.CutPrefix(name, prefixUser)
+		if !ok {
+			return true
+		}
+		email, ok := strings.CutSuffix(rest, ">>>online")
+		if !ok || email == "" {
+			return true
+		}
 
 		user := &UserStat{Email: email}
 		om.ForEach(func(ip string, lastSeen int64) bool {
@@ -114,36 +138,23 @@ func (s *statsServer) GetUsersStats(ctx context.Context, request *GetUsersStatsR
 		for _, u := range userMap {
 			u.Traffic = &TrafficUserStat{}
 		}
-		const (
-			prefixUser     = "user>>>"
-			suffixUplink   = ">>>traffic>>>uplink"
-			suffixDownlink = ">>>traffic>>>downlink"
-		)
 		s.stats.VisitCounters(func(name string, c feature_stats.Counter) bool {
-			var email string
-			var isUplink bool
-
-			if strings.HasSuffix(name, suffixUplink) {
-				email = name[len(prefixUser) : len(name)-len(suffixUplink)]
-				isUplink = true
-			} else if strings.HasSuffix(name, suffixDownlink) {
-				email = name[len(prefixUser) : len(name)-len(suffixDownlink)]
-			} else {
+			rest, ok := strings.CutPrefix(name, prefixUser)
+			if !ok {
 				return true
 			}
-
+			email, isUplink := strings.CutSuffix(rest, ">>>traffic>>>uplink")
+			if !isUplink {
+				email, ok = strings.CutSuffix(rest, ">>>traffic>>>downlink")
+				if !ok {
+					return true
+				}
+			}
 			u, ok := userMap[email]
 			if !ok {
 				return true
 			}
-
-			var value int64
-			if request.Reset_ {
-				value = c.Set(0)
-			} else {
-				value = c.Value()
-			}
-
+			value := snapshotValue(c, request.Reset_)
 			if isUplink {
 				u.Traffic.Uplink = value
 			} else {
@@ -166,15 +177,9 @@ func (s *statsServer) QueryStats(ctx context.Context, request *QueryStatsRequest
 
 	s.stats.VisitCounters(func(name string, c feature_stats.Counter) bool {
 		if strings.Contains(name, request.Pattern) {
-			var value int64
-			if request.Reset_ {
-				value = c.Set(0)
-			} else {
-				value = c.Value()
-			}
 			response.Stat = append(response.Stat, &Stat{
 				Name:  name,
-				Value: value,
+				Value: snapshotValue(c, request.Reset_),
 			})
 		}
 		return true

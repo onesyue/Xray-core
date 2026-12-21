@@ -153,6 +153,122 @@ func TestConcurrentRegistration(t *testing.T) {
 	common.Must(m.Close())
 }
 
+func TestConcurrentRegisterAndReplace(t *testing.T) {
+	m, err := NewManager(t.Context(), &Config{})
+	common.Must(err)
+	defer func() { common.Must(m.Close()) }()
+	common.Must(m.Start())
+	const name = "shared"
+	const workers = 8
+	var counters [workers]stats.Counter
+	var channels [workers]stats.Channel
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() {
+			<-start
+			c, err := m.RegisterCounter(name)
+			if (c == nil) != (err != nil) {
+				t.Error("inconsistent counter registration result")
+			}
+			counters[i] = c
+			ch, err := m.RegisterChannel(name)
+			if (ch == nil) != (err != nil) {
+				t.Error("inconsistent channel registration result")
+			}
+			channels[i] = ch
+		})
+	}
+	close(start)
+	wg.Wait()
+	counter, err := m.GetOrRegisterCounter(name)
+	common.Must(err)
+	channel, err := m.GetOrRegisterChannel(name)
+	common.Must(err)
+	var nc, nch int
+	for i := range workers {
+		if c := counters[i]; c != nil {
+			nc++
+			if c != counter {
+				t.Error("registered counter was replaced")
+			}
+		}
+		if ch := channels[i]; ch != nil {
+			nch++
+			if ch != channel {
+				t.Error("registered channel was replaced")
+			}
+		}
+	}
+	if nc != 1 || nch != 1 || !channel.(*Channel).Running() {
+		t.Fatalf("got %d counters, %d channels, running=%t", nc, nch, channel.(*Channel).Running())
+	}
+	sub, err := channel.Subscribe()
+	common.Must(err)
+	for range workers {
+		wg.Go(func() {
+			common.Must(m.UnregisterCounter(name))
+			common.Must(m.UnregisterChannel(name))
+		})
+	}
+	wg.Wait()
+	select {
+	case _, ok := <-sub:
+		if ok {
+			t.Fatal("old subscription received an unexpected value")
+		}
+	default:
+		t.Fatal("old subscription remained open")
+	}
+	next, err := m.RegisterCounter(name)
+	common.Must(err)
+	replacement, err := m.RegisterChannel(name)
+	common.Must(err)
+	counter.Add(1)
+	if counter == next || next.Value() != 0 || channel == replacement || !replacement.(*Channel).Running() {
+		t.Fatal("replacement reused the previous registration")
+	}
+	listener, err := replacement.Subscribe()
+	common.Must(err)
+	channel.Publish(t.Context(), "stale")
+	replacement.Publish(t.Context(), "current")
+	select {
+	case got := <-listener:
+		if got != "current" {
+			t.Fatalf("replacement delivered %v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("replacement failed to deliver")
+	}
+}
+
+func TestRemovedChannelCannotRestart(t *testing.T) {
+	for _, remove := range []string{"unregister", "close"} {
+		t.Run(remove, func(t *testing.T) {
+			m, err := NewManager(t.Context(), &Config{})
+			common.Must(err)
+			defer func() { common.Must(m.Close()) }()
+			c, err := m.RegisterChannel("events")
+			common.Must(err)
+			defer func() { common.Must(c.Close()) }()
+			var wg sync.WaitGroup
+			wg.Go(func() { common.Must(m.Start()) })
+			wg.Go(func() {
+				if remove == "close" {
+					common.Must(m.Close())
+				} else {
+					common.Must(m.UnregisterChannel("events"))
+				}
+			})
+			wg.Wait()
+			// A subscriber can retain a lookup across removal and start it late.
+			if _, err := stats.SubscribeRunnableChannel(c); err == nil || c.(*Channel).Running() {
+				t.Fatal("stale lookup restarted a removed channel")
+			}
+		})
+	}
+}
+
 func TestStatsChannelRunnable(t *testing.T) {
 	raw, err := common.CreateObject(context.Background(), &Config{})
 	common.Must(err)

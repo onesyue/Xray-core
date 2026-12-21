@@ -13,6 +13,7 @@ type Channel struct {
 	access  sync.RWMutex
 	run     *channelRun
 	running bool
+	retired bool // permanently removed from a manager
 
 	blocking    bool
 	bufferSize  int
@@ -141,6 +142,9 @@ func (c *Channel) Start() error {
 	}
 	c.access.Lock()
 	defer c.access.Unlock()
+	if c.retired {
+		return errors.New("channel no longer registered")
+	}
 	if c.running {
 		return nil
 	}
@@ -172,10 +176,19 @@ func (c *Channel) Start() error {
 
 // Close interrupts pending sends, then closes only this run's subscribers.
 func (c *Channel) Close() error {
+	return c.close(false)
+}
+
+func (c *Channel) close(retire bool) error {
 	if c == nil {
 		return nil
 	}
 	c.access.Lock()
+	// A caller may still hold the result of a lookup after unregistration.
+	// Prevent a late Start even when Close already detached the last run.
+	if retire {
+		c.retired = true
+	}
 	r := c.run
 	if r == nil {
 		c.access.Unlock()
