@@ -339,3 +339,48 @@ func TestStatsChannelRunnable(t *testing.T) {
 		t.Fatalf("unexpected running channel: test.channel.%d", 3)
 	}
 }
+
+func TestUnavailableManager(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		m    *Manager
+	}{{"nil", nil}, {"uninitialized", new(Manager)}} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := tc.m
+			if m.Start() == nil {
+				t.Fatal("unavailable manager started")
+			}
+			if c, err := m.RegisterCounter("c"); err == nil || c != nil {
+				t.Fatal("registered counter")
+			}
+			if c, err := m.GetOrRegisterCounter("c"); err == nil || c != nil {
+				t.Fatal("got or registered counter")
+			}
+			if om, err := m.RegisterOnlineMap("o"); err == nil || om != nil {
+				t.Fatal("registered online map")
+			}
+			if om, err := m.GetOrRegisterOnlineMap("o"); err == nil || om != nil {
+				t.Fatal("got or registered online map")
+			}
+			if c, err := m.RegisterChannel("ch"); err == nil || c != nil {
+				t.Fatal("registered channel")
+			}
+			if c, err := m.GetOrRegisterChannel("ch"); err == nil || c != nil {
+				t.Fatal("got or registered channel")
+			}
+			if m.GetCounter("c") != nil || m.GetOnlineMap("o") != nil || m.GetChannel("ch") != nil || len(m.GetAllOnlineUsers()) != 0 {
+				t.Fatal("unavailable manager returned registry entries")
+			}
+			m.VisitCounters(nil)
+			m.VisitOnlineMaps(nil)
+			m.SetDiagnosticsEnabled(true)
+			if m.DiagnosticSnapshot() != (StatsSnapshot{}) {
+				t.Fatal("unexpected diagnostics")
+			}
+			common.Must(m.UnregisterCounter("c"))
+			common.Must(m.UnregisterOnlineMap("o"))
+			common.Must(m.UnregisterChannel("ch"))
+			common.Must(m.Close())
+		})
+	}
+}

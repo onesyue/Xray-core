@@ -500,3 +500,67 @@ func TestChannelConcurrentLifecycle(t *testing.T) {
 		t.Fatal("channel not stopped after concurrent closes")
 	}
 }
+
+func TestChannelConcurrentClose(t *testing.T) {
+	c := NewChannel(nil)
+	common.Must(c.Start())
+	sub, err := c.Subscribe()
+	common.Must(err)
+
+	// Every caller must observe completed shutdown, including a second Close
+	// while the first one is waiting for the dispatcher to exit.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			<-start
+			common.Must(c.Close())
+			select {
+			case _, ok := <-sub:
+				if ok {
+					t.Error("unexpected delivery")
+				}
+			default:
+				t.Error("Close returned before the subscriber closed")
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+}
+
+func TestChannelConcurrentSubscriptionLimit(t *testing.T) {
+	c := NewChannel(&ChannelConfig{SubscriberLimit: 2, BufferSize: 1, Blocking: true})
+	common.Must(c.Start())
+	defer c.Close()
+	permanent, err := c.Subscribe()
+	common.Must(err)
+	for round := range 20 {
+		accepted := make(chan chan interface{}, 8)
+		var wg sync.WaitGroup
+		for range cap(accepted) {
+			wg.Go(func() {
+				sub, err := c.Subscribe()
+				if err != nil {
+					if sub != nil {
+						t.Error("rejected subscription returned a channel")
+					}
+					return
+				}
+				accepted <- sub
+			})
+		}
+		wg.Wait()
+		if len(accepted) != 1 {
+			t.Fatalf("accepted %d subscribers for one slot", len(accepted))
+		}
+		c.Publish(t.Context(), round)
+		common.Must(c.Unsubscribe(<-accepted))
+		if got := c.Subscribers(); len(got) != 1 || got[0] != permanent {
+			t.Fatalf("unexpected subscribers after round %d: %v", round, got)
+		}
+		if got := <-permanent; got != round {
+			t.Fatalf("received %v, want round %d", got, round)
+		}
+	}
+}

@@ -38,6 +38,9 @@ type channelDiagnostics struct {
 // SetDiagnosticsEnabled enables per-manager diagnostics. Disabling discards
 // the accumulated drops, including those from previously removed channels.
 func (m *Manager) SetDiagnosticsEnabled(enabled bool) {
+	if m == nil || m.diagnostics == nil {
+		return
+	}
 	if enabled {
 		m.diagnostics.dropped.CompareAndSwap(nil, new(atomic.Uint64))
 	} else {
@@ -48,6 +51,9 @@ func (m *Manager) SetDiagnosticsEnabled(enabled bool) {
 // DiagnosticSnapshot returns zero values while disabled. Entry counts are
 // sampled independently per online map, without inspecting any keys.
 func (m *Manager) DiagnosticSnapshot() (s StatsSnapshot) {
+	if m == nil || m.diagnostics == nil {
+		return
+	}
 	drops := m.diagnostics.dropped.Load()
 	if drops == nil {
 		return s
@@ -76,6 +82,15 @@ func NewManager(ctx context.Context, config *Config) (*Manager, error) {
 	return m, nil
 }
 
+// NewManager initializes the registries once. Close removes entries but
+// leaves the registries available for subsequent registration and restart.
+func (m *Manager) checkInitialized() error {
+	if m == nil || m.counters == nil || m.onlineMaps == nil || m.channels == nil {
+		return errors.New("uninitialized stats manager")
+	}
+	return nil
+}
+
 // Type implements common.HasType.
 func (*Manager) Type() interface{} {
 	return stats.ManagerType()
@@ -83,6 +98,9 @@ func (*Manager) Type() interface{} {
 
 // RegisterCounter implements stats.Manager.
 func (m *Manager) RegisterCounter(name string) (stats.Counter, error) {
+	if err := m.checkInitialized(); err != nil {
+		return nil, err
+	}
 	m.access.Lock()
 	defer m.access.Unlock()
 
@@ -97,6 +115,9 @@ func (m *Manager) RegisterCounter(name string) (stats.Counter, error) {
 
 // GetOrRegisterCounter implements stats.Manager.
 func (m *Manager) GetOrRegisterCounter(name string) (stats.Counter, error) {
+	if err := m.checkInitialized(); err != nil {
+		return nil, err
+	}
 	m.access.Lock()
 	defer m.access.Unlock()
 
@@ -111,6 +132,9 @@ func (m *Manager) GetOrRegisterCounter(name string) (stats.Counter, error) {
 
 // UnregisterCounter implements stats.Manager.
 func (m *Manager) UnregisterCounter(name string) error {
+	if m == nil {
+		return nil
+	}
 	m.access.Lock()
 	defer m.access.Unlock()
 
@@ -123,6 +147,9 @@ func (m *Manager) UnregisterCounter(name string) error {
 
 // GetCounter implements stats.Manager.
 func (m *Manager) GetCounter(name string) stats.Counter {
+	if m == nil {
+		return nil
+	}
 	m.access.RLock()
 	defer m.access.RUnlock()
 
@@ -135,6 +162,9 @@ func (m *Manager) GetCounter(name string) stats.Counter {
 // SnapshotCounter pins the registration through the read or atomic reset.
 // A missing name is never registered as a side effect.
 func (m *Manager) SnapshotCounter(name string, reset bool) (int64, bool) {
+	if m == nil {
+		return 0, false
+	}
 	m.access.RLock()
 	defer m.access.RUnlock()
 
@@ -150,6 +180,9 @@ func (m *Manager) SnapshotCounter(name string, reset bool) (int64, bool) {
 
 // VisitCounters calls visitor function on all managed counters.
 func (m *Manager) VisitCounters(visitor func(string, stats.Counter) bool) {
+	if m == nil || visitor == nil {
+		return
+	}
 	m.access.RLock()
 	defer m.access.RUnlock()
 
@@ -162,6 +195,9 @@ func (m *Manager) VisitCounters(visitor func(string, stats.Counter) bool) {
 
 // RegisterOnlineMap implements stats.Manager.
 func (m *Manager) RegisterOnlineMap(name string) (stats.OnlineMap, error) {
+	if err := m.checkInitialized(); err != nil {
+		return nil, err
+	}
 	m.access.Lock()
 	defer m.access.Unlock()
 
@@ -176,6 +212,9 @@ func (m *Manager) RegisterOnlineMap(name string) (stats.OnlineMap, error) {
 
 // GetOrRegisterOnlineMap implements stats.Manager.
 func (m *Manager) GetOrRegisterOnlineMap(name string) (stats.OnlineMap, error) {
+	if err := m.checkInitialized(); err != nil {
+		return nil, err
+	}
 	m.access.Lock()
 	defer m.access.Unlock()
 
@@ -190,6 +229,9 @@ func (m *Manager) GetOrRegisterOnlineMap(name string) (stats.OnlineMap, error) {
 
 // UnregisterOnlineMap implements stats.Manager.
 func (m *Manager) UnregisterOnlineMap(name string) error {
+	if m == nil {
+		return nil
+	}
 	m.access.Lock()
 	defer m.access.Unlock()
 
@@ -202,6 +244,9 @@ func (m *Manager) UnregisterOnlineMap(name string) error {
 
 // GetOnlineMap implements stats.Manager.
 func (m *Manager) GetOnlineMap(name string) stats.OnlineMap {
+	if m == nil {
+		return nil
+	}
 	m.access.RLock()
 	defer m.access.RUnlock()
 
@@ -214,6 +259,9 @@ func (m *Manager) GetOnlineMap(name string) stats.OnlineMap {
 // VisitOnlineMaps calls visitor function on all managed online maps.
 // The visitor runs under a read lock; it must not call RegisterOnlineMap or UnregisterOnlineMap (would deadlock).
 func (m *Manager) VisitOnlineMaps(visitor func(string, stats.OnlineMap) bool) {
+	if m == nil || visitor == nil {
+		return
+	}
 	m.access.RLock()
 	defer m.access.RUnlock()
 	for name, om := range m.onlineMaps {
@@ -225,6 +273,9 @@ func (m *Manager) VisitOnlineMaps(visitor func(string, stats.OnlineMap) bool) {
 
 // RegisterChannel implements stats.Manager.
 func (m *Manager) RegisterChannel(name string) (stats.Channel, error) {
+	if err := m.checkInitialized(); err != nil {
+		return nil, err
+	}
 	m.access.Lock()
 	defer m.access.Unlock()
 
@@ -236,6 +287,9 @@ func (m *Manager) RegisterChannel(name string) (stats.Channel, error) {
 
 // GetOrRegisterChannel implements stats.Manager.
 func (m *Manager) GetOrRegisterChannel(name string) (stats.Channel, error) {
+	if err := m.checkInitialized(); err != nil {
+		return nil, err
+	}
 	m.access.Lock()
 	defer m.access.Unlock()
 
@@ -261,6 +315,9 @@ func (m *Manager) registerChannelLocked(name string) (stats.Channel, error) {
 
 // UnregisterChannel implements stats.Manager.
 func (m *Manager) UnregisterChannel(name string) error {
+	if m == nil {
+		return nil
+	}
 	m.access.Lock()
 	defer m.access.Unlock()
 
@@ -274,6 +331,9 @@ func (m *Manager) UnregisterChannel(name string) error {
 
 // GetChannel implements stats.Manager.
 func (m *Manager) GetChannel(name string) stats.Channel {
+	if m == nil {
+		return nil
+	}
 	m.access.RLock()
 	defer m.access.RUnlock()
 
@@ -285,6 +345,9 @@ func (m *Manager) GetChannel(name string) stats.Channel {
 
 // GetAllOnlineUsers implements stats.Manager.
 func (m *Manager) GetAllOnlineUsers() []string {
+	if m == nil {
+		return nil
+	}
 	m.access.RLock()
 	defer m.access.RUnlock()
 
@@ -300,6 +363,9 @@ func (m *Manager) GetAllOnlineUsers() []string {
 
 // Start implements common.Runnable.
 func (m *Manager) Start() error {
+	if err := m.checkInitialized(); err != nil {
+		return err
+	}
 	m.access.Lock()
 	defer m.access.Unlock()
 	m.running = true
@@ -317,6 +383,9 @@ func (m *Manager) Start() error {
 
 // Close implement common.Closable.
 func (m *Manager) Close() error {
+	if m == nil {
+		return nil
+	}
 	m.access.Lock()
 	defer m.access.Unlock()
 	m.running = false
