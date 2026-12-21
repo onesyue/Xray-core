@@ -176,17 +176,17 @@ func New(ctx context.Context, config *Config, dc dns.Client, validator vless.Val
 	return handler, nil
 }
 
-func isMuxAndNotXUDP(request *protocol.RequestHeader, first *buf.Buffer) bool {
+func isMuxAndNotXUDP(request *protocol.RequestHeader, reader *buf.BufferedReader) bool {
 	if request.Command != protocol.RequestCommandMux {
 		return false
 	}
-	if first.Len() < 7 {
+	var prefix [7]byte
+	if reader == nil || reader.Buffer.Copy(prefix[:]) < len(prefix) {
 		return true
 	}
-	firstBytes := first.Bytes()
-	return !(firstBytes[2] == 0 && // ID high
-		firstBytes[3] == 0 && // ID low
-		firstBytes[6] == 2) // Network type: UDP
+	return !(prefix[2] == 0 && // ID high
+		prefix[3] == 0 && // ID low
+		prefix[6] == 2) // Network type: UDP
 }
 
 func (h *Handler) GetReverse(a *vless.MemoryAccount) (*Reverse, error) {
@@ -287,21 +287,34 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		return errors.New("unable to set read deadline").Base(err)
 	}
 
-	first := buf.FromBytes(make([]byte, buf.Size))
-	first.Clear()
+	first := buf.New()
 	firstLen, errR := first.ReadFrom(connection)
 	if firstLen == 0 && errR != nil {
+		first.Release()
 		return errR
 	}
 	errors.LogInfo(ctx, "firstLen = ", firstLen)
 
+	var initialBuffer buf.MultiBuffer
+	if firstLen > 0 {
+		initialBuffer = buf.MultiBuffer{first}
+	} else {
+		first.Release()
+		first = nil
+	}
 	reader := &buf.BufferedReader{
 		Reader: buf.NewReader(connection),
-		Buffer: buf.MultiBuffer{first},
+		Buffer: initialBuffer,
 	}
 	if errR != nil {
 		reader.Reader = firstReadError{errR}
 	}
+	readerOwned := true
+	defer func() {
+		if readerOwned && reader.Buffer != nil {
+			reader.Buffer = buf.ReleaseMulti(reader.Buffer)
+		}
+	}()
 
 	napfb := h.fallbacks
 	prefix := first
@@ -309,7 +322,9 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		// Direct fallback. Keep all bytes in reader and skip the ID lookup.
 		prefix = nil
 	}
+	first = nil
 	userSentID, request, requestAddons, isfb, err := encoding.DecodeRequestHeader(napfb != nil, prefix, reader, h.validator)
+	prefix = nil
 	if err != nil {
 		if isfb {
 			if err := connection.SetReadDeadline(time.Time{}); err != nil {
@@ -380,8 +395,8 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 						}
 					}
 				*/
-				if firstLen >= 18 && first.Byte(4) != '*' { // not h2c
-					firstBytes := first.Bytes()
+				if len(reader.Buffer) > 0 && reader.Buffer[0].Len() >= 18 && reader.Buffer[0].Byte(4) != '*' { // not h2c
+					firstBytes := reader.Buffer[0].Bytes()
 					for i := 4; i <= 8; i++ { // 5 -> 9
 						if firstBytes[i] == '/' && firstBytes[i-1] == ' ' {
 							search := len(firstBytes)
@@ -433,6 +448,11 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 			serverWriter := buf.NewWriter(conn)
 
 			postRequest := func() error {
+				defer func() {
+					if reader.Buffer != nil {
+						reader.Buffer = buf.ReleaseMulti(reader.Buffer)
+					}
+				}()
 				defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
 				if fb.Xver != 0 {
 					ipType := 4
@@ -504,6 +524,10 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 				return nil
 			}
 
+			if err := ctx.Err(); err != nil {
+				return errors.New("fallback ends").Base(err)
+			}
+			readerOwned = false
 			if err := task.Run(ctx, task.OnSuccess(postRequest, task.Close(serverWriter)), task.OnSuccess(getResponse, task.Close(writer))); err != nil {
 				common.Interrupt(serverReader)
 				common.Interrupt(serverWriter)
@@ -594,7 +618,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		}
 	case "":
 		inbound.CanSpliceCopy = 3
-		if account.Flow == vless.XRV && (request.Command == protocol.RequestCommandTCP || isMuxAndNotXUDP(request, first)) {
+		if account.Flow == vless.XRV && (request.Command == protocol.RequestCommandTCP || isMuxAndNotXUDP(request, reader)) {
 			return errors.New("account " + account.ID.String() + " is rejected since the client flow is empty. Note that the pure TLS proxy has certain TLS in TLS characters.")
 		}
 	default:
@@ -629,11 +653,15 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	if request.Command == protocol.RequestCommandRvs {
 		r, err := h.GetReverse(account)
 		if err != nil {
+			_ = common.Close(clientWriter)
 			return err
 		}
-		return r.NewMux(ctx, dispatcher.WrapLink(ctx, h.policyManager, h.stats, &transport.Link{Reader: clientReader, Writer: clientWriter}), h.observer)
+		wrappedLink := dispatcher.WrapLink(ctx, h.policyManager, h.stats, &transport.Link{Reader: clientReader, Writer: clientWriter})
+		readerOwned = false
+		return r.NewMux(ctx, wrappedLink, h.observer)
 	}
 
+	readerOwned = false
 	if err := dispatch.DispatchLink(
 		ctx, request.Destination(), &transport.Link{
 			Reader: clientReader,

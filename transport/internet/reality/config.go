@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
@@ -13,10 +14,35 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 )
 
+// DialContextFunc dials a REALITY camouflage destination.
+type DialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+var (
+	customDialContext  atomic.Pointer[DialContextFunc]
+	defaultREALITYDial net.Dialer
+)
+
+// RegisterDialContext installs an optional process-wide dialer for REALITY
+// camouflage handshakes. Passing nil restores the default net.Dialer.DialContext.
+func RegisterDialContext(fn DialContextFunc) {
+	if fn == nil {
+		customDialContext.Store(nil)
+		return
+	}
+	hook := fn
+	customDialContext.Store(&hook)
+}
+
+func realityDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if fn := customDialContext.Load(); fn != nil && *fn != nil {
+		return (*fn)(ctx, network, addr)
+	}
+	return defaultREALITYDial.DialContext(ctx, network, addr)
+}
+
 func (c *Config) GetREALITYConfig() *reality.Config {
-	var dialer net.Dialer
 	config := &reality.Config{
-		DialContext: dialer.DialContext,
+		DialContext: realityDialContext,
 
 		Show: c.Show,
 		Type: c.Type,
