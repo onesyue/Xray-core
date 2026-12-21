@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/features/routing/dns"
+	"google.golang.org/protobuf/proto"
 )
 
 type Condition interface {
@@ -102,6 +104,16 @@ func (v *ConditionChan) Len() int {
 	return len(*v)
 }
 
+// The geodata registries retain the rules for reload. Keep them independent
+// of the caller's slice, nested messages and CIDR bytes after compilation.
+func cloneMatcherRules[T proto.Message](rules []T) []T {
+	owned := make([]T, len(rules))
+	for i, rule := range rules {
+		owned[i] = proto.CloneOf(rule)
+	}
+	return owned
+}
+
 type DomainMatcher struct{ geodata.DomainMatcher }
 
 func NewDomainMatcher(rules []*geodata.DomainRule) (*DomainMatcher, error) {
@@ -119,7 +131,7 @@ func NewDomainMatcher(rules []*geodata.DomainRule) (*DomainMatcher, error) {
 			return nil, errors.New("missing domain rule at index ", i)
 		}
 	}
-	m, err := geodata.DomainReg.BuildDomainMatcher(rules)
+	m, err := geodata.DomainReg.BuildDomainMatcher(cloneMatcherRules(rules))
 	if err != nil {
 		return nil, err
 	}
@@ -153,6 +165,9 @@ type IPMatcher struct {
 }
 
 func NewIPMatcher(rules []*geodata.IPRule, asType MatcherAsType) (*IPMatcher, error) {
+	if asType > MatcherAsType_Target {
+		return nil, errors.New("invalid IP matcher type")
+	}
 	for i, rule := range rules {
 		switch v := rule.GetValue().(type) {
 		case *geodata.IPRule_Custom:
@@ -171,7 +186,7 @@ func NewIPMatcher(rules []*geodata.IPRule, asType MatcherAsType) (*IPMatcher, er
 			return nil, errors.New("missing IP rule at index ", i)
 		}
 	}
-	m, err := geodata.IPReg.BuildIPMatcher(rules)
+	m, err := geodata.IPReg.BuildIPMatcher(cloneMatcherRules(rules))
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +208,7 @@ func (m *IPMatcher) Apply(ctx routing.Context) bool {
 	case MatcherAsType_Target:
 		ips = ctx.GetTargetIPs()
 	default:
-		panic("unk asType")
+		return false
 	}
 
 	return m.matcher.AnyMatch(ips)
@@ -204,10 +219,16 @@ type PortMatcher struct {
 	asType MatcherAsType
 }
 
-// NewPortMatcher create a new port matcher that can match source or local or destination port
+// NewPortMatcher returns nil for empty or malformed lists and unknown selectors.
+// A nil matcher never matches.
 func NewPortMatcher(list *net.PortList, asType MatcherAsType) *PortMatcher {
-	if list == nil {
-		return &PortMatcher{asType: asType}
+	if len(list.GetRange()) == 0 || asType > MatcherAsType_VlessRoute {
+		return nil
+	}
+	for _, interval := range list.Range {
+		if interval == nil || interval.From > interval.To || interval.To > math.MaxUint16 {
+			return nil
+		}
 	}
 	return &PortMatcher{
 		port:   net.PortListFromProto(list),
@@ -230,7 +251,7 @@ func (v *PortMatcher) Apply(ctx routing.Context) bool {
 	case MatcherAsType_VlessRoute:
 		return v.port.Contains(ctx.GetVlessRoute())
 	default:
-		panic("unk asType")
+		return false
 	}
 }
 

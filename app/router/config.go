@@ -2,7 +2,6 @@ package router
 
 import (
 	"context"
-	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -72,12 +71,11 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
 		if ports.list == nil {
 			continue
 		}
-		for _, interval := range ports.list.Range {
-			if interval == nil || interval.From > interval.To || interval.To > math.MaxUint16 {
-				return nil, errors.New("invalid routing port range")
-			}
+		matcher := NewPortMatcher(ports.list, ports.asType)
+		if matcher == nil {
+			return nil, errors.New("invalid routing port range")
 		}
-		conds.Add(NewPortMatcher(ports.list, ports.asType))
+		conds.Add(matcher)
 	}
 
 	if len(rr.UserEmail) > 0 {
