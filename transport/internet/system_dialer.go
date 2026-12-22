@@ -208,7 +208,7 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 	}
 	dialer := &net.Dialer{
 		Timeout:         time.Second * 16,
-		FallbackDelay:   150 * time.Millisecond,
+		FallbackDelay:   250 * time.Millisecond,
 		LocalAddr:       resolveSrcAddr(dest.Network, src),
 		KeepAlive:       keepAlive,
 		KeepAliveConfig: keepAliveConfig,

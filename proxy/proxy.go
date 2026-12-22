@@ -987,7 +987,7 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 	}
 }
 
-const rawCopyAccountingChunk = 4 << 20
+const rawCopyAccountingChunk = 1 << 20
 
 type readFromWriter interface {
 	ReadFrom(io.Reader) (int64, error)
@@ -1024,7 +1024,7 @@ func copyRawConnCounted(ctx context.Context, dst readFromWriter, src io.Reader, 
 			return err
 		}
 		// The pacer can be retuned without reconnecting. Refresh its bound
-		// before each copy: retaining the initial unlimited 4 MiB chunk would
+		// before each copy: retaining the initial unlimited 1 MiB chunk would
 		// keep overshooting a later low ceiling by that entire chunk.
 		chunk := int64(rawCopyAccountingChunk)
 		if pacer != nil {

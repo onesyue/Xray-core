@@ -3,7 +3,10 @@ package tcp
 import (
 	"context"
 	gotls "crypto/tls"
+	stderrors "errors"
+	stdnet "net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	goreality "github.com/xtls/reality"
@@ -21,6 +24,7 @@ type Listener struct {
 	fallbackContext context.Context
 	cancelFallback  context.CancelFunc
 	listener        net.Listener
+	closed          atomic.Bool
 	tlsConfig       *gotls.Config
 	realityConfig   *goreality.Config
 	authConfig      internet.ConnectionAuthenticator
@@ -85,12 +89,12 @@ func (v *Listener) keepAccepting() {
 	for {
 		conn, err := v.listener.Accept()
 		if err != nil {
-			errStr := err.Error()
-			if strings.Contains(errStr, "closed") {
+			// A mask may return a closed-pipe error for just one peer.
+			if v.closed.Load() || stderrors.Is(err, stdnet.ErrClosed) {
 				break
 			}
 			errors.LogWarningInner(context.Background(), err, "failed to accepted raw connections")
-			if strings.Contains(errStr, "too many") {
+			if strings.Contains(err.Error(), "too many") {
 				time.Sleep(time.Millisecond * 500)
 			}
 			continue
@@ -126,6 +130,7 @@ func (v *Listener) Addr() net.Addr {
 
 // Close implements internet.Listener.Close.
 func (v *Listener) Close() error {
+	v.closed.Store(true)
 	if v.cancelFallback != nil {
 		v.cancelFallback()
 	}

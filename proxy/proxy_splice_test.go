@@ -210,9 +210,9 @@ func (s *discardReadFromSink) ReadFrom(r io.Reader) (int64, error) {
 	}
 }
 
-func TestCopyRawConnCounted4MiBQuantumAndZeroChunkAlloc(t *testing.T) {
-	if rawCopyAccountingChunk != 4<<20 {
-		t.Fatalf("rawCopyAccountingChunk = %d, want %d (4 MiB)", rawCopyAccountingChunk, 4<<20)
+func TestCopyRawConnCounted1MiBQuantumAndZeroChunkAlloc(t *testing.T) {
+	if rawCopyAccountingChunk != 1<<20 {
+		t.Fatalf("rawCopyAccountingChunk = %d, want %d (1 MiB)", rawCopyAccountingChunk, 1<<20)
 	}
 
 	const payloadSize = 2*rawCopyAccountingChunk + (512 << 10)
@@ -224,9 +224,9 @@ func TestCopyRawConnCounted4MiBQuantumAndZeroChunkAlloc(t *testing.T) {
 	if err := copyRawConnCounted(context.Background(), sink, reader, nil, func(n int64) {
 		chunks = append(chunks, n)
 	}); err != nil {
-		t.Fatalf("copyRawConnCounted() 4 MiB transfer error = %v", err)
+		t.Fatalf("copyRawConnCounted() 1 MiB transfer error = %v", err)
 	}
-	wantChunks := []int64{4 << 20, 4 << 20, 512 << 10}
+	wantChunks := []int64{1 << 20, 1 << 20, 512 << 10}
 	if len(chunks) != len(wantChunks) {
 		t.Fatalf("chunks = %v, want %v", chunks, wantChunks)
 	}
