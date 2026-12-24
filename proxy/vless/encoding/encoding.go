@@ -3,6 +3,7 @@ package encoding
 import (
 	"context"
 	"io"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -25,6 +26,15 @@ var addrParser = protocol.NewAddressParser(
 	protocol.AddressFamilyByte(byte(protocol.AddressTypeIPv6), net.AddressFamilyIPv6),
 	protocol.PortThenAddress(),
 )
+
+// writeFrame must not report success for a partial header or packet.
+func writeFrame(w io.Writer, frame []byte) error {
+	n, err := w.Write(frame)
+	if err == nil && n != len(frame) {
+		return io.ErrShortWrite
+	}
+	return err
+}
 
 // EncodeRequestHeader writes encoded request header into the given writer.
 func EncodeRequestHeader(writer io.Writer, request *protocol.RequestHeader, requestAddons *Addons) error {
@@ -53,15 +63,53 @@ func EncodeRequestHeader(writer io.Writer, request *protocol.RequestHeader, requ
 		}
 	}
 
-	if _, err := writer.Write(buffer.Bytes()); err != nil {
+	if err := writeFrame(writer, buffer.Bytes()); err != nil {
 		return errors.New("failed to write request header").Base(err)
 	}
 
 	return nil
 }
 
+// HandshakeStats counts VLESS request header failures since process start.
+// AuthRejections and Fallbacks are overlapping subsets of Failures. Fallbacks
+// count handoffs to fallback selection, not successful connections.
+type HandshakeStats struct {
+	Failures       uint64
+	AuthRejections uint64
+	Fallbacks      uint64
+}
+
+var headerStats struct {
+	failures, authRejections, fallbacks atomic.Uint64
+}
+
+// ReadHandshakeStats returns a copy. Each field is loaded independently.
+func ReadHandshakeStats() HandshakeStats {
+	return HandshakeStats{
+		Failures:       headerStats.failures.Load(),
+		AuthRejections: headerStats.authRejections.Load(),
+		Fallbacks:      headerStats.fallbacks.Load(),
+	}
+}
+
 // DecodeRequestHeader decodes and returns (if successful) a RequestHeader from an input stream.
 func DecodeRequestHeader(isfb bool, first *buf.Buffer, reader io.Reader, validator vless.Validator) ([]byte, *protocol.RequestHeader, *Addons, bool, error) {
+	id, request, addons, fallback, err := decodeRequestHeader(isfb, first, reader, validator)
+	if err != nil {
+		headerStats.failures.Add(1)
+		if fallback {
+			headerStats.fallbacks.Add(1)
+		}
+	}
+	return id, request, addons, fallback, err
+}
+
+func decodeRequestHeader(isfb bool, first *buf.Buffer, reader io.Reader, validator vless.Validator) ([]byte, *protocol.RequestHeader, *Addons, bool, error) {
+	// Peek only at the version and user ID. The addons length can come
+	// from the next read when the caller supplies a split header.
+	if isfb && first.Len() < 17 {
+		return nil, nil, nil, true, errors.New("first packet is too short; falling back")
+	}
 	buffer := buf.StackNew()
 	defer buffer.Release()
 
@@ -92,6 +140,7 @@ func DecodeRequestHeader(isfb bool, first *buf.Buffer, reader io.Reader, validat
 		}
 
 		if request.User = validator.Get(id); request.User == nil {
+			headerStats.authRejections.Add(1)
 			u := uuid.UUID(id)
 			return nil, nil, nil, isfb, errors.New("invalid request user id: " + u.String())
 		}
@@ -144,7 +193,7 @@ func EncodeResponseHeader(writer io.Writer, request *protocol.RequestHeader, res
 		return errors.New("failed to encode response header addons").Base(err)
 	}
 
-	if _, err := writer.Write(buffer.Bytes()); err != nil {
+	if err := writeFrame(writer, buffer.Bytes()); err != nil {
 		return errors.New("failed to write response header").Base(err)
 	}
 
@@ -174,31 +223,30 @@ func DecodeResponseHeader(reader io.Reader, request *protocol.RequestHeader) (*A
 
 // XtlsRead can switch to splice copy
 func XtlsRead(reader buf.Reader, writer buf.Writer, timer *signal.ActivityTimer, conn net.Conn, trafficState *proxy.TrafficState, isUplink bool, ctx context.Context) error {
-	err := func() error {
-		for {
-			if isUplink && trafficState.Inbound.UplinkReaderDirectCopy || !isUplink && trafficState.Outbound.DownlinkReaderDirectCopy {
-				var writerConn net.Conn
-				var inTimer *signal.ActivityTimer
-				if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Conn != nil {
-					writerConn = inbound.Conn
-					inTimer = inbound.Timer
-				}
-				return proxy.CopyRawConnIfExist(ctx, conn, writerConn, writer, timer, inTimer)
+	for {
+		if isUplink && trafficState.Inbound.UplinkReaderDirectCopy || !isUplink && trafficState.Outbound.DownlinkReaderDirectCopy {
+			var writerConn net.Conn
+			var inTimer *signal.ActivityTimer
+			if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Conn != nil {
+				writerConn = inbound.Conn
+				inTimer = inbound.Timer
 			}
-			buffer, err := reader.ReadMultiBuffer()
-			if !buffer.IsEmpty() {
-				timer.Update()
-				if werr := writer.WriteMultiBuffer(buffer); werr != nil {
-					return werr
-				}
-			}
-			if err != nil {
-				return err
+			return proxy.CopyRawConnIfExist(ctx, conn, writerConn, writer, timer, inTimer)
+		}
+		buffer, err := reader.ReadMultiBuffer()
+		if buffer.IsEmpty() {
+			buf.ReleaseMulti(buffer)
+		} else {
+			timer.Update()
+			if werr := writer.WriteMultiBuffer(buffer); werr != nil {
+				return werr
 			}
 		}
-	}()
-	if err != nil && errors.Cause(err) != io.EOF {
-		return err
+		if err != nil {
+			if errors.Cause(err) == io.EOF {
+				return nil
+			}
+			return err
+		}
 	}
-	return nil
 }

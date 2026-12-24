@@ -2,10 +2,12 @@ package internet
 
 import (
 	"os"
+	"sync"
 )
 
-// FileLocker is UDS access lock
+// FileLocker serializes access to a Unix domain socket.
 type FileLocker struct {
 	path string
+	mu   sync.Mutex
 	file *os.File
 }

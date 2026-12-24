@@ -101,3 +101,37 @@ func TestMphIndexMatcher(t *testing.T) {
 		}
 	}
 }
+
+func TestMphIndexBuildStats(t *testing.T) {
+	g := NewMphIndexMatcher()
+	g.Add(DomainMatcher(".example.com"))
+	g.Add(DomainMatcher("example.com"))
+	g.Add(FullMatcher("EXAMPLE.COM"))
+	g.Add(SubstrMatcher(""))
+	g.Add(SubstrMatcher("A"))
+	g.Add(SubstrMatcher("a"))
+	stats, err := g.BuildWithStats()
+	common.Must(err)
+	if stats.FullPatterns != 1 || stats.DomainPatterns != 2 || stats.SubstrPatterns != 3 ||
+		stats.FallbackPatterns != 0 || stats.HashCollisions != 0 {
+		t.Errorf("synthetic parents and folded keys must not change counts: %+v", stats)
+	}
+	checkGroupMatch(t, g, "x.example.com", []uint32{1, 2, 5, 6, 4})
+	if stats, err := g.BuildWithStats(); err == nil || stats != (BuildStats{}) {
+		t.Errorf("rebuild returned %+v, %v", stats, err)
+	}
+	checkGroupMatch(t, g, "example.com", []uint32{3, 2, 5, 6, 4})
+}
+
+func TestMphIndexNilReservesIndex(t *testing.T) {
+	g := NewMphIndexMatcher()
+	g.Add(nil)
+	g.Add(FullMatcher("example.com"))
+	stats, err := g.BuildWithStats()
+	common.Must(err)
+	if stats != (BuildStats{FullPatterns: 1}) || g.Size() != 2 {
+		t.Fatalf("counts %+v, size %d", stats, g.Size())
+	}
+	checkGroupMatch(t, g, "example.com", []uint32{2})
+	checkGroupMatch(t, g, "miss", nil)
+}

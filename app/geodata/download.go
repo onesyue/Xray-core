@@ -138,6 +138,9 @@ func (d *downloader) download(assets []*Asset) ([]stage, error) {
 }
 
 func (d *downloader) downloadOne(asset *Asset) (stage, error) {
+	if asset == nil {
+		return stage{}, errors.New("地理数据资源为空")
+	}
 	target, err := filesystem.ResolveAsset(asset.File)
 	if err != nil {
 		return stage{}, err
@@ -192,6 +195,10 @@ func (d *downloader) fetch(rawURL string, writer io.Writer) error {
 	}
 	defer resp.Body.Close()
 
+	// We never request a range. A fragment cannot replace the complete asset.
+	if resp.StatusCode == http.StatusPartialContent {
+		return errors.New("地理数据响应不完整")
+	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return errors.New("unexpected status code: ", resp.StatusCode)
 	}
@@ -258,6 +265,14 @@ func swapAll(assets []stage) (*tx, error) {
 }
 
 func swapOne(asset stage) (swap, error) {
+	if info, err := os.Lstat(asset.target); err == nil {
+		if info.IsDir() {
+			return swap{}, errors.New("地理数据目标不能是目录")
+		}
+	} else if !go_errors.Is(err, os.ErrNotExist) {
+		return swap{}, err
+	}
+
 	backup, err := backupFile(asset.target)
 	if err != nil {
 		return swap{}, err

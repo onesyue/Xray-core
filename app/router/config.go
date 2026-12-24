@@ -3,9 +3,11 @@ package router
 import (
 	"context"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
 )
@@ -27,10 +29,13 @@ func (r *Rule) GetTag() (string, error) {
 
 // Apply checks rule matching of current routing context.
 func (r *Rule) Apply(ctx routing.Context) bool {
-	return r.Condition.Apply(ctx)
+	return r != nil && !isNilMatcher(r.Condition) && r.Condition.Apply(ctx)
 }
 
 func (rr *RoutingRule) BuildCondition() (Condition, error) {
+	if rr == nil {
+		return nil, errors.New("missing routing rule")
+	}
 	conds := NewConditionChan()
 
 	if len(rr.LocalOs) > 0 {
@@ -42,6 +47,11 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
 	}
 
 	if len(rr.Networks) > 0 {
+		for _, n := range rr.Networks {
+			if n != net.Network_TCP && n != net.Network_UDP && n != net.Network_UNIX {
+				return nil, errors.New("invalid routing network")
+			}
+		}
 		conds.Add(NewNetworkMatcher(rr.Networks))
 	}
 
@@ -49,20 +59,23 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
 		conds.Add(NewProtocolMatcher(rr.Protocol))
 	}
 
-	if rr.PortList != nil {
-		conds.Add(NewPortMatcher(rr.PortList, MatcherAsType_Target))
-	}
-
-	if rr.SourcePortList != nil {
-		conds.Add(NewPortMatcher(rr.SourcePortList, MatcherAsType_Source))
-	}
-
-	if rr.LocalPortList != nil {
-		conds.Add(NewPortMatcher(rr.LocalPortList, MatcherAsType_Local))
-	}
-
-	if rr.VlessRouteList != nil {
-		conds.Add(NewPortMatcher(rr.VlessRouteList, MatcherAsType_VlessRoute))
+	for _, ports := range []struct {
+		list   *net.PortList
+		asType MatcherAsType
+	}{
+		{rr.PortList, MatcherAsType_Target},
+		{rr.SourcePortList, MatcherAsType_Source},
+		{rr.LocalPortList, MatcherAsType_Local},
+		{rr.VlessRouteList, MatcherAsType_VlessRoute},
+	} {
+		if ports.list == nil {
+			continue
+		}
+		matcher := NewPortMatcher(ports.list, ports.asType)
+		if matcher == nil {
+			return nil, errors.New("invalid routing port range")
+		}
+		conds.Add(matcher)
 	}
 
 	if len(rr.UserEmail) > 0 {
@@ -72,7 +85,11 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
 	if len(rr.Attributes) > 0 {
 		configuredKeys := make(map[string]*regexp.Regexp)
 		for key, value := range rr.Attributes {
-			configuredKeys[strings.ToLower(key)] = regexp.MustCompile(value)
+			pattern, err := regexp.Compile(value)
+			if err != nil {
+				return nil, errors.New("invalid routing attribute regexp").Base(err)
+			}
+			configuredKeys[strings.ToLower(key)] = pattern
 		}
 		conds.Add(&AttributeMatcher{configuredKeys})
 	}
@@ -123,21 +140,23 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
 
 // Build builds the balancing rule
 func (br *BalancingRule) Build(ohm outbound.Manager, dispatcher routing.Dispatcher) (*Balancer, error) {
+	if br == nil || strings.TrimSpace(br.Tag) == "" {
+		return nil, errors.New("empty balancer tag")
+	}
+	// A single empty prefix selects all tagged outbounds.
+	if len(br.OutboundSelector) == 0 {
+		return nil, errors.New("no outbound selectors")
+	}
+	b := &Balancer{
+		selectors:   slices.Clone(br.OutboundSelector),
+		fallbackTag: br.FallbackTag,
+		ohm:         ohm,
+	}
 	switch strings.ToLower(br.Strategy) {
 	case "leastping":
-		return &Balancer{
-			selectors:   br.OutboundSelector,
-			strategy:    &LeastPingStrategy{},
-			fallbackTag: br.FallbackTag,
-			ohm:         ohm,
-		}, nil
+		b.strategy = &LeastPingStrategy{}
 	case "roundrobin":
-		return &Balancer{
-			selectors:   br.OutboundSelector,
-			strategy:    &RoundRobinStrategy{FallbackTag: br.FallbackTag},
-			fallbackTag: br.FallbackTag,
-			ohm:         ohm,
-		}, nil
+		b.strategy = &RoundRobinStrategy{FallbackTag: br.FallbackTag}
 	case "leastload":
 		i, err := br.StrategySettings.GetInstance()
 		if err != nil {
@@ -147,23 +166,11 @@ func (br *BalancingRule) Build(ohm outbound.Manager, dispatcher routing.Dispatch
 		if !ok {
 			return nil, errors.New("not a StrategyLeastLoadConfig")
 		}
-		leastLoadStrategy := NewLeastLoadStrategy(s)
-		return &Balancer{
-			selectors:   br.OutboundSelector,
-			ohm:         ohm,
-			fallbackTag: br.FallbackTag,
-			strategy:    leastLoadStrategy,
-		}, nil
-	case "random":
-		fallthrough
-	case "":
-		return &Balancer{
-			selectors:   br.OutboundSelector,
-			ohm:         ohm,
-			fallbackTag: br.FallbackTag,
-			strategy:    &RandomStrategy{FallbackTag: br.FallbackTag},
-		}, nil
+		b.strategy = NewLeastLoadStrategy(s)
+	case "random", "":
+		b.strategy = &RandomStrategy{FallbackTag: br.FallbackTag}
 	default:
 		return nil, errors.New("unrecognized balancer type")
 	}
+	return b, nil
 }

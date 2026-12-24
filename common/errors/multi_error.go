@@ -20,7 +20,7 @@ func (e multiError) Error() string {
 func Combine(maybeError ...error) error {
 	var errs multiError
 	for _, err := range maybeError {
-		if err != nil {
+		if !nilError(err) {
 			errs = append(errs, err)
 		}
 	}

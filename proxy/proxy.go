@@ -9,16 +9,20 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
+	stderrors "errors"
 	"io"
-	"math/big"
+	"os"
 	"runtime"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/pires/go-proxyproto"
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
@@ -102,6 +106,8 @@ type GetOutbound interface {
 // TrafficState is used to track uplink and downlink of one connection
 // It is used by XTLS to determine if switch to raw copy mode, It is used by Vision to calculate padding
 type TrafficState struct {
+	// Both directions inspect the same TLS handshake.
+	filterMu               sync.Mutex
 	UserUUID               []byte
 	NumberOfPacketToFilter int
 	EnableXtls             bool
@@ -185,6 +191,7 @@ type VisionReader struct {
 
 	// internal
 	directReadCounter stats.Counter
+	matchedUUID       int
 }
 
 func NewVisionReader(reader buf.Reader, trafficState *TrafficState, isUplink bool, ctx context.Context, conn net.Conn, input *bytes.Reader, rawInput **bytes.Buffer, ob *session.Outbound) *VisionReader {
@@ -202,23 +209,22 @@ func NewVisionReader(reader buf.Reader, trafficState *TrafficState, isUplink boo
 
 func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	buffer, err := w.Reader.ReadMultiBuffer()
-	if buffer.IsEmpty() {
-		return buffer, err
-	}
-
 	var withinPaddingBuffers *bool
+	var remainingCommand *int32
 	var remainingContent *int32
 	var remainingPadding *int32
 	var currentCommand *int
 	var switchToDirectCopy *bool
 	if w.isUplink {
 		withinPaddingBuffers = &w.trafficState.Inbound.WithinPaddingBuffers
+		remainingCommand = &w.trafficState.Inbound.RemainingCommand
 		remainingContent = &w.trafficState.Inbound.RemainingContent
 		remainingPadding = &w.trafficState.Inbound.RemainingPadding
 		currentCommand = &w.trafficState.Inbound.CurrentCommand
 		switchToDirectCopy = &w.trafficState.Inbound.UplinkReaderDirectCopy
 	} else {
 		withinPaddingBuffers = &w.trafficState.Outbound.WithinPaddingBuffers
+		remainingCommand = &w.trafficState.Outbound.RemainingCommand
 		remainingContent = &w.trafficState.Outbound.RemainingContent
 		remainingPadding = &w.trafficState.Outbound.RemainingPadding
 		currentCommand = &w.trafficState.Outbound.CurrentCommand
@@ -232,28 +238,66 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		return buffer, err
 	}
 
-	if *withinPaddingBuffers || w.trafficState.NumberOfPacketToFilter > 0 {
-		mb2 := make(buf.MultiBuffer, 0, len(buffer))
+	if *withinPaddingBuffers {
+		mb := make(buf.MultiBuffer, 0, len(buffer))
 		for _, b := range buffer {
-			newbuffer := XtlsUnpadding(b, w.trafficState, w.isUplink, w.ctx)
-			if newbuffer.Len() > 0 {
-				mb2 = append(mb2, newbuffer)
+			if b.IsEmpty() {
+				b.Release()
+				continue
+			}
+			if !*withinPaddingBuffers {
+				mb = append(mb, b)
+				continue
+			}
+
+			// Only retain a count while a possible UUID spans reads. A
+			// mismatching prefix belongs to the unframed stream.
+			id := w.trafficState.UserUUID
+			if *remainingCommand == -1 && len(id) == 16 && (w.matchedUUID > 0 || b.Len() < 16) {
+				n := min(16-w.matchedUUID, int(b.Len()))
+				if bytes.Equal(b.Bytes()[:n], id[w.matchedUUID:w.matchedUUID+n]) {
+					b.Advance(int32(n))
+					w.matchedUUID += n
+					if w.matchedUUID == 16 {
+						*remainingCommand = 5
+						w.matchedUUID = 0
+					}
+					if b.IsEmpty() {
+						b.Release()
+						continue
+					}
+				} else if w.matchedUUID > 0 {
+					mb = buf.MergeBytes(mb, id[:w.matchedUUID])
+					w.matchedUUID = 0
+				}
+			}
+			out := XtlsUnpadding(b, w.trafficState, w.isUplink, w.ctx)
+			if out.IsEmpty() {
+				out.Release()
+			} else {
+				mb = append(mb, out)
+			}
+			// A partial command may already contain the direct-copy byte.
+			// Only a completed terminal block resets RemainingCommand to -1.
+			if *remainingCommand == -1 && (*currentCommand == 1 || *currentCommand == 2) {
+				*withinPaddingBuffers = false
+				*switchToDirectCopy = *currentCommand == 2
 			}
 		}
-		buffer = mb2
-		if *remainingContent > 0 || *remainingPadding > 0 || *currentCommand == 0 {
-			*withinPaddingBuffers = true
-		} else if *currentCommand == 1 {
-			*withinPaddingBuffers = false
-		} else if *currentCommand == 2 {
-			*withinPaddingBuffers = false
-			*switchToDirectCopy = true
-		} else {
-			errors.LogDebug(w.ctx, "XtlsRead unknown command ", *currentCommand, buffer.Len())
+		if err != nil && w.matchedUUID > 0 {
+			mb = buf.MergeBytes(mb, w.trafficState.UserUUID[:w.matchedUUID])
+			w.matchedUUID = 0
+		}
+		buffer = mb
+		// Five command bytes outstanding after a complete Continue block
+		// is a clean boundary. After just the UUID no block has arrived.
+		if err != nil && errors.Cause(err) == io.EOF && (*remainingContent > 0 || *remainingPadding > 0 ||
+			(*remainingCommand > 0 && (*remainingCommand < 5 || *remainingContent < 0))) {
+			err = io.ErrUnexpectedEOF
 		}
 	}
-	if w.trafficState.NumberOfPacketToFilter > 0 {
-		XtlsFilterTls(buffer, w.trafficState, w.ctx)
+	if !buffer.IsEmpty() {
+		w.trafficState.filterTLS(buffer, w.ctx)
 	}
 
 	if *switchToDirectCopy {
@@ -301,6 +345,9 @@ type VisionWriter struct {
 	// internal
 	writeOnceUserUUID  []byte
 	directWriteCounter stats.Counter
+	// bytes of the current inner TLS record that earlier writes have not covered, -1 if unknown
+	recordRemaining int32
+	recordType      byte
 
 	testseed []uint32
 }
@@ -327,6 +374,7 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	var isPadding *bool
 	var switchToDirectCopy *bool
 	var spliceReadyInbound *session.Inbound
+	var rest buf.MultiBuffer
 	if w.isUplink {
 		isPadding = &w.trafficState.Outbound.IsPadding
 		switchToDirectCopy = &w.trafficState.Outbound.UplinkWriterDirectCopy
@@ -354,26 +402,37 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		w.directWriteCounter.Add(int64(mb.Len()))
 	}
 
-	if w.trafficState.NumberOfPacketToFilter > 0 {
-		XtlsFilterTls(mb, w.trafficState, w.ctx)
-	}
-
+	isTLS, enableXtls, endEarly := w.trafficState.filterTLS(mb, w.ctx)
 	if *isPadding {
 		if len(mb) == 1 && mb[0] == nil {
 			mb[0] = XtlsPadding(nil, CommandPaddingContinue, &w.writeOnceUserUUID, true, w.ctx, w.testseed) // we do a long padding to hide vless header
 		} else {
-			isComplete := IsCompleteRecord(mb)
+			// Records can span writes, so end the padding on the last record boundary
+			// in this write and send the rest after the switch (rest)
+			var end int32
+			end, w.recordRemaining, w.recordType = tlsRecordEnd(mb, max(w.recordRemaining, 0), w.recordType)
+			isComplete := isTLS && end > 0
+			if isComplete && end < mb.Len() {
+				var head buf.MultiBuffer
+				rest, head = buf.SplitSize(mb, end)
+				if n := head.Len(); n < end {
+					var tail buf.MultiBuffer
+					rest, tail = buf.SplitSize(rest, end-n)
+					head = append(head, tail...)
+				}
+				mb = head
+			}
 			mb = ReshapeMultiBuffer(w.ctx, mb)
-			longPadding := w.trafficState.IsTLS
+			longPadding := isTLS
 			for i, b := range mb {
-				if w.trafficState.IsTLS && b.Len() >= 6 && bytes.Equal(TlsApplicationDataStart, b.BytesTo(3)) && isComplete {
-					if w.trafficState.EnableXtls {
+				if isComplete {
+					if enableXtls {
 						*switchToDirectCopy = true
 					}
 					var command byte = CommandPaddingContinue
 					if i == len(mb)-1 {
 						command = CommandPaddingEnd
-						if w.trafficState.EnableXtls {
+						if enableXtls {
 							command = CommandPaddingDirect
 						}
 					}
@@ -381,7 +440,7 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 					*isPadding = false // padding going to end
 					longPadding = false
 					continue
-				} else if !w.trafficState.IsTLS12orAbove && w.trafficState.NumberOfPacketToFilter <= 1 { // For compatibility with earlier vision receiver, we finish padding 1 packet early
+				} else if endEarly { // For compatibility with earlier vision receiver, we finish padding 1 packet early
 					*isPadding = false
 					mb[i] = XtlsPadding(b, CommandPaddingEnd, &w.writeOnceUserUUID, longPadding, w.ctx, w.testseed)
 					break
@@ -389,7 +448,7 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				var command byte = CommandPaddingContinue
 				if i == len(mb)-1 && !*isPadding {
 					command = CommandPaddingEnd
-					if w.trafficState.EnableXtls {
+					if enableXtls {
 						command = CommandPaddingDirect
 					}
 				}
@@ -398,7 +457,11 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		}
 	}
 	if err := w.Writer.WriteMultiBuffer(mb); err != nil {
+		buf.ReleaseMulti(rest)
 		return err
+	}
+	if !rest.IsEmpty() {
+		return w.WriteMultiBuffer(rest) // after the switch, unpadded
 	}
 	if spliceReadyInbound != nil && spliceReadyInbound.CanSpliceCopy == 2 {
 		// Enable splice only after this write has completed to avoid racing
@@ -408,58 +471,120 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return nil
 }
 
-// IsCompleteRecord Is complete tls data record
-func IsCompleteRecord(buffer buf.MultiBuffer) bool {
-	b := make([]byte, buffer.Len())
-	if buffer.Copy(b) != int(buffer.Len()) {
-		panic("impossible bytes allocation")
+// tlsRecordEnd walks mb as TLS records. The first skip bytes finish a record of
+// type typ from an earlier write. It returns the end of the last complete
+// application data record (0 if there is none, or if mb holds a handshake
+// record), how many bytes of the last record are still to come (-1 if mb is not
+// TLS records or ends inside a record header) and the type of that record.
+func tlsRecordEnd(mb buf.MultiBuffer, skip int32, typ byte) (end int32, remaining int32, lastType byte) {
+	b := make([]byte, mb.Len())
+	mb.Copy(b)
+	i := int(skip)
+	handshake := skip > 0 && typ == 0x16
+	if skip > 0 && typ == 0x17 && i <= len(b) {
+		end = skip
 	}
-	var headerLen int = 5
-	var recordLen int
+	for i+5 <= len(b) {
+		typ = b[i]
+		if typ < 0x14 || typ > 0x17 || b[i+1] != 0x03 {
+			return 0, -1, 0
+		}
+		handshake = handshake || typ == 0x16
+		next := i + 5 + (int(b[i+3])<<8 | int(b[i+4]))
+		if typ == 0x17 && next <= len(b) {
+			end = int32(next)
+		}
+		i = next
+	}
+	if handshake {
+		end = 0
+	}
+	if i < len(b) {
+		return end, -1, 0
+	}
+	return end, int32(i - len(b)), typ
+}
 
-	totalLen := len(b)
-	i := 0
-	for i < totalLen {
-		// record header: 0x17 0x3 0x3 + 2 bytes length
-		if headerLen > 0 {
+// IsCompleteRecord reports whether buffer consists of zero or more complete
+// non-empty TLS ApplicationData records (0x17 0x03 0x03 + uint16 length)
+// without allocating a contiguous copy of the MultiBuffer.
+func IsCompleteRecord(buffer buf.MultiBuffer) bool {
+	totalLen := int(buffer.Len())
+	if totalLen == 0 {
+		return true
+	}
+
+	headerIdx := 0
+	recordLen := 0
+	skipBody := 0
+	consumed := 0
+
+	for _, seg := range buffer {
+		if seg == nil {
+			continue
+		}
+		b := seg.Bytes()
+		i := 0
+		for i < len(b) {
+			if skipBody > 0 {
+				avail := len(b) - i
+				if avail < skipBody {
+					skipBody -= avail
+					consumed += avail
+					break
+				}
+				i += skipBody
+				consumed += skipBody
+				skipBody = 0
+				headerIdx = 0
+				continue
+			}
+
+			if headerIdx == 0 && len(b)-i >= 5 {
+				if b[i] != 0x17 || b[i+1] != 0x03 || b[i+2] != 0x03 {
+					return false
+				}
+				recordLen = int(b[i+3])<<8 | int(b[i+4])
+				if recordLen == 0 {
+					return false
+				}
+				i += 5
+				consumed += 5
+				if totalLen-consumed < recordLen {
+					return false
+				}
+				skipBody = recordLen
+				recordLen = 0
+				continue
+			}
+
 			data := b[i]
 			i++
-			switch headerLen {
-			case 5:
+			consumed++
+			switch headerIdx {
+			case 0:
 				if data != 0x17 {
 					return false
 				}
-			case 4:
+			case 1, 2:
 				if data != 0x03 {
 					return false
 				}
 			case 3:
-				if data != 0x03 {
+				recordLen = int(data) << 8
+			case 4:
+				recordLen |= int(data)
+				if recordLen == 0 || totalLen-consumed < recordLen {
 					return false
 				}
-			case 2:
-				recordLen = int(data) << 8
-			case 1:
-				recordLen = recordLen | int(data)
-			}
-			headerLen--
-		} else if recordLen > 0 {
-			remaining := totalLen - i
-			if remaining < recordLen {
-				return false
-			} else {
-				i += recordLen
+				skipBody = recordLen
 				recordLen = 0
-				headerLen = 5
 			}
-		} else {
-			return false
+			headerIdx++
 		}
 	}
-	if headerLen == 5 && recordLen == 0 {
-		return true
-	}
-	return false
+
+	return headerIdx == 0 && skipBody == 0
 }
 
 // ReshapeMultiBuffer prepare multi buffer for padding structure (max 21 bytes)
@@ -481,11 +606,19 @@ func ReshapeMultiBuffer(ctx context.Context, buffer buf.MultiBuffer) buf.MultiBu
 			if index < 21 || index > buf.Size-21 {
 				index = buf.Size / 2
 			}
-			buffer2 := buf.New()
-			buffer2.Write(buffer1.BytesFrom(index))
+			tail := buffer1.BytesFrom(index)
 			buffer1.Resize(0, index)
-			mb2 = append(mb2, buffer1, buffer2)
-			toPrint += " " + strconv.Itoa(int(buffer1.Len())) + " " + strconv.Itoa(int(buffer2.Len()))
+			mb2 = append(mb2, buffer1)
+			toPrint += " " + strconv.Itoa(int(index))
+			// A transport may supply a buffer much larger than buf.Size.
+			for len(tail) > 0 {
+				n := min(len(tail), buf.Size-21)
+				next := buf.New()
+				copy(next.Extend(int32(n)), tail[:n])
+				mb2 = append(mb2, next)
+				toPrint += " " + strconv.Itoa(n)
+				tail = tail[n:]
+			}
 		} else {
 			mb2 = append(mb2, buffer1)
 			toPrint += " " + strconv.Itoa(int(buffer1.Len()))
@@ -499,40 +632,98 @@ func ReshapeMultiBuffer(ctx context.Context, buffer buf.MultiBuffer) buf.MultiBu
 
 // XtlsPadding add padding to eliminate length signature during tls handshake
 func XtlsPadding(b *buf.Buffer, command byte, userUUID *[]byte, longPadding bool, ctx context.Context, testseed []uint32) *buf.Buffer {
-	var contentLen int32 = 0
-	var paddingLen int32 = 0
+	var contentLen int32
 	if b != nil {
 		contentLen = b.Len()
 	}
-	if contentLen < int32(testseed[0]) && longPadding {
-		l, err := rand.Int(rand.Reader, big.NewInt(int64(testseed[1])))
-		if err != nil {
-			errors.LogDebugInner(ctx, err, "failed to generate padding")
+	if len(testseed) < 4 {
+		testseed = []uint32{900, 500, 900, 256}
+	}
+	randomPadding := func(upper uint32) int64 {
+		if upper <= 1 {
+			return 0
 		}
-		paddingLen = int32(l.Int64()) + int32(testseed[2]) - contentLen
+		if upper <= 1<<16 {
+			limit := uint32(1<<16) - (uint32(1<<16) % upper)
+			var rnd [2]byte
+			for {
+				if _, err := rand.Read(rnd[:]); err != nil {
+					errors.LogDebugInner(ctx, err, "failed to generate padding")
+					return 0
+				}
+				v := uint32(binary.BigEndian.Uint16(rnd[:]))
+				if v < limit {
+					return int64(v % upper)
+				}
+			}
+		}
+		limit := ^uint32(0) - (^uint32(0)%upper+1)%upper
+		var rnd [4]byte
+		for {
+			if _, err := rand.Read(rnd[:]); err != nil {
+				errors.LogDebugInner(ctx, err, "failed to generate padding")
+				return 0
+			}
+			v := binary.BigEndian.Uint32(rnd[:])
+			if v <= limit {
+				return int64(v % upper)
+			}
+		}
+	}
+
+	var padding int64
+	if int64(contentLen) < int64(testseed[0]) && longPadding {
+		padding = randomPadding(testseed[1]) + int64(testseed[2]) - int64(contentLen)
 	} else {
-		l, err := rand.Int(rand.Reader, big.NewInt(int64(testseed[3])))
-		if err != nil {
-			errors.LogDebugInner(ctx, err, "failed to generate padding")
-		}
-		paddingLen = int32(l.Int64())
+		padding = randomPadding(testseed[3])
 	}
-	if paddingLen > buf.Size-21-contentLen {
-		paddingLen = buf.Size - 21 - contentLen
+	// A caller should normally reshape payloads to leave room for the 16-byte
+	// UUID and 5-byte Vision header. Treat that as an optimization, not a safety
+	// precondition: a full buffer previously made maxPadding negative and then
+	// panicked in Buffer.Extend. Malformed seed values could do so independently.
+	maxPadding := int64(buf.Size - 21 - contentLen)
+	if maxPadding < 0 {
+		maxPadding = 0
 	}
-	newbuffer := buf.New()
+	if padding < 0 {
+		padding = 0
+	} else if padding > maxPadding {
+		padding = maxPadding
+	}
+	paddingLen := int32(padding)
+
+	uuidLen := 0
 	if userUUID != nil {
-		newbuffer.Write(*userUUID)
+		uuidLen = len(*userUUID)
+	}
+	required := int32(uuidLen) + 5 + contentLen + paddingLen
+	var newbuffer *buf.Buffer
+	if required <= buf.Size {
+		newbuffer = buf.New()
+	} else {
+		// Preserve the payload instead of relying on Buffer.Write's short write.
+		// The peer accepts a Vision block split across transport buffers.
+		newbuffer = buf.NewWithSize(required)
+	}
+	if userUUID != nil {
+		_, _ = newbuffer.Write(*userUUID)
 		*userUUID = nil
 	}
-	newbuffer.Write([]byte{command, byte(contentLen >> 8), byte(contentLen), byte(paddingLen >> 8), byte(paddingLen)})
+	var hdr [5]byte
+	hdr[0] = command
+	hdr[1] = byte(contentLen >> 8)
+	hdr[2] = byte(contentLen)
+	hdr[3] = byte(paddingLen >> 8)
+	hdr[4] = byte(paddingLen)
+	_, _ = newbuffer.Write(hdr[:])
 	if b != nil {
-		newbuffer.Write(b.Bytes())
+		_, _ = newbuffer.Write(b.Bytes())
 		b.Release()
-		b = nil
 	}
 	newbuffer.Extend(paddingLen)
-	errors.LogDebug(ctx, "XtlsPadding ", contentLen, " ", paddingLen, " ", command)
+	if log.GetSeverity() >= log.Severity_Debug {
+		errors.LogDebug(ctx, "XtlsPadding ", contentLen, " ", paddingLen, " ", command)
+	}
 	return newbuffer
 }
 
@@ -554,14 +745,16 @@ func XtlsUnpadding(b *buf.Buffer, s *TrafficState, isUplink bool, ctx context.Co
 		currentCommand = &s.Outbound.CurrentCommand
 	}
 	if *remainingCommand == -1 && *remainingContent == -1 && *remainingPadding == -1 { // initial state
-		if b.Len() >= 21 && bytes.Equal(s.UserUUID, b.BytesTo(16)) {
+		if b.Len() >= 16 && bytes.Equal(s.UserUUID, b.BytesTo(16)) {
 			b.Advance(16)
 			*remainingCommand = 5
 		} else {
 			return b
 		}
 	}
-	newbuffer := buf.New()
+	defer b.Release()
+	// Unpadding never expands the input, even with coalesced blocks.
+	newbuffer := buf.NewWithSize(b.Len())
 	for b.Len() > 0 {
 		if *remainingCommand > 0 {
 			data, err := b.ReadByte()
@@ -615,9 +808,18 @@ func XtlsUnpadding(b *buf.Buffer, s *TrafficState, isUplink bool, ctx context.Co
 			}
 		}
 	}
-	b.Release()
-	b = nil
 	return newbuffer
+}
+
+// Snapshot the writer decisions under the same lock as the shared filter.
+// Neither padding nor transport I/O needs to hold the lock.
+func (s *TrafficState) filterTLS(mb buf.MultiBuffer, ctx context.Context) (isTLS, enableXtls, endEarly bool) {
+	s.filterMu.Lock()
+	defer s.filterMu.Unlock()
+	if s.NumberOfPacketToFilter > 0 {
+		XtlsFilterTls(mb, s, ctx)
+	}
+	return s.IsTLS, s.EnableXtls, !s.IsTLS12orAbove && s.NumberOfPacketToFilter <= 1
 }
 
 // XtlsFilterTls filter and recognize tls 1.3 and other info
@@ -633,10 +835,13 @@ func XtlsFilterTls(buffer buf.MultiBuffer, trafficState *TrafficState, ctx conte
 				trafficState.RemainingServerHello = (int32(startsBytes[3])<<8 | int32(startsBytes[4])) + 5
 				trafficState.IsTLS12orAbove = true
 				trafficState.IsTLS = true
+				trafficState.Cipher = 0
 				if b.Len() >= 79 && trafficState.RemainingServerHello >= 79 {
 					sessionIdLen := int32(b.Byte(43))
-					cipherSuite := b.BytesRange(43+sessionIdLen+1, 43+sessionIdLen+3)
-					trafficState.Cipher = uint16(cipherSuite[0])<<8 | uint16(cipherSuite[1])
+					if sessionIdLen <= 32 {
+						cipherSuite := b.BytesRange(43+sessionIdLen+1, 43+sessionIdLen+3)
+						trafficState.Cipher = uint16(cipherSuite[0])<<8 | uint16(cipherSuite[1])
+					}
 				} else {
 					errors.LogDebug(ctx, "XtlsFilterTls short server hello, tls 1.2 or older? ", b.Len(), " ", trafficState.RemainingServerHello)
 				}
@@ -757,6 +962,21 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 			return readV(ctx, reader, writer, timer, readCounter)
 		}
 	}
+	// A rate-limited credential keeps its token bucket under splice: the pacer
+	// is charged per copied chunk in copyRawConnCounted. Without this seam the
+	// only way to enforce a ceiling was to refuse splice outright and pay
+	// userspace AEAD for every byte of the download.
+	//
+	// Decided here, before the loop and before the "splice" debug line, so a
+	// fail-closed session never logs a splice it does not take.
+	splicePacer := dispatcher.FindSplicePacer(writer)
+	if inbound.RequiresSplicePacing && splicePacer == nil {
+		// The session says this credential is capped but the wrapper chain no
+		// longer carries its bucket. The buffered path is the only one left
+		// that can still enforce it, and an unmetered ceiling is worse than a
+		// lost zero-copy win.
+		return readV(ctx, reader, writer, timer, readCounter)
+	}
 
 	for {
 		inbound := session.InboundFromContext(ctx)
@@ -769,26 +989,38 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 		}
 		if splice {
 			errors.LogDebug(ctx, "CopyRawConn splice")
-			statWriter, _ := writer.(*dispatcher.SizeStatWriter)
-			//runtime.Gosched() // necessary
-			timer.SetTimeout(24 * time.Hour) // prevent leak, just in case
+			legacyUserCounter := dispatcher.FindSizeStatCounter(writer)
+			nativeUserCounter := dispatcher.FindAccountingCounter(writer)
+			// Preserve the caller's configured ConnectionIdle timer rather than
+			// overriding it to 24h: copyRawConnCounted refreshes activity per
+			// chunk (and slices trickling reads via rawCopyReadSlice) while
+			// half-open zombie connections still expire at ConnectionIdle.
+			if timer != nil {
+				timer.Update()
+			}
 			if inTimer != nil {
-				inTimer.SetTimeout(24 * time.Hour)
+				inTimer.Update()
 			}
-			w, err := tc.ReadFrom(readerConn)
-			if readCounter != nil {
-				readCounter.Add(w) // outbound stats
-			}
-			if writeCounter != nil {
-				writeCounter.Add(w) // inbound stats
-			}
-			if statWriter != nil {
-				statWriter.Counter.Add(w) // user stats
-			}
-			if err != nil && errors.Cause(err) != io.EOF {
-				return err
-			}
-			return nil
+			return copyRawConnCounted(ctx, tc, readerConn, splicePacer, func(w int64) {
+				if readCounter != nil {
+					readCounter.Add(w) // outbound stats
+				}
+				if writeCounter != nil {
+					writeCounter.Add(w) // inbound stats
+				}
+				if legacyUserCounter != nil {
+					legacyUserCounter.Add(w)
+				}
+				if nativeUserCounter != nil {
+					nativeUserCounter.Add(w)
+				}
+				if timer != nil {
+					timer.Update()
+				}
+				if inTimer != nil {
+					inTimer.Update()
+				}
+			})
 		}
 		buffer, err := reader.ReadMultiBuffer()
 		if !buffer.IsEmpty() {
@@ -799,12 +1031,96 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 			if werr := writer.WriteMultiBuffer(buffer); werr != nil {
 				return werr
 			}
+		} else {
+			buf.ReleaseMulti(buffer)
 		}
 		if err != nil {
 			if errors.Cause(err) == io.EOF {
 				return nil
 			}
 			return err
+		}
+	}
+}
+
+const rawCopyAccountingChunk = 1 << 20
+
+type readFromWriter interface {
+	ReadFrom(io.Reader) (int64, error)
+}
+
+// copyRawConnCounted bounds each ReadFrom call so counters -- and, for a
+// rate-limited credential, the token bucket -- observe the transfer while a
+// long-lived Vision connection is still open rather than once at EOF. On Linux,
+// net.TCPConn.ReadFrom retains the kernel splice path for a LimitedReader over
+// another TCPConn.
+//
+// Charging is deliberately "pay after copy": the pacer is told how many bytes
+// a chunk actually moved. Reserving the budget up front would slow a trickling
+// connection below its configured rate, because a chunk that returns short
+// would have already spent the difference. The cost of paying afterwards is a
+// bounded overshoot of at most one chunk, which SpliceChunkBytes sizes.
+var rawCopyReadSlice = 15 * time.Second
+
+type readDeadlineSetter interface {
+	SetReadDeadline(time.Time) error
+}
+
+func copyRawConnCounted(ctx context.Context, dst readFromWriter, src io.Reader, pacer dispatcher.SplicePacer, onChunk func(int64)) error {
+	if conn, ok := src.(net.Conn); ok {
+		internet.SetTCPQuickAck(conn)
+	}
+	rd, hasReadDeadline := src.(readDeadlineSetter)
+	if hasReadDeadline {
+		defer func() { _ = rd.SetReadDeadline(time.Time{}) }()
+	}
+	var limited io.LimitedReader
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// The pacer can be retuned without reconnecting. Refresh its bound
+		// before each copy: retaining the initial unlimited 1 MiB chunk would
+		// keep overshooting a later low ceiling by that entire chunk.
+		chunk := int64(rawCopyAccountingChunk)
+		if pacer != nil {
+			if p := pacer.SpliceChunkBytes(); p > 0 && int64(p) < chunk {
+				chunk = int64(p)
+			}
+		}
+		if hasReadDeadline && rawCopyReadSlice > 0 {
+			_ = rd.SetReadDeadline(time.Now().Add(rawCopyReadSlice))
+		}
+		limited.R = src
+		limited.N = chunk
+		written, err := dst.ReadFrom(&limited)
+		if written > 0 {
+			if onChunk != nil {
+				onChunk(written)
+			}
+			if pacer != nil {
+				// A pacing failure is the same event as a buffered-path limiter
+				// failure: tear the connection down. Continuing here would serve
+				// an unmetered credential, which is worse than a dropped copy.
+				if perr := pacer.ChargeSplice(ctx, int(written)); perr != nil {
+					return perr
+				}
+			}
+		}
+		if err != nil {
+			if hasReadDeadline && stderrors.Is(err, os.ErrDeadlineExceeded) {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				continue
+			}
+			if errors.Cause(err) == io.EOF {
+				return nil
+			}
+			return err
+		}
+		if written < chunk {
+			return nil
 		}
 	}
 }

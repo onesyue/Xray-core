@@ -24,7 +24,7 @@ type GeneralMessage struct {
 
 // String implements Message.
 func (m *GeneralMessage) String() string {
-	return serial.Concat("[", m.Severity, "] ", m.Content)
+	return "[" + m.Severity.String() + "] " + serial.ToString(m.Content)
 }
 
 // Record writes a message into log stream.
@@ -39,14 +39,31 @@ type SeverityLogger interface {
 	Severity() Severity
 }
 
-func GetSeverity() Severity {
-	if h := logHandler.Load(); h != nil {
-		if sh, ok := (*h).(SeverityLogger); ok {
-			return sh.Severity()
-		}
+func handlerAndSeverity() (Handler, Severity) {
+	h := logHandler.Load()
+	if h == nil {
+		return nil, Severity_Debug
+	}
+	if sh, ok := (*h).(SeverityLogger); ok {
+		return *h, sh.Severity()
 	}
 	// log everything by default
-	return Severity_Debug
+	return *h, Severity_Debug
+}
+
+func GetSeverity() Severity {
+	_, severity := handlerAndSeverity()
+	return severity
+}
+
+// HandlerForSeverity returns the current handler if it accepts severity.
+// Use the returned handler for this message even if registration changes.
+func HandlerForSeverity(severity Severity) Handler {
+	h, level := handlerAndSeverity()
+	if level < severity {
+		return nil
+	}
+	return h
 }
 
 var logHandler atomic.Pointer[Handler]

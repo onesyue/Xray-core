@@ -11,9 +11,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Acquire lock
+// Acquire waits for other lockers, but never waits on its own lock.
 func (fl *FileLocker) Acquire() error {
-	f, err := os.Create(fl.path)
+	fl.mu.Lock()
+	defer fl.mu.Unlock()
+	if fl.file != nil {
+		return errors.New("file lock already held: ", fl.path)
+	}
+	f, err := os.OpenFile(fl.path, os.O_CREATE|os.O_RDWR, 0o666)
 	if err != nil {
 		return err
 	}
@@ -25,15 +30,18 @@ func (fl *FileLocker) Acquire() error {
 	return nil
 }
 
-// Release lock
+// Release leaves the file in place so waiters and new callers lock the same inode.
 func (fl *FileLocker) Release() {
+	fl.mu.Lock()
+	defer fl.mu.Unlock()
+	if fl.file == nil {
+		return
+	}
 	if err := unix.Flock(int(fl.file.Fd()), unix.LOCK_UN); err != nil {
 		errors.LogInfoInner(context.Background(), err, "failed to unlock file: ", fl.path)
 	}
 	if err := fl.file.Close(); err != nil {
 		errors.LogInfoInner(context.Background(), err, "failed to close file: ", fl.path)
 	}
-	if err := os.Remove(fl.path); err != nil {
-		errors.LogInfoInner(context.Background(), err, "failed to remove file: ", fl.path)
-	}
+	fl.file = nil
 }

@@ -19,8 +19,11 @@ import (
 // Dial dials a new TCP connection to the given destination.
 func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
 	errors.LogInfo(ctx, "dialing TCP to ", dest)
+	_, auth, err := parseTCPSettings(streamSettings)
+	if err != nil {
+		return nil, err
+	}
 	var conn net.Conn
-	var err error
 	if streamSettings.FinalMask != nil {
 		conn, err = streamSettings.FinalMask.DialTCP(ctx, dest)
 	} else {
@@ -82,6 +85,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 			err = conn.(*tls.Conn).HandshakeContext(ctx)
 		}
 		if err != nil {
+			conn.Close()
 			if isFromMitmVerify {
 				return nil, errors.New("MITM freedom RAW TLS: failed to verify Domain Fronting certificate from " + mitmServerName).Base(err)
 			}
@@ -98,16 +102,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		}
 	}
 
-	tcpSettings := streamSettings.ProtocolSettings.(*Config)
-	if tcpSettings.HeaderSettings != nil {
-		headerConfig, err := tcpSettings.HeaderSettings.GetInstance()
-		if err != nil {
-			return nil, errors.New("failed to get header settings").Base(err)
-		}
-		auth, err := internet.CreateConnectionAuthenticator(headerConfig)
-		if err != nil {
-			return nil, errors.New("failed to create header authenticator").Base(err)
-		}
+	if auth != nil {
 		conn = auth.Client(conn)
 	}
 	return stat.Connection(conn), nil

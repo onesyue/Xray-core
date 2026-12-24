@@ -6,21 +6,19 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/app/proxyman/internal/handlers"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/proxy"
-	hysteria_proxy "github.com/xtls/xray-core/proxy/hysteria"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/hysteria"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tcp"
 	"github.com/xtls/xray-core/transport/internet/udp"
@@ -29,9 +27,63 @@ import (
 
 type worker interface {
 	Start() error
-	Close() error
+	StopAccepting() error
+	closeWorker() error // release worker resources, leaving the shared proxy to its owner
 	Port() net.Port
 	Proxy() proxy.Inbound
+}
+
+// The listener is published once. Stop is terminal, even if it wins the
+// race with Start. A failed listen can be retried until then.
+type workerLifecycle struct {
+	mu               sync.Mutex
+	started, stopped bool
+	stopErr          error
+}
+
+func (l *workerLifecycle) start(ctx context.Context, listen func() error) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.stopped {
+		return errors.New("inbound worker stopped")
+	}
+	if l.started {
+		return nil
+	}
+	err := listen()
+	l.started = err == nil
+	if d := diagnosticsFromContext(ctx); d != nil {
+		if err != nil {
+			d.startErrors.Add(1)
+		} else {
+			d.starts.Add(1)
+		}
+	}
+	return err
+}
+
+func (l *workerLifecycle) stop(ctx context.Context, closeListener func() error) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.stopped {
+		return l.stopErr
+	}
+	l.stopped = true
+	l.stopErr = closeListener()
+	if d := diagnosticsFromContext(ctx); d != nil && l.started {
+		d.stops.Add(1)
+		if l.stopErr != nil {
+			d.stopErrors.Add(1)
+		}
+	}
+	return l.stopErr
+}
+
+func logProcessError(ctx context.Context, err error) {
+	if d := diagnosticsFromContext(ctx); d != nil {
+		d.processErrors.Add(1)
+	}
+	errors.LogInfoInner(ctx, err, "connection ends")
 }
 
 type tcpWorker struct {
@@ -46,7 +98,10 @@ type tcpWorker struct {
 	uplinkCounter   stats.Counter
 	downlinkCounter stats.Counter
 
-	hub internet.Listener
+	lifecycle workerLifecycle
+	hub       internet.Listener
+	closeOnce sync.Once
+	closeErr  error
 
 	ctx context.Context
 }
@@ -59,7 +114,7 @@ func getTProxyType(s *internet.MemoryStreamConfig) internet.SocketConfig_TProxyM
 }
 
 func (w *tcpWorker) callback(conn stat.Connection) {
-	ctx, cancel := context.WithCancel(w.ctx)
+	ctx, cancel := context.WithCancel(nonNilContext(w.ctx))
 	sid := session.NewID()
 	ctx = c.ContextWithID(ctx, sid)
 
@@ -86,9 +141,10 @@ func (w *tcpWorker) callback(conn stat.Connection) {
 					isLoopBack = true
 				}
 			} else {
-				if w.hub.Addr().String() == dest.NetAddr() {
-					isLoopBack = true
-				}
+				// A listener may accept before ListenTCP returns its hub.
+				w.lifecycle.mu.Lock()
+				isLoopBack = w.hub != nil && w.hub.Addr().String() == dest.NetAddr()
+				w.lifecycle.mu.Unlock()
 			}
 			if isLoopBack {
 				cancel()
@@ -121,7 +177,7 @@ func (w *tcpWorker) callback(conn stat.Connection) {
 	ctx = session.ContextWithContent(ctx, content)
 
 	if err := w.proxy.Process(ctx, net.Network_TCP, conn, w.dispatcher); err != nil {
-		errors.LogInfoInner(ctx, err, "connection ends")
+		logProcessError(ctx, err)
 	}
 	cancel()
 	conn.Close()
@@ -132,12 +188,14 @@ func (w *tcpWorker) Proxy() proxy.Inbound {
 }
 
 func (w *tcpWorker) Start() error {
-	ctx := context.Background()
+	return w.lifecycle.start(w.ctx, w.listen)
+}
 
-	if v, ok := w.proxy.(*hysteria_proxy.Server); ok {
-		ctx = hysteria.ContextWithValidator(ctx, v.HysteriaInboundValidator())
+func (w *tcpWorker) listen() error {
+	if w.address == nil || handlers.IsNil(w.proxy) {
+		return errors.New("missing TCP worker address or proxy")
 	}
-
+	ctx := roleInboundListenContext(w.proxy, diagnosticsFromContext(w.ctx))
 	hub, err := internet.ListenTCP(ctx, w.address, w.port, w.stream, func(conn stat.Connection) {
 		go w.callback(conn)
 	})
@@ -148,21 +206,23 @@ func (w *tcpWorker) Start() error {
 	return nil
 }
 
-func (w *tcpWorker) Close() error {
-	var errs []interface{}
-	if w.hub != nil {
-		if err := common.Close(w.hub); err != nil {
-			errs = append(errs, err)
-		}
-		if err := common.Close(w.proxy); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if len(errs) > 0 {
-		return errors.New("failed to close all resources").Base(errors.New(serial.Concat(errs...)))
-	}
+func (w *tcpWorker) closeWorker() error {
+	return w.StopAccepting()
+}
 
-	return nil
+// Close releases a standalone worker and its protocol.
+func (w *tcpWorker) Close() error {
+	w.closeOnce.Do(func() {
+		w.closeErr = w.StopAccepting()
+		if !handlers.IsNil(w.proxy) {
+			w.closeErr = errors.Combine(w.closeErr, common.Close(w.proxy))
+		}
+	})
+	return w.closeErr
+}
+
+func (w *tcpWorker) StopAccepting() error {
+	return w.lifecycle.stop(w.ctx, func() error { return common.Close(w.hub) })
 }
 
 func (w *tcpWorker) Port() net.Port {
@@ -179,12 +239,9 @@ type udpConn struct {
 	done             *done.Instance
 	uplink           stats.Counter
 	downlink         stats.Counter
-	inactive         bool
+	ctx              context.Context
+	closeOnce        sync.Once
 	cancel           context.CancelFunc
-}
-
-func (c *udpConn) setInactive() {
-	c.inactive = true
 }
 
 func (c *udpConn) updateActivity() {
@@ -223,11 +280,13 @@ func (c *udpConn) Write(buf []byte) (int, error) {
 }
 
 func (c *udpConn) Close() error {
-	if c.cancel != nil {
-		c.cancel()
-	}
-	common.Must(c.done.Close())
-	common.Must(common.Close(c.writer))
+	c.closeOnce.Do(func() {
+		if c.cancel != nil {
+			c.cancel()
+		}
+		common.Must(c.done.Close())
+		common.Must(common.Close(c.writer))
+	})
 	return nil
 }
 
@@ -270,8 +329,12 @@ type udpWorker struct {
 	uplinkCounter   stats.Counter
 	downlinkCounter stats.Counter
 
+	checkerMu  sync.Mutex
 	checker    *task.Periodic
 	activeConn map[connID]*udpConn
+	lifecycle  workerLifecycle
+	closeOnce  sync.Once
+	closeErr   error
 
 	ctx  context.Context
 	cone bool
@@ -281,13 +344,20 @@ func (w *udpWorker) getConnection(id connID) (*udpConn, bool) {
 	w.Lock()
 	defer w.Unlock()
 
+	if w.activeConn == nil {
+		return nil, false
+	}
 	if conn, found := w.activeConn[id]; found && !conn.done.Done() {
 		conn.updateActivity()
 		return conn, true
 	}
 
 	pReader, pWriter := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(16*1024))
+	// Publish cancellation together with the connection, before cleanup can see it.
+	ctx, cancel := context.WithCancel(nonNilContext(w.ctx))
 	conn := &udpConn{
+		ctx:    ctx,
+		cancel: cancel,
 		reader: pReader,
 		writer: pWriter,
 		output: func(b []byte) (int, error) {
@@ -322,18 +392,27 @@ func (w *udpWorker) callback(b *buf.Buffer, source net.Destination, originalDest
 		b.UDP = &originalDest
 	}
 	conn, existing := w.getConnection(id)
+	if conn == nil {
+		b.Release()
+		return
+	}
 
 	// payload will be discarded in pipe is full.
 	conn.writer.WriteMultiBuffer(buf.MultiBuffer{b})
 
 	if !existing {
+		// Start may synchronously call clean, so do not hold the map lock here.
+		w.checkerMu.Lock()
+		if w.checker == nil {
+			w.checkerMu.Unlock()
+			return
+		}
 		common.Must(w.checker.Start())
+		w.checkerMu.Unlock()
 
 		go func() {
-			ctx, cancel := context.WithCancel(w.ctx)
-			conn.cancel = cancel
 			sid := session.NewID()
-			ctx = c.ContextWithID(ctx, sid)
+			ctx := c.ContextWithID(conn.ctx, sid)
 
 			outbounds := []*session.Outbound{{}}
 			if originalDest.IsValid() {
@@ -359,21 +438,20 @@ func (w *udpWorker) callback(b *buf.Buffer, source net.Destination, originalDest
 			content.SniffingRequest = w.sniffingRequest
 			ctx = session.ContextWithContent(ctx, content)
 			if err := w.proxy.Process(ctx, net.Network_UDP, conn, w.dispatcher); err != nil {
-				errors.LogInfoInner(ctx, err, "connection ends")
+				logProcessError(ctx, err)
 			}
 			conn.Close()
-			// conn not removed by checker TODO may be lock worker here is better
-			if !conn.inactive {
-				conn.setInactive()
-				w.removeConn(id)
-			}
+			w.removeConn(id, conn)
 		}()
 	}
 }
 
-func (w *udpWorker) removeConn(id connID) {
+func (w *udpWorker) removeConn(id connID, conn *udpConn) {
 	w.Lock()
-	delete(w.activeConn, id)
+	// The same tuple may already refer to a replacement session.
+	if w.activeConn[id] == conn {
+		delete(w.activeConn, id)
+	}
 	w.Unlock()
 }
 
@@ -395,10 +473,7 @@ func (w *udpWorker) clean() error {
 
 	for addr, conn := range w.activeConn {
 		if nowSec-atomic.LoadInt64(&conn.lastActivityTime) > 2*60 {
-			if !conn.inactive {
-				conn.setInactive()
-				delete(w.activeConn, addr)
-			}
+			delete(w.activeConn, addr)
 			conn.Close()
 		}
 	}
@@ -411,51 +486,71 @@ func (w *udpWorker) clean() error {
 }
 
 func (w *udpWorker) Start() error {
-	w.activeConn = make(map[connID]*udpConn, 16)
-	ctx := context.Background()
-	h, err := udp.ListenUDP(ctx, w.address, w.port, w.stream, udp.HubCapacity(256))
+	return w.lifecycle.start(w.ctx, w.listen)
+}
+
+func (w *udpWorker) listen() error {
+	if w.address == nil || handlers.IsNil(w.proxy) {
+		return errors.New("missing UDP worker address or proxy")
+	}
+	stream := w.stream
+	if stream == nil {
+		stream = &internet.MemoryStreamConfig{}
+	}
+	h, err := udp.ListenUDP(context.Background(), w.address, w.port, stream, udp.HubCapacity(256))
 	if err != nil {
 		return err
 	}
 
-	w.cone = w.ctx.Value("cone").(bool)
-
+	w.cone, _ = nonNilContext(w.ctx).Value("cone").(bool)
+	// ListenUDP resolves localhost internally. Keep the session address in sync.
+	if w.address == net.LocalHostDomain {
+		w.address = net.LocalHostIP
+	}
+	w.hub = h
 	w.checker = &task.Periodic{
 		Interval: time.Minute,
 		Execute:  w.clean,
 	}
-
-	w.hub = h
+	w.Lock()
+	w.activeConn = make(map[connID]*udpConn, 16)
+	w.Unlock()
 	go w.handlePackets()
 	return nil
 }
 
-func (w *udpWorker) Close() error {
+func (w *udpWorker) closeWorker() error {
+	w.closeOnce.Do(func() { w.closeErr = w.closeResources() })
+	return w.closeErr
+}
+
+func (w *udpWorker) closeResources() error {
+	err := w.StopAccepting()
+	w.checkerMu.Lock()
+	checker := w.checker
+	w.checker = nil
+	w.checkerMu.Unlock()
+	if checker != nil {
+		err = errors.Combine(err, checker.Close())
+	}
+
 	w.Lock()
-	defer w.Unlock()
+	conns := w.activeConn
+	w.activeConn = nil
+	w.Unlock()
+	for _, conn := range conns {
+		conn.Close()
+	}
+	return err
+}
 
-	var errs []interface{}
-
-	if w.hub != nil {
-		if err := w.hub.Close(); err != nil {
-			errs = append(errs, err)
+func (w *udpWorker) StopAccepting() error {
+	return w.lifecycle.stop(w.ctx, func() error {
+		if w.hub != nil {
+			return w.hub.Close()
 		}
-	}
-
-	if w.checker != nil {
-		if err := w.checker.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-
-	if err := common.Close(w.proxy); err != nil {
-		errs = append(errs, err)
-	}
-
-	if len(errs) > 0 {
-		return errors.New("failed to close all resources").Base(errors.New(serial.Concat(errs...)))
-	}
-	return nil
+		return nil
+	})
 }
 
 func (w *udpWorker) Port() net.Port {
@@ -476,13 +571,14 @@ type dsWorker struct {
 	uplinkCounter   stats.Counter
 	downlinkCounter stats.Counter
 
-	hub internet.Listener
+	lifecycle workerLifecycle
+	hub       internet.Listener
 
 	ctx context.Context
 }
 
 func (w *dsWorker) callback(conn stat.Connection) {
-	ctx, cancel := context.WithCancel(w.ctx)
+	ctx, cancel := context.WithCancel(nonNilContext(w.ctx))
 	sid := session.NewID()
 	ctx = c.ContextWithID(ctx, sid)
 
@@ -506,7 +602,7 @@ func (w *dsWorker) callback(conn stat.Connection) {
 	ctx = session.ContextWithContent(ctx, content)
 
 	if err := w.proxy.Process(ctx, net.Network_UNIX, conn, w.dispatcher); err != nil {
-		errors.LogInfoInner(ctx, err, "connection ends")
+		logProcessError(ctx, err)
 	}
 	cancel()
 	if err := conn.Close(); err != nil {
@@ -523,6 +619,13 @@ func (w *dsWorker) Port() net.Port {
 }
 
 func (w *dsWorker) Start() error {
+	return w.lifecycle.start(w.ctx, w.listen)
+}
+
+func (w *dsWorker) listen() error {
+	if w.address == nil || !w.address.Family().IsDomain() || handlers.IsNil(w.proxy) {
+		return errors.New("missing Unix worker path or proxy")
+	}
 	ctx := context.Background()
 	hub, err := internet.ListenUnix(ctx, w.address, w.stream, func(conn stat.Connection) {
 		go w.callback(conn)
@@ -534,21 +637,12 @@ func (w *dsWorker) Start() error {
 	return nil
 }
 
-func (w *dsWorker) Close() error {
-	var errs []interface{}
-	if w.hub != nil {
-		if err := common.Close(w.hub); err != nil {
-			errs = append(errs, err)
-		}
-		if err := common.Close(w.proxy); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if len(errs) > 0 {
-		return errors.New("failed to close all resources").Base(errors.New(serial.Concat(errs...)))
-	}
+func (w *dsWorker) closeWorker() error {
+	return w.StopAccepting()
+}
 
-	return nil
+func (w *dsWorker) StopAccepting() error {
+	return w.lifecycle.stop(w.ctx, func() error { return common.Close(w.hub) })
 }
 
 func IsLocal(ip net.IP) bool {

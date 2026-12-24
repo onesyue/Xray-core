@@ -87,10 +87,8 @@ func (dl *DefaultListener) Listen(ctx context.Context, addr net.Addr, sockopt *S
 		network = addr.Network()
 		address = addr.String()
 		lc.Control = getControlFunc(ctx, sockopt, dl.controllers)
-		// default disable keepalive
+		// Default disable keepalive and Multipath TCP (CVE-2026-98432 / upstream #7291).
 		lc.KeepAlive = -1
-		// MPTCP is enabled by default golang listener
-		// due to CVE-2026-98432, MPTCP should be disabled by default
 		lc.SetMultipathTCP(false)
 		if sockopt != nil {
 			if sockopt.TcpKeepAliveIdle*sockopt.TcpKeepAliveInterval < 0 {

@@ -21,6 +21,11 @@ func (s *LinearAnyMatcher) Add(matcher Matcher) {
 		}
 		s.full.AddFullMatcher(matcher)
 	case DomainMatcher:
+		if matcher == "" {
+			// The label set never visits its root during lookup.
+			s.addFallback(matcher)
+			return
+		}
 		if s.domain == nil {
 			s.domain = NewDomainMatcherSet()
 		}
@@ -31,11 +36,15 @@ func (s *LinearAnyMatcher) Add(matcher Matcher) {
 		}
 		s.substr.AddSubstrMatcher(matcher)
 	default:
-		if s.regex == nil {
-			s.regex = new(SimpleMatcherSet)
-		}
-		s.regex.AddMatcher(matcher)
+		s.addFallback(matcher)
 	}
+}
+
+func (s *LinearAnyMatcher) addFallback(matcher Matcher) {
+	if s.regex == nil {
+		s.regex = new(SimpleMatcherSet)
+	}
+	s.regex.AddMatcher(matcher)
 }
 
 // MatchAny implements AnyMatcher.MatchAny.
@@ -50,4 +59,21 @@ func (s *LinearAnyMatcher) MatchAny(input string) bool {
 		return true
 	}
 	return s.regex != nil && s.regex.MatchAny(input)
+}
+
+// MatchAnyWithStats reports the same decision as MatchAny and its fallback cost.
+func (s *LinearAnyMatcher) MatchAnyWithStats(input string) LookupStats {
+	index := *s
+	index.regex = nil
+	stats := LookupStats{Matched: index.MatchAny(input)}
+	if !stats.Matched && s.regex != nil {
+		for _, matcher := range s.regex.matchers {
+			stats.FallbackChecks++
+			if matcher.Match(input) {
+				stats.Matched = true
+				break
+			}
+		}
+	}
+	return stats
 }

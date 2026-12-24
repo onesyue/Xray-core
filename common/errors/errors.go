@@ -3,6 +3,7 @@ package errors // import "github.com/xtls/xray-core/common/errors"
 
 import (
 	"context"
+	"reflect"
 	"runtime"
 	"strings"
 
@@ -28,7 +29,34 @@ type Error struct {
 
 // Error implements error.Error().
 func (err *Error) Error() string {
-	builder := strings.Builder{}
+	var builder strings.Builder
+	var seen map[*Error]struct{}
+	for err != nil {
+		err.writeMessage(&builder)
+		if err.inner == nil {
+			break
+		}
+		builder.WriteString(" > ")
+		next, ok := err.inner.(*Error)
+		if !ok {
+			builder.WriteString(err.inner.Error())
+			break
+		}
+		// Base is mutable, so a chain can point back to a previous wrapper.
+		if seen == nil {
+			seen = make(map[*Error]struct{})
+		}
+		seen[err] = struct{}{}
+		if _, repeated := seen[next]; repeated {
+			builder.WriteString("[cycle]")
+			break
+		}
+		err = next
+	}
+	return builder.String()
+}
+
+func (err *Error) writeMessage(builder *strings.Builder) {
 	for _, prefix := range err.prefix {
 		builder.WriteByte('[')
 		builder.WriteString(serial.ToString(prefix))
@@ -40,26 +68,24 @@ func (err *Error) Error() string {
 		builder.WriteString(": ")
 	}
 
-	msg := serial.Concat(err.message...)
-	builder.WriteString(msg)
-
-	if err.inner != nil {
-		builder.WriteString(" > ")
-		builder.WriteString(err.inner.Error())
-	}
-
-	return builder.String()
+	builder.WriteString(serial.Concat(err.message...))
 }
 
 // Unwrap implements hasInnerError.Unwrap()
 func (err *Error) Unwrap() error {
-	if err.inner == nil {
+	if err == nil {
 		return nil
 	}
 	return err.inner
 }
 
 func (err *Error) Base(e error) *Error {
+	if err == nil {
+		return nil
+	}
+	if nilError(e) {
+		e = nil
+	}
 	err.inner = e
 	return err
 }
@@ -125,7 +151,8 @@ func LogErrorInner(ctx context.Context, inner error, msg ...interface{}) {
 }
 
 func doLog(ctx context.Context, inner error, severity log.Severity, msg ...interface{}) {
-	if log.GetSeverity() < severity {
+	handler := log.HandlerForSeverity(severity)
+	if handler == nil {
 		return
 	}
 	pc, _, _, _ := runtime.Caller(2)
@@ -140,36 +167,55 @@ func doLog(ctx context.Context, inner error, severity log.Severity, msg ...inter
 	err := &Error{
 		message: msg,
 		caller:  details,
-		inner:   inner,
 	}
+	err.Base(inner)
 	if ctx != nil && ctx != context.Background() {
 		id := uint32(c.IDFromContext(ctx))
 		if id > 0 {
 			err.prefix = append(err.prefix, id)
 		}
 	}
-	log.Record(&log.GeneralMessage{
+	handler.Handle(&log.GeneralMessage{
 		Severity: severity,
 		Content:  err,
 	})
 }
 
-// Cause returns the root cause of this error.
+func nilError(err error) bool {
+	v := reflect.ValueOf(err)
+	return err == nil || v.Kind() == reflect.Pointer && v.IsNil()
+}
+
+// Cause follows single-error wrappers and stops at a repeated wrapper in a cycle.
+// For wrappers that cannot be tracked by equality, limit traversal to 1024 of
+// those wrappers. Ordinary comparable chains have no depth limit.
 func Cause(err error) error {
-	if err == nil {
+	if nilError(err) {
 		return nil
 	}
-L:
+	seen := make(map[error]struct{})
+	untracked := 0
 	for {
-		switch inner := err.(type) {
-		case hasInnerError:
-			if inner.Unwrap() == nil {
-				break L
-			}
-			err = inner.Unwrap()
-		default:
-			break L
+		wrapper, ok := err.(hasInnerError)
+		if !ok {
+			return err
 		}
+		// Even comparable values containing NaN cannot be found again in a map.
+		if reflect.ValueOf(err).Comparable() && err == err {
+			if _, repeated := seen[err]; repeated {
+				return err
+			}
+			seen[err] = struct{}{}
+		} else {
+			if untracked == 1024 {
+				return err
+			}
+			untracked++
+		}
+		next := wrapper.Unwrap()
+		if nilError(next) {
+			return err
+		}
+		err = next
 	}
-	return err
 }

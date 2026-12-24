@@ -12,7 +12,6 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
@@ -67,10 +66,7 @@ func (s *Server) DispatchLink(ctx context.Context, dest net.Destination, link *t
 	if err != nil {
 		return err
 	}
-	select {
-	case <-ctx.Done():
-	case <-worker.done.Wait():
-	}
+	<-worker.WaitClosed()
 	return nil
 }
 
@@ -88,29 +84,38 @@ type ServerWorker struct {
 	dispatcher     routing.Dispatcher
 	link           *transport.Link
 	sessionManager *SessionManager
-	done           *done.Instance
-	timer          *time.Ticker
+	ctx            context.Context
+	cancel         context.CancelFunc
 }
 
 func NewServerWorker(ctx context.Context, d routing.Dispatcher, link *transport.Link) (*ServerWorker, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	syncedLink := &transport.Link{
+		Reader: link.Reader,
+		Writer: &boundedWriter{writer: link.Writer, cancel: cancel},
+	}
 	worker := &ServerWorker{
 		dispatcher:     d,
-		link:           &transport.Link{Reader: link.Reader, Writer: &MutexWriter{Writer: link.Writer}},
+		link:           syncedLink,
 		sessionManager: NewSessionManager(),
-		done:           done.New(),
-		timer:          time.NewTicker(60 * time.Second),
+		ctx:            ctx,
+		cancel:         cancel,
 	}
 	if inbound := session.InboundFromContext(ctx); inbound != nil {
 		inbound.CanSpliceCopy = 3
 	}
 	go worker.run(ctx)
-	go worker.monitor()
+	go worker.sessionManager.monitor(ctx, cancel, syncedLink, time.Minute)
 	return worker, nil
 }
 
 func handle(ctx context.Context, s *Session, output buf.Writer) {
 	writer := NewResponseWriter(s.ID, output, s.transferType)
-	if err := buf.Copy(s.input, writer); err != nil {
+	input := s.input
+	if s.XUDP != nil {
+		input = xudpReader{s}
+	}
+	if err := buf.Copy(input, writer); err != nil {
 		errors.LogInfoInner(ctx, err, "session ", s.ID, " ends.")
 		writer.hasError = true
 	}
@@ -119,40 +124,21 @@ func handle(ctx context.Context, s *Session, output buf.Writer) {
 	s.Close(false)
 }
 
-func (w *ServerWorker) monitor() {
-	defer w.timer.Stop()
-
-	for {
-		checkSize := w.sessionManager.Size()
-		checkCount := w.sessionManager.Count()
-		select {
-		case <-w.done.Wait():
-			w.sessionManager.Close()
-			common.Interrupt(w.link.Writer)
-			common.Interrupt(w.link.Reader)
-			return
-		case <-w.timer.C:
-			if w.sessionManager.CloseIfNoSessionAndIdle(checkSize, checkCount) {
-				common.Must(w.done.Close())
-			}
-		}
-	}
-}
-
 func (w *ServerWorker) ActiveConnections() uint32 {
 	return uint32(w.sessionManager.Size())
 }
 
 func (w *ServerWorker) Closed() bool {
-	return w.done.Done()
+	return w.ctx.Err() != nil
 }
 
 func (w *ServerWorker) WaitClosed() <-chan struct{} {
-	return w.done.Wait()
+	return w.ctx.Done()
 }
 
 func (w *ServerWorker) Close() error {
-	return w.done.Close()
+	w.cancel()
+	return nil
 }
 
 func (w *ServerWorker) handleStatusKeepAlive(meta *FrameMetadata, reader *buf.BufferedReader) error {
@@ -197,68 +183,7 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 		if err != nil {
 			return err
 		}
-		XUDPManager.Lock()
-		x := XUDPManager.Map[meta.GlobalID]
-		if x == nil {
-			x = &XUDP{GlobalID: meta.GlobalID}
-			XUDPManager.Map[meta.GlobalID] = x
-			XUDPManager.Unlock()
-		} else {
-			if x.Status == Initializing { // nearly impossible
-				XUDPManager.Unlock()
-				errors.LogWarningInner(ctx, errors.New("conflict"), "XUDP hit ", meta.GlobalID)
-				// It's not a good idea to return an err here, so just let client wait.
-				// Client will receive an End frame after sending a Keep frame.
-				return nil
-			}
-			x.Status = Initializing
-			XUDPManager.Unlock()
-			x.Mux.Close(false) // detach from previous Mux
-			b := buf.New()
-			b.Write(mb[0].Bytes())
-			b.UDP = mb[0].UDP
-			if err = x.Mux.output.WriteMultiBuffer(mb); err != nil {
-				x.Interrupt()
-				mb = buf.MultiBuffer{b}
-			} else {
-				b.Release()
-				mb = nil
-			}
-			errors.LogInfoInner(ctx, err, "XUDP hit ", meta.GlobalID)
-		}
-		if mb != nil {
-			ctx = session.ContextWithTimeoutOnly(ctx, true)
-			// Actually, it won't return an error in Xray-core's implementations.
-			link, err := w.dispatcher.Dispatch(ctx, meta.Target)
-			if err != nil {
-				XUDPManager.Lock()
-				delete(XUDPManager.Map, x.GlobalID)
-				XUDPManager.Unlock()
-				err = errors.New("XUDP new ", meta.GlobalID).Base(errors.New("failed to dispatch request to ", meta.Target).Base(err))
-				return err // it will break the whole Mux connection
-			}
-			link.Writer.WriteMultiBuffer(mb) // it's meaningless to test a new pipe
-			x.Mux = &Session{
-				input:  link.Reader,
-				output: link.Writer,
-			}
-			errors.LogInfoInner(ctx, err, "XUDP new ", meta.GlobalID)
-		}
-		x.Mux = &Session{
-			input:        x.Mux.input,
-			output:       x.Mux.output,
-			parent:       w.sessionManager,
-			ID:           meta.SessionID,
-			transferType: protocol.TransferTypePacket,
-			XUDP:         x,
-		}
-		x.Status = Active
-		if !w.sessionManager.Add(x.Mux) {
-			x.Mux.Close(false)
-			return errors.New("failed to add new session")
-		}
-		go handle(ctx, x.Mux, w.link.Writer)
-		return nil
+		return w.handleXUDP(ctx, meta, mb)
 	}
 
 	link, err := w.dispatcher.Dispatch(ctx, meta.Target)
@@ -270,7 +195,7 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 	}
 	s := &Session{
 		input:        link.Reader,
-		output:       link.Writer,
+		output:       &boundedWriter{writer: link.Writer},
 		parent:       w.sessionManager,
 		ID:           meta.SessionID,
 		transferType: protocol.TransferTypeStream,
@@ -297,6 +222,101 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 	return err
 }
 
+// The first packet is written before registration, so manager shutdown cannot
+// interrupt it. Do not publish a link whose cancellation callback has started.
+func writeFirstXUDP(ctx context.Context, output buf.Writer, mb buf.MultiBuffer) error {
+	stop := context.AfterFunc(ctx, func() { _ = common.Interrupt(output) })
+	err := output.WriteMultiBuffer(mb)
+	if !stop() {
+		return ctx.Err()
+	}
+	return err
+}
+
+// handleXUDP takes ownership of the first packet, including on early returns.
+func (w *ServerWorker) handleXUDP(ctx context.Context, meta *FrameMetadata, mb buf.MultiBuffer) error {
+	XUDPManager.Lock()
+	x := XUDPManager.Map[meta.GlobalID]
+	if x == nil {
+		x = &XUDP{GlobalID: meta.GlobalID}
+		XUDPManager.Map[meta.GlobalID] = x
+		XUDPManager.Unlock()
+	} else {
+		if x.Status == Initializing { // nearly impossible
+			XUDPManager.Unlock()
+			buf.ReleaseMulti(mb)
+			errors.LogWarningInner(ctx, errors.New("conflict"), "XUDP hit ", meta.GlobalID)
+			// It's not a good idea to return an err here, so just let client wait.
+			// Client will receive an End frame after sending a Keep frame.
+			return nil
+		}
+		x.Status = Initializing
+		XUDPManager.Unlock()
+		x.Mux.detachXUDP()
+		b := buf.New()
+		b.Write(mb[0].Bytes())
+		b.UDP = mb[0].UDP
+		err := writeFirstXUDP(ctx, x.Mux.output, mb)
+		if err != nil {
+			x.Interrupt()
+			mb = buf.MultiBuffer{b}
+		} else {
+			b.Release()
+			mb = nil
+		}
+		errors.LogInfoInner(ctx, err, "XUDP hit ", meta.GlobalID)
+	}
+	// Only this handler owns the initializing entry until addXUDP.
+	discardClaim := func() {
+		XUDPManager.Lock()
+		delete(XUDPManager.Map, x.GlobalID)
+		XUDPManager.Unlock()
+	}
+	s := &Session{
+		parent:       w.sessionManager,
+		ID:           meta.SessionID,
+		transferType: protocol.TransferTypePacket,
+		XUDP:         x,
+	}
+	if mb != nil {
+		if err := ctx.Err(); err != nil {
+			discardClaim()
+			buf.ReleaseMulti(mb)
+			return err
+		}
+		ctx = session.ContextWithTimeoutOnly(ctx, true)
+		// Actually, it won't return an error in Xray-core's implementations.
+		link, err := w.dispatcher.Dispatch(ctx, meta.Target)
+		if err != nil {
+			discardClaim()
+			buf.ReleaseMulti(mb)
+			err = errors.New("XUDP new ", meta.GlobalID).Base(errors.New("failed to dispatch request to ", meta.Target).Base(err))
+			return err // it will break the whole Mux connection
+		}
+		s.input, s.output = link.Reader, &boundedWriter{writer: link.Writer}
+		if err := writeFirstXUDP(ctx, s.output, mb); err != nil {
+			discardClaim()
+			_ = common.Interrupt(s.input)
+			_ = common.Interrupt(s.output)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			closing := NewResponseWriter(s.ID, w.link.Writer, s.transferType)
+			closing.hasError = true
+			return closing.Close()
+		}
+		errors.LogInfoInner(ctx, err, "XUDP new ", meta.GlobalID)
+	} else {
+		s.input, s.output = x.Mux.input, x.Mux.output
+	}
+	if !w.sessionManager.addXUDP(s) {
+		s.Close(false)
+		return errors.New("failed to add new session")
+	}
+	go handle(ctx, s, w.link.Writer)
+	return nil
+}
+
 func (w *ServerWorker) handleStatusKeep(meta *FrameMetadata, reader *buf.BufferedReader) error {
 	if !meta.Option.Has(OptionData) {
 		return nil
@@ -304,6 +324,7 @@ func (w *ServerWorker) handleStatusKeep(meta *FrameMetadata, reader *buf.Buffere
 
 	s, found := w.sessionManager.Get(meta.SessionID)
 	if !found {
+		diagnostics.missingSessions.Add(1)
 		// Notify remote peer to close this session.
 		closingWriter := NewResponseWriter(meta.SessionID, w.link.Writer, protocol.TransferTypeStream)
 		closingWriter.Close()
@@ -312,7 +333,11 @@ func (w *ServerWorker) handleStatusKeep(meta *FrameMetadata, reader *buf.Buffere
 	}
 
 	rr := s.NewReader(reader, &meta.Target)
-	err := buf.Copy(rr, s.output)
+	output := s.output
+	if s.XUDP != nil {
+		output = xudpWriter{s}
+	}
+	err := buf.Copy(rr, output)
 
 	if err != nil && buf.IsWriteError(err) {
 		errors.LogInfoInner(context.Background(), err, "failed to write to downstream writer. closing session ", s.ID)
@@ -361,11 +386,10 @@ func (w *ServerWorker) handleFrame(ctx context.Context, reader *buf.BufferedRead
 }
 
 func (w *ServerWorker) run(ctx context.Context) {
-	defer func() {
-		common.Must(w.done.Close())
-	}()
+	defer w.cancel()
 
 	reader := &buf.BufferedReader{Reader: w.link.Reader}
+	defer func() { buf.ReleaseMulti(reader.Buffer) }()
 
 	for {
 		select {

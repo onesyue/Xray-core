@@ -2,10 +2,12 @@ package command
 
 import (
 	"context"
+	"reflect"
 	"runtime"
 	"strings"
 	"time"
 
+	appstats "github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/core"
 	feature_stats "github.com/xtls/xray-core/features/stats"
@@ -27,16 +29,51 @@ func NewStatsServer(manager feature_stats.Manager) StatsServiceServer {
 	}
 }
 
-func (s *statsServer) GetStats(ctx context.Context, request *GetStatsRequest) (*GetStatsResponse, error) {
-	c := s.stats.GetCounter(request.Name)
-	if c == nil {
-		return nil, status.Error(codes.NotFound, request.Name+" not found.")
+// Stats interfaces may hold typed nil pointers.
+func isNil(v any) bool {
+	rv := reflect.ValueOf(v)
+	return v == nil || (rv.Kind() == reflect.Pointer && rv.IsNil())
+}
+
+func (s *statsServer) checkRequest(request any) error {
+	if isNil(request) {
+		return status.Error(codes.InvalidArgument, "missing stats request")
 	}
-	var value int64
-	if request.Reset_ {
-		value = c.Set(0)
-	} else {
-		value = c.Value()
+	if s == nil || isNil(s.stats) {
+		return status.Error(codes.Unavailable, "stats manager unavailable")
+	}
+	return nil
+}
+
+// A reset must return the value from the swap itself, even when several
+// requests drain the same counter concurrently.
+func readCounter(c feature_stats.Counter, reset bool) int64 {
+	if reset {
+		return c.Set(0)
+	}
+	return c.Value()
+}
+
+func (s *statsServer) snapshotCounter(name string, reset bool) (int64, bool) {
+	// A wrapper embedding Manager may override GetCounter. Only the
+	// concrete manager can safely skip that lookup and pin the registration.
+	if m, ok := s.stats.(*appstats.Manager); ok {
+		return m.SnapshotCounter(name, reset)
+	}
+	c := s.stats.GetCounter(name)
+	if isNil(c) {
+		return 0, false
+	}
+	return readCounter(c, reset), true
+}
+
+func (s *statsServer) GetStats(ctx context.Context, request *GetStatsRequest) (*GetStatsResponse, error) {
+	if err := s.checkRequest(request); err != nil {
+		return nil, err
+	}
+	value, ok := s.snapshotCounter(request.Name, request.Reset_)
+	if !ok {
+		return nil, status.Error(codes.NotFound, request.Name+" not found.")
 	}
 	return &GetStatsResponse{
 		Stat: &Stat{
@@ -47,8 +84,11 @@ func (s *statsServer) GetStats(ctx context.Context, request *GetStatsRequest) (*
 }
 
 func (s *statsServer) GetStatsOnline(ctx context.Context, request *GetStatsRequest) (*GetStatsResponse, error) {
+	if err := s.checkRequest(request); err != nil {
+		return nil, err
+	}
 	c := s.stats.GetOnlineMap(request.Name)
-	if c == nil {
+	if isNil(c) {
 		return nil, status.Error(codes.NotFound, request.Name+" not found.")
 	}
 	value := int64(c.Count())
@@ -61,9 +101,12 @@ func (s *statsServer) GetStatsOnline(ctx context.Context, request *GetStatsReque
 }
 
 func (s *statsServer) GetStatsOnlineIpList(ctx context.Context, request *GetStatsRequest) (*GetStatsOnlineIpListResponse, error) {
+	if err := s.checkRequest(request); err != nil {
+		return nil, err
+	}
 	c := s.stats.GetOnlineMap(request.Name)
 
-	if c == nil {
+	if isNil(c) {
 		return nil, status.Error(codes.NotFound, request.Name+" not found.")
 	}
 
@@ -80,21 +123,35 @@ func (s *statsServer) GetStatsOnlineIpList(ctx context.Context, request *GetStat
 }
 
 func (s *statsServer) GetAllOnlineUsers(ctx context.Context, request *GetAllOnlineUsersRequest) (*GetAllOnlineUsersResponse, error) {
+	if err := s.checkRequest(request); err != nil {
+		return nil, err
+	}
 	return &GetAllOnlineUsersResponse{
 		Users: s.stats.GetAllOnlineUsers(),
 	}, nil
 }
 
+// Strip the prefix first so malformed names cannot have overlapping delimiters.
+func userEmail(name, suffix string) (string, bool) {
+	rest, ok := strings.CutPrefix(name, "user>>>")
+	if !ok {
+		return "", false
+	}
+	email, ok := strings.CutSuffix(rest, suffix)
+	return email, ok && email != ""
+}
+
 func (s *statsServer) GetUsersStats(ctx context.Context, request *GetUsersStatsRequest) (*GetUsersStatsResponse, error) {
+	if err := s.checkRequest(request); err != nil {
+		return nil, err
+	}
 	userMap := make(map[string]*UserStat)
 
 	s.stats.VisitOnlineMaps(func(name string, om feature_stats.OnlineMap) bool {
-		if om.Count() == 0 {
+		email, ok := userEmail(name, ">>>online")
+		if !ok || isNil(om) || om.Count() == 0 {
 			return true
 		}
-
-		_, rest, _ := strings.Cut(name, ">>>")
-		email, _, _ := strings.Cut(rest, ">>>")
 
 		user := &UserStat{Email: email}
 		om.ForEach(func(ip string, lastSeen int64) bool {
@@ -114,36 +171,22 @@ func (s *statsServer) GetUsersStats(ctx context.Context, request *GetUsersStatsR
 		for _, u := range userMap {
 			u.Traffic = &TrafficUserStat{}
 		}
-		const (
-			prefixUser     = "user>>>"
-			suffixUplink   = ">>>traffic>>>uplink"
-			suffixDownlink = ">>>traffic>>>downlink"
-		)
 		s.stats.VisitCounters(func(name string, c feature_stats.Counter) bool {
-			var email string
-			var isUplink bool
-
-			if strings.HasSuffix(name, suffixUplink) {
-				email = name[len(prefixUser) : len(name)-len(suffixUplink)]
-				isUplink = true
-			} else if strings.HasSuffix(name, suffixDownlink) {
-				email = name[len(prefixUser) : len(name)-len(suffixDownlink)]
-			} else {
-				return true
+			email, isUplink := userEmail(name, ">>>traffic>>>uplink")
+			if !isUplink {
+				var ok bool
+				email, ok = userEmail(name, ">>>traffic>>>downlink")
+				if !ok {
+					return true
+				}
 			}
 
 			u, ok := userMap[email]
-			if !ok {
+			if !ok || isNil(c) {
 				return true
 			}
 
-			var value int64
-			if request.Reset_ {
-				value = c.Set(0)
-			} else {
-				value = c.Value()
-			}
-
+			value := readCounter(c, request.Reset_)
 			if isUplink {
 				u.Traffic.Uplink = value
 			} else {
@@ -162,19 +205,16 @@ func (s *statsServer) GetUsersStats(ctx context.Context, request *GetUsersStatsR
 }
 
 func (s *statsServer) QueryStats(ctx context.Context, request *QueryStatsRequest) (*QueryStatsResponse, error) {
+	if err := s.checkRequest(request); err != nil {
+		return nil, err
+	}
 	response := &QueryStatsResponse{}
 
 	s.stats.VisitCounters(func(name string, c feature_stats.Counter) bool {
-		if strings.Contains(name, request.Pattern) {
-			var value int64
-			if request.Reset_ {
-				value = c.Set(0)
-			} else {
-				value = c.Value()
-			}
+		if strings.Contains(name, request.Pattern) && !isNil(c) {
 			response.Stat = append(response.Stat, &Stat{
 				Name:  name,
-				Value: value,
+				Value: readCounter(c, request.Reset_),
 			})
 		}
 		return true
@@ -184,6 +224,12 @@ func (s *statsServer) QueryStats(ctx context.Context, request *QueryStatsRequest
 }
 
 func (s *statsServer) GetSysStats(ctx context.Context, request *SysStatsRequest) (*SysStatsResponse, error) {
+	if request == nil {
+		return nil, status.Error(codes.InvalidArgument, "missing stats request")
+	}
+	if s == nil {
+		return nil, status.Error(codes.Unavailable, "stats server unavailable")
+	}
 	var rtm runtime.MemStats
 	runtime.ReadMemStats(&rtm)
 

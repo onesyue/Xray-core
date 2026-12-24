@@ -136,9 +136,13 @@ type LengthPacketWriter struct {
 }
 
 func (w *LengthPacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	length := mb.Len() // none of mb is nil
-	// fmt.Println("Write", length)
+	length := mb.Len()
+	if length > 0xffff {
+		buf.ReleaseMulti(mb)
+		return errors.New("packet exceeds 16-bit length")
+	}
 	if length == 0 {
+		buf.ReleaseMulti(mb)
 		return nil
 	}
 	defer func() {
@@ -146,11 +150,14 @@ func (w *LengthPacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	}()
 	w.cache = append(w.cache, byte(length>>8), byte(length))
 	for i, b := range mb {
+		if b == nil {
+			continue
+		}
 		w.cache = append(w.cache, b.Bytes()...)
 		b.Release()
 		mb[i] = nil
 	}
-	if _, err := w.Write(w.cache); err != nil {
+	if err := writeFrame(w.Writer, w.cache); err != nil {
 		return errors.New("failed to write a packet").Base(err)
 	}
 	return nil
@@ -173,7 +180,10 @@ func (r *LengthPacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		return nil, errors.New("failed to read packet length").Base(err)
 	}
 	length := int32(r.cache[0])<<8 | int32(r.cache[1])
-	// fmt.Println("Read", length)
+	return readPacketPayload(r.Reader, length, buf.New)
+}
+
+func readPacketPayload(reader io.Reader, length int32, newBuffer func() *buf.Buffer) (buf.MultiBuffer, error) {
 	mb := make(buf.MultiBuffer, 0, length/buf.Size+1)
 	for length > 0 {
 		size := length
@@ -181,11 +191,12 @@ func (r *LengthPacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 			size = buf.Size
 		}
 		length -= size
-		b := buf.New()
-		if _, err := b.ReadFullFrom(r.Reader, size); err != nil {
+		b := newBuffer()
+		mb = append(mb, b)
+		if _, err := b.ReadFullFrom(reader, size); err != nil {
+			buf.ReleaseMulti(mb)
 			return nil, errors.New("failed to read packet payload").Base(err)
 		}
-		mb = append(mb, b)
 	}
 	return mb, nil
 }

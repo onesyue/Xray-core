@@ -93,7 +93,10 @@ func (m *TypedSyncMap[K, V]) LoadOrStore(key K, value V) (actual V, loaded bool)
 // false after a constant number of calls.
 func (m *TypedSyncMap[K, V]) Range(f func(key K, value V) bool) {
 	m.syncMap.Range(func(key, value any) bool {
-		return f(key.(K), value.(V))
+		// A stored nil interface has no dynamic type to assert.
+		k, _ := key.(K)
+		v, _ := value.(V)
+		return f(k, v)
 	})
 }
 

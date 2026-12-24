@@ -2,12 +2,10 @@ package burst
 
 import (
 	"context"
-	"sync"
 
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/extension"
 	"github.com/xtls/xray-core/features/outbound"
@@ -19,20 +17,20 @@ type Observer struct {
 	config *Config
 	ctx    context.Context
 
-	statusLock sync.Mutex
-	hp         *HealthPing
-
-	finished *done.Instance
+	hp *HealthPing
 
 	ohm outbound.Manager
 }
 
 func (o *Observer) GetObservation(ctx context.Context) (proto.Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return &observatory.ObservationResult{Status: o.createResult()}, nil
 }
 
 func (o *Observer) Check(tag []string) {
-	o.hp.Check(tag)
+	_ = o.hp.Check(tag)
 }
 
 func (o *Observer) createResult() []*observatory.OutboundStatus {
@@ -40,20 +38,21 @@ func (o *Observer) createResult() []*observatory.OutboundStatus {
 	o.hp.access.Lock()
 	defer o.hp.access.Unlock()
 	for name, value := range o.hp.Results {
+		stats := value.Get()
 		status := observatory.OutboundStatus{
-			Alive:           value.getStatistics().All != value.getStatistics().Fail,
-			Delay:           value.getStatistics().Average.Milliseconds(),
+			Alive:           stats.All != stats.Fail,
+			Delay:           stats.Average.Milliseconds(),
 			LastErrorReason: "",
 			OutboundTag:     name,
 			LastSeenTime:    0,
 			LastTryTime:     0,
 			HealthPing: &observatory.HealthPingMeasurementResult{
-				All:       int64(value.getStatistics().All),
-				Fail:      int64(value.getStatistics().Fail),
-				Deviation: int64(value.getStatistics().Deviation),
-				Average:   int64(value.getStatistics().Average),
-				Max:       int64(value.getStatistics().Max),
-				Min:       int64(value.getStatistics().Min),
+				All:       int64(stats.All),
+				Fail:      int64(stats.Fail),
+				Deviation: int64(stats.Deviation),
+				Average:   int64(stats.Average),
+				Max:       int64(stats.Max),
+				Min:       int64(stats.Min),
 			},
 		}
 		result = append(result, &status)
@@ -67,7 +66,6 @@ func (o *Observer) Type() interface{} {
 
 func (o *Observer) Start() error {
 	if o.config != nil && len(o.config.SubjectSelector) != 0 {
-		o.finished = done.New()
 		o.hp.StartScheduler(func() ([]string, error) {
 			hs, ok := o.ohm.(outbound.HandlerSelector)
 			if !ok {
@@ -82,9 +80,8 @@ func (o *Observer) Start() error {
 }
 
 func (o *Observer) Close() error {
-	if o.finished != nil {
+	if o.hp != nil {
 		o.hp.StopScheduler()
-		return o.finished.Close()
 	}
 	return nil
 }

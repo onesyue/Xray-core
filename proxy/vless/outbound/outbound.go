@@ -5,6 +5,7 @@ import (
 	"context"
 	gotls "crypto/tls"
 	"encoding/base64"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -53,15 +54,25 @@ type Handler struct {
 	cone          bool
 	encryption    *encryption.ClientInstance
 	reverse       *Reverse
+	pre           *preConnector
+}
 
-	testpre  uint32
-	initpre  sync.Once
-	preConns chan *ConnExpire
+type preConnector struct {
+	workers uint32
+	once    sync.Once
+	ctx     context.Context
+	cancel  context.CancelFunc
+	conns   chan *preConnection
 }
 
 type ConnExpire struct {
 	Conn   stat.Connection
 	Expire time.Time
+}
+
+type preConnection struct {
+	ConnExpire
+	cancel context.CancelFunc
 }
 
 // New creates a new VLess outbound handler.
@@ -124,17 +135,17 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 			time.Sleep(2 * time.Second)
 			handler.reverse.Start()
 		}()
+	} else if a.Testpre > 0 {
+		handler.pre = newPreConnector(a.Testpre)
 	}
-
-	handler.testpre = a.Testpre
 
 	return handler, nil
 }
 
 // Close implements common.Closable.Close().
 func (h *Handler) Close() error {
-	if h.preConns != nil {
-		close(h.preConns)
+	if h.pre != nil {
+		h.pre.cancel()
 	}
 	if h.reverse != nil {
 		return h.reverse.Close()
@@ -142,11 +153,131 @@ func (h *Handler) Close() error {
 	return nil
 }
 
+func newPreConnector(workers uint32) *preConnector {
+	// Preconnections outlive individual requests and are owned by the handler.
+	ctx, cancel := context.WithCancel(context.Background())
+	return &preConnector{workers: workers, ctx: ctx, cancel: cancel, conns: make(chan *preConnection)}
+}
+
+func (p *preConnector) run(dialer internet.Dialer, dest net.Destination) {
+	ctx := xctx.ContextWithID(context.Background(), session.NewID())
+	// Keep a panicking dialer from stranding waiters without a producer.
+	defer func() {
+		if recover() != nil {
+			p.cancel()
+			errors.LogError(ctx, "pre-connect worker panicked")
+		}
+	}()
+	for p.ctx.Err() == nil {
+		// Some transports keep the dial context for the lifetime of the stream.
+		// Stop forwarding shutdown once the dial completes.
+		dialCtx, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(p.ctx, cancel)
+		conn, err := dialer.Dial(dialCtx, dest)
+		stop()
+		if err != nil {
+			cancel()
+			if p.ctx.Err() != nil {
+				return
+			}
+			errors.LogWarningInner(ctx, err, "pre-connect failed")
+			continue
+		}
+
+		// Ownership transfers only when a request accepts the connection.
+		ready := &preConnection{
+			ConnExpire: ConnExpire{Conn: conn, Expire: time.Now().Add(2 * time.Minute)},
+			cancel:     cancel,
+		}
+		select {
+		case <-p.ctx.Done():
+			cancel()
+			conn.Close()
+			return
+		case p.conns <- ready:
+		}
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+func (p *preConnector) take(ctx context.Context, dialer internet.Dialer, dest net.Destination) (*preConnection, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if p.ctx.Err() != nil {
+		return nil, errors.New("closed handler")
+	}
+	p.once.Do(func() {
+		for range p.workers {
+			go p.run(dialer, dest)
+		}
+	})
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-p.ctx.Done():
+			return nil, errors.New("closed handler")
+		case ready := <-p.conns:
+			if ctx.Err() == nil && p.ctx.Err() == nil && time.Now().Before(ready.Expire) {
+				return ready, nil
+			}
+			ready.cancel()
+			ready.Conn.Close()
+		}
+	}
+}
+
+// writeFirstPayload flushes the header and any accompanying data before
+// reporting the read result. A final read must not be followed by another copy.
+func writeFirstPayload(ctx context.Context, reader buf.Reader, writer buf.Writer, header *buf.BufferedWriter, vision bool) (done bool, err error) {
+	var readErr error
+	if r, ok := reader.(buf.TimeoutReader); ok {
+		var mb buf.MultiBuffer
+		mb, readErr = r.ReadMultiBufferTimeout(500 * time.Millisecond)
+		if !mb.IsEmpty() {
+			if err := writer.WriteMultiBuffer(mb); err != nil {
+				return false, err
+			}
+		} else {
+			buf.ReleaseMulti(mb)
+			if readErr != nil && readErr != buf.ErrReadTimeout && errors.Cause(readErr) != io.EOF {
+				return false, readErr
+			}
+			if readErr == buf.ErrReadTimeout && vision {
+				errors.LogInfo(ctx, "Insert padding with empty content to camouflage VLESS header")
+				if err := writer.WriteMultiBuffer(buf.MultiBuffer{nil}); err != nil {
+					return false, err
+				}
+			}
+		}
+	} else {
+		errors.LogDebug(ctx, "Reader is not timeout reader, will send out vless header separately from first payload")
+	}
+	if err := header.SetBuffered(false); err != nil {
+		return false, errors.New("failed to write A request payload").Base(err)
+	}
+	if readErr == nil || readErr == buf.ErrReadTimeout {
+		return false, nil
+	}
+	if errors.Cause(readErr) == io.EOF {
+		return true, nil
+	}
+	return false, readErr
+}
+
 // Process implements proxy.Outbound.Process().
 func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 {
+		return errors.New("target not specified")
+	}
 	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() && ob.Target.Address.String() != "v1.rvs.cool" {
+	if ob == nil || ob.Target.Address == nil || (!ob.Target.IsValid() && ob.Target.Address.String() != "v1.rvs.cool") {
 		return errors.New("target not specified")
 	}
 	ob.Name = "vless"
@@ -154,39 +285,14 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	rec := h.server
 	var conn stat.Connection
 
-	if h.testpre > 0 && h.reverse == nil {
-		h.initpre.Do(func() {
-			h.preConns = make(chan *ConnExpire)
-			for range h.testpre { // TODO: randomize
-				go func() {
-					defer func() { recover() }()
-					ctx := xctx.ContextWithID(context.Background(), session.NewID())
-					for {
-						conn, err := dialer.Dial(ctx, rec.Destination)
-						if err != nil {
-							errors.LogWarningInner(ctx, err, "pre-connect failed")
-							continue
-						}
-						h.preConns <- &ConnExpire{Conn: conn, Expire: time.Now().Add(time.Minute * 2)} // TODO: customize & randomize
-						time.Sleep(time.Millisecond * 200)                                             // TODO: customize & randomize
-					}
-				}()
-			}
-		})
-		for {
-			connTime := <-h.preConns
-			if connTime == nil {
-				return errors.New("closed handler")
-			}
-			if time.Now().Before(connTime.Expire) {
-				conn = connTime.Conn
-				break
-			}
-			connTime.Conn.Close()
+	if h.pre != nil {
+		ready, err := h.pre.take(ctx, dialer, rec.Destination)
+		if err != nil {
+			return err
 		}
-	}
-
-	if conn == nil {
+		defer ready.cancel()
+		conn = ready.Conn
+	} else {
 		if err := retry.ExponentialBackoff(5, 200).On(func() error {
 			var err error
 			conn, err = dialer.Dial(ctx, rec.Destination)
@@ -274,7 +380,11 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			} else {
 				return errors.New("XTLS only supports TLS and REALITY directly for now.")
 			}
-			input, rawInput = vless.AccessTLSBuffers(target)
+			var accessErr error
+			input, rawInput, accessErr = vless.AccessTLSBuffers(target)
+			if accessErr != nil {
+				return accessErr
+			}
 		default:
 			panic("unknown VLESS request command")
 		}
@@ -319,28 +429,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		if request.Command == protocol.RequestCommandMux && request.Port == 666 {
 			serverWriter = xudp.NewPacketWriter(serverWriter, target, xudp.GetGlobalID(ctx))
 		}
-		timeoutReader, ok := clientReader.(buf.TimeoutReader)
-		if ok {
-			multiBuffer, err1 := timeoutReader.ReadMultiBufferTimeout(time.Millisecond * 500)
-			if err1 == nil {
-				if err := serverWriter.WriteMultiBuffer(multiBuffer); err != nil {
-					return err // ...
-				}
-			} else if err1 != buf.ErrReadTimeout {
-				return err1
-			} else if requestAddons.Flow == vless.XRV {
-				mb := make(buf.MultiBuffer, 1)
-				errors.LogInfo(ctx, "Insert padding with empty content to camouflage VLESS header ", mb.Len())
-				if err := serverWriter.WriteMultiBuffer(mb); err != nil {
-					return err // ...
-				}
-			}
-		} else {
-			errors.LogDebug(ctx, "Reader is not timeout reader, will send out vless header separately from first payload")
-		}
-		// Flush; bufferWriter.WriteMultiBuffer now is bufferWriter.writer.WriteMultiBuffer
-		if err := bufferWriter.SetBuffered(false); err != nil {
-			return errors.New("failed to write A request payload").Base(err)
+		done, err := writeFirstPayload(ctx, clientReader, serverWriter, bufferWriter, requestAddons.Flow == vless.XRV)
+		if err != nil {
+			return err
 		}
 
 		if requestAddons.Flow == vless.XRV {
@@ -354,8 +445,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 				}
 			}
 		}
-		err := buf.Copy(clientReader, serverWriter, buf.UpdateActivity(timer))
-		if err != nil {
+		if done {
+			return nil
+		}
+		if err := buf.Copy(clientReader, serverWriter, buf.UpdateActivity(timer)); err != nil {
 			return errors.New("failed to transfer request payload").Base(err)
 		}
 

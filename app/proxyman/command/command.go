@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/xtls/xray-core/app/commander"
+	"github.com/xtls/xray-core/app/proxyman/internal/handlers"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/protocol"
@@ -28,14 +29,21 @@ type OutboundOperation interface {
 
 func getInbound(handler inbound.Handler) (proxy.Inbound, error) {
 	gi, ok := handler.(proxy.GetInbound)
-	if !ok {
+	if !ok || handlers.IsNil(gi) {
 		return nil, errors.New("can't get inbound proxy from handler.")
 	}
-	return gi.GetInbound(), nil
+	p := gi.GetInbound()
+	if handlers.IsNil(p) {
+		return nil, errors.New("缺少入站代理")
+	}
+	return p, nil
 }
 
 // ApplyInbound implements InboundOperation.
 func (op *AddUserOperation) ApplyInbound(ctx context.Context, handler inbound.Handler) error {
+	if op.GetUser() == nil || op.User.Account == nil {
+		return errors.New("缺少用户或账户配置")
+	}
 	p, err := getInbound(handler)
 	if err != nil {
 		return err
@@ -53,6 +61,9 @@ func (op *AddUserOperation) ApplyInbound(ctx context.Context, handler inbound.Ha
 
 // ApplyInbound implements InboundOperation.
 func (op *RemoveUserOperation) ApplyInbound(ctx context.Context, handler inbound.Handler) error {
+	if op == nil {
+		return errors.New("缺少用户操作")
+	}
 	p, err := getInbound(handler)
 	if err != nil {
 		return err
@@ -71,6 +82,9 @@ type handlerServer struct {
 }
 
 func (s *handlerServer) AddInbound(ctx context.Context, request *AddInboundRequest) (*AddInboundResponse, error) {
+	if request.GetInbound() == nil {
+		return nil, errors.New("缺少入站配置")
+	}
 	if err := core.AddInboundHandler(s.s, request.Inbound); err != nil {
 		return nil, err
 	}
@@ -79,10 +93,13 @@ func (s *handlerServer) AddInbound(ctx context.Context, request *AddInboundReque
 }
 
 func (s *handlerServer) RemoveInbound(ctx context.Context, request *RemoveInboundRequest) (*RemoveInboundResponse, error) {
-	return &RemoveInboundResponse{}, s.ihm.RemoveHandler(ctx, request.Tag)
+	return &RemoveInboundResponse{}, s.ihm.RemoveHandler(ctx, request.GetTag())
 }
 
 func (s *handlerServer) AlterInbound(ctx context.Context, request *AlterInboundRequest) (*AlterInboundResponse, error) {
+	if request.GetOperation() == nil {
+		return nil, errors.New("缺少入站操作")
+	}
 	rawOperation, err := request.Operation.GetInstance()
 	if err != nil {
 		return nil, errors.New("unknown operation").Base(err)
@@ -92,9 +109,9 @@ func (s *handlerServer) AlterInbound(ctx context.Context, request *AlterInboundR
 		return nil, errors.New("not an inbound operation")
 	}
 
-	handler, err := s.ihm.GetHandler(ctx, request.Tag)
+	handler, err := s.ihm.GetHandler(ctx, request.GetTag())
 	if err != nil {
-		return nil, errors.New("failed to get handler: ", request.Tag).Base(err)
+		return nil, errors.New("获取入站处理器失败").Base(err)
 	}
 
 	return &AlterInboundResponse{}, operation.ApplyInbound(ctx, handler)
@@ -123,9 +140,9 @@ func (s *handlerServer) ListInbounds(ctx context.Context, request *ListInboundsR
 }
 
 func (s *handlerServer) GetInboundUsers(ctx context.Context, request *GetInboundUserRequest) (*GetInboundUserResponse, error) {
-	handler, err := s.ihm.GetHandler(ctx, request.Tag)
+	handler, err := s.ihm.GetHandler(ctx, request.GetTag())
 	if err != nil {
-		return nil, errors.New("failed to get handler: ", request.Tag).Base(err)
+		return nil, errors.New("获取入站处理器失败").Base(err)
 	}
 	p, err := getInbound(handler)
 	if err != nil {
@@ -135,7 +152,7 @@ func (s *handlerServer) GetInboundUsers(ctx context.Context, request *GetInbound
 	if !ok {
 		return nil, errors.New("proxy is not a UserManager")
 	}
-	if len(request.Email) > 0 {
+	if len(request.GetEmail()) > 0 {
 		return &GetInboundUserResponse{Users: []*protocol.User{protocol.ToProtoUser(um.GetUser(ctx, request.Email))}}, nil
 	}
 	result := make([]*protocol.User, 0, 100)
@@ -147,9 +164,9 @@ func (s *handlerServer) GetInboundUsers(ctx context.Context, request *GetInbound
 }
 
 func (s *handlerServer) GetInboundUsersCount(ctx context.Context, request *GetInboundUserRequest) (*GetInboundUsersCountResponse, error) {
-	handler, err := s.ihm.GetHandler(ctx, request.Tag)
+	handler, err := s.ihm.GetHandler(ctx, request.GetTag())
 	if err != nil {
-		return nil, errors.New("failed to get handler: ", request.Tag).Base(err)
+		return nil, errors.New("获取入站处理器失败").Base(err)
 	}
 	p, err := getInbound(handler)
 	if err != nil {
@@ -163,6 +180,9 @@ func (s *handlerServer) GetInboundUsersCount(ctx context.Context, request *GetIn
 }
 
 func (s *handlerServer) AddOutbound(ctx context.Context, request *AddOutboundRequest) (*AddOutboundResponse, error) {
+	if request.GetOutbound() == nil {
+		return nil, errors.New("缺少出站配置")
+	}
 	if err := core.AddOutboundHandler(s.s, request.Outbound); err != nil {
 		return nil, err
 	}
@@ -170,10 +190,13 @@ func (s *handlerServer) AddOutbound(ctx context.Context, request *AddOutboundReq
 }
 
 func (s *handlerServer) RemoveOutbound(ctx context.Context, request *RemoveOutboundRequest) (*RemoveOutboundResponse, error) {
-	return &RemoveOutboundResponse{}, s.ohm.RemoveHandler(ctx, request.Tag)
+	return &RemoveOutboundResponse{}, s.ohm.RemoveHandler(ctx, request.GetTag())
 }
 
 func (s *handlerServer) AlterOutbound(ctx context.Context, request *AlterOutboundRequest) (*AlterOutboundResponse, error) {
+	if request.GetOperation() == nil {
+		return nil, errors.New("缺少出站操作")
+	}
 	rawOperation, err := request.Operation.GetInstance()
 	if err != nil {
 		return nil, errors.New("unknown operation").Base(err)
@@ -184,6 +207,9 @@ func (s *handlerServer) AlterOutbound(ctx context.Context, request *AlterOutboun
 	}
 
 	handler := s.ohm.GetHandler(request.Tag)
+	if handlers.IsNil(handler) {
+		return nil, errors.New("未找到出站处理器")
+	}
 	return &AlterOutboundResponse{}, operation.ApplyOutbound(ctx, handler)
 }
 

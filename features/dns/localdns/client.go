@@ -2,7 +2,9 @@ package localdns
 
 import (
 	"context"
+	stdnet "net"
 	"net/netip"
+	"strings"
 	"syscall"
 	"time"
 
@@ -29,14 +31,45 @@ func (*Client) Start() error { return nil }
 // Close implements common.Closable.
 func (*Client) Close() error { return nil }
 
+// Registration only appends. Copy the slice header under the registration
+// lock, then run callbacks without holding it.
+func dialerControllers() []func(string, string, syscall.RawConn) error {
+	internet.ControllersLock.Lock()
+	defer internet.ControllersLock.Unlock()
+	return internet.Controllers
+}
+
 // LookupIP implements Client.
 func (c *Client) LookupIP(host string, option dns.IPOption) ([]net.IP, uint32, error) {
+	return c.LookupIPContext(context.Background(), host, option)
+}
+
+// LookupIPContext resolves host within the caller's dial budget.
+func (c *Client) LookupIPContext(ctx context.Context, host string, option dns.IPOption) ([]net.IP, uint32, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	if c == nil {
+		return nil, 0, errors.New("nil local DNS client")
+	}
+	if strings.TrimSpace(host) == "" {
+		return nil, 0, &stdnet.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	}
+
 	var ips []net.IP
 	var err error
-	if len(internet.Controllers) > 0 {
-		ips, err = c.r.LookupIP(context.Background(), "ip", host)
-	} else {
+	if len(dialerControllers()) > 0 {
+		if c.r == nil {
+			return nil, 0, errors.New("missing local DNS resolver")
+		}
+		ips, err = c.r.LookupIP(ctx, "ip", host)
+	} else if ctx.Done() == nil {
 		ips, err = net.LookupIP(host)
+	} else {
+		ips, err = stdnet.DefaultResolver.LookupIP(ctx, "ip", host)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, 0, ctxErr
 	}
 	if err != nil {
 		return nil, 0, err
@@ -82,7 +115,7 @@ func New() *Client {
 		Timeout: time.Second * 16,
 		Control: func(network, address string, c syscall.RawConn) error {
 			var errs []error
-			for _, ctl := range internet.Controllers {
+			for _, ctl := range dialerControllers() {
 				if err := ctl(network, address, c); err != nil {
 					errs = append(errs, err)
 				}

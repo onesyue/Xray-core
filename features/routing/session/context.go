@@ -17,7 +17,7 @@ type Context struct {
 
 // GetInboundTag implements routing.Context.
 func (ctx *Context) GetInboundTag() string {
-	if ctx.Inbound == nil {
+	if ctx == nil || ctx.Inbound == nil {
 		return ""
 	}
 	return ctx.Inbound.Tag
@@ -25,11 +25,11 @@ func (ctx *Context) GetInboundTag() string {
 
 // GetSourceIPs implements routing.Context.
 func (ctx *Context) GetSourceIPs() []net.IP {
-	if ctx.Inbound == nil || !ctx.Inbound.Source.IsValid() {
+	if ctx == nil || ctx.Inbound == nil || !ctx.Inbound.Source.IsValid() {
 		return nil
 	}
 
-	if ctx.Inbound.Source.Address.Family().IsIP() {
+	if ctx.Inbound.Source.Address != nil && ctx.Inbound.Source.Address.Family().IsIP() {
 		return []net.IP{ctx.Inbound.Source.Address.IP()}
 	}
 
@@ -38,7 +38,7 @@ func (ctx *Context) GetSourceIPs() []net.IP {
 
 // GetSourcePort implements routing.Context.
 func (ctx *Context) GetSourcePort() net.Port {
-	if ctx.Inbound == nil || !ctx.Inbound.Source.IsValid() {
+	if ctx == nil || ctx.Inbound == nil || !ctx.Inbound.Source.IsValid() {
 		return 0
 	}
 	return ctx.Inbound.Source.Port
@@ -46,11 +46,11 @@ func (ctx *Context) GetSourcePort() net.Port {
 
 // GetTargetIPs implements routing.Context.
 func (ctx *Context) GetTargetIPs() []net.IP {
-	if ctx.Outbound == nil || !ctx.Outbound.Target.IsValid() {
+	if ctx == nil || ctx.Outbound == nil || !ctx.Outbound.Target.IsValid() {
 		return nil
 	}
 
-	if ctx.Outbound.Target.Address.Family().IsIP() {
+	if ctx.Outbound.Target.Address != nil && ctx.Outbound.Target.Address.Family().IsIP() {
 		return []net.IP{ctx.Outbound.Target.Address.IP()}
 	}
 
@@ -59,7 +59,7 @@ func (ctx *Context) GetTargetIPs() []net.IP {
 
 // GetTargetPort implements routing.Context.
 func (ctx *Context) GetTargetPort() net.Port {
-	if ctx.Outbound == nil || !ctx.Outbound.Target.IsValid() {
+	if ctx == nil || ctx.Outbound == nil || !ctx.Outbound.Target.IsValid() {
 		return 0
 	}
 	return ctx.Outbound.Target.Port
@@ -67,11 +67,11 @@ func (ctx *Context) GetTargetPort() net.Port {
 
 // GetLocalIPs implements routing.Context.
 func (ctx *Context) GetLocalIPs() []net.IP {
-	if ctx.Inbound == nil || !ctx.Inbound.Local.IsValid() {
+	if ctx == nil || ctx.Inbound == nil || !ctx.Inbound.Local.IsValid() {
 		return nil
 	}
 
-	if ctx.Inbound.Local.Address.Family().IsIP() {
+	if ctx.Inbound.Local.Address != nil && ctx.Inbound.Local.Address.Family().IsIP() {
 		return []net.IP{ctx.Inbound.Local.Address.IP()}
 	}
 
@@ -80,7 +80,7 @@ func (ctx *Context) GetLocalIPs() []net.IP {
 
 // GetLocalPort implements routing.Context.
 func (ctx *Context) GetLocalPort() net.Port {
-	if ctx.Inbound == nil || !ctx.Inbound.Local.IsValid() {
+	if ctx == nil || ctx.Inbound == nil || !ctx.Inbound.Local.IsValid() {
 		return 0
 	}
 	return ctx.Inbound.Local.Port
@@ -88,16 +88,16 @@ func (ctx *Context) GetLocalPort() net.Port {
 
 // GetTargetDomain implements routing.Context.
 func (ctx *Context) GetTargetDomain() string {
-	if ctx.Outbound == nil || !ctx.Outbound.Target.IsValid() {
+	if ctx == nil || ctx.Outbound == nil || !ctx.Outbound.Target.IsValid() {
 		return ""
 	}
 	dest := ctx.Outbound.RouteTarget
-	if dest.IsValid() && dest.Address.Family().IsDomain() {
+	if dest.IsValid() && dest.Address != nil && dest.Address.Family().IsDomain() {
 		return dest.Address.Domain()
 	}
 
 	dest = ctx.Outbound.Target
-	if !dest.Address.Family().IsDomain() {
+	if dest.Address == nil || !dest.Address.Family().IsDomain() {
 		return ""
 	}
 	return dest.Address.Domain()
@@ -105,7 +105,7 @@ func (ctx *Context) GetTargetDomain() string {
 
 // GetNetwork implements routing.Context.
 func (ctx *Context) GetNetwork() net.Network {
-	if ctx.Outbound == nil {
+	if ctx == nil || ctx.Outbound == nil {
 		return net.Network_Unknown
 	}
 	return ctx.Outbound.Target.Network
@@ -113,7 +113,7 @@ func (ctx *Context) GetNetwork() net.Network {
 
 // GetProtocol implements routing.Context.
 func (ctx *Context) GetProtocol() string {
-	if ctx.Content == nil {
+	if ctx == nil || ctx.Content == nil {
 		return ""
 	}
 	return ctx.Content.Protocol
@@ -121,7 +121,7 @@ func (ctx *Context) GetProtocol() string {
 
 // GetUser implements routing.Context.
 func (ctx *Context) GetUser() string {
-	if ctx.Inbound == nil || ctx.Inbound.User == nil {
+	if ctx == nil || ctx.Inbound == nil || ctx.Inbound.User == nil {
 		return ""
 	}
 	return ctx.Inbound.User.Email
@@ -129,7 +129,7 @@ func (ctx *Context) GetUser() string {
 
 // GetVlessRoute implements routing.Context.
 func (ctx *Context) GetVlessRoute() net.Port {
-	if ctx.Inbound == nil {
+	if ctx == nil || ctx.Inbound == nil {
 		return 0
 	}
 	return ctx.Inbound.VlessRoute
@@ -137,7 +137,7 @@ func (ctx *Context) GetVlessRoute() net.Port {
 
 // GetAttributes implements routing.Context.
 func (ctx *Context) GetAttributes() map[string]string {
-	if ctx.Content == nil {
+	if ctx == nil || ctx.Content == nil {
 		return nil
 	}
 	return ctx.Content.Attributes
@@ -145,7 +145,7 @@ func (ctx *Context) GetAttributes() map[string]string {
 
 // GetSkipDNSResolve implements routing.Context.
 func (ctx *Context) GetSkipDNSResolve() bool {
-	if ctx.Content == nil {
+	if ctx == nil || ctx.Content == nil {
 		return false
 	}
 	return ctx.Content.SkipDNSResolve
@@ -153,8 +153,13 @@ func (ctx *Context) GetSkipDNSResolve() bool {
 
 // AsRoutingContext creates a context from context.context with session info.
 func AsRoutingContext(ctx context.Context) routing.Context {
-	outbounds := session.OutboundsFromContext(ctx)
-	ob := outbounds[len(outbounds)-1]
+	if ctx == nil {
+		return &Context{}
+	}
+	var ob *session.Outbound
+	if outbounds := session.OutboundsFromContext(ctx); len(outbounds) > 0 {
+		ob = outbounds[len(outbounds)-1]
+	}
 	return &Context{
 		Inbound:  session.InboundFromContext(ctx),
 		Outbound: ob,

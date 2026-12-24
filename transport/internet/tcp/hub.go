@@ -3,7 +3,10 @@ package tcp
 import (
 	"context"
 	gotls "crypto/tls"
+	stderrors "errors"
+	stdnet "net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	goreality "github.com/xtls/reality"
@@ -18,29 +21,31 @@ import (
 
 // Listener is an internet.Listener that listens for TCP connections.
 type Listener struct {
-	listener      net.Listener
-	tlsConfig     *gotls.Config
-	realityConfig *goreality.Config
-	authConfig    internet.ConnectionAuthenticator
-	config        *Config
-	addConn       internet.ConnHandler
+	fallbackContext context.Context
+	cancelFallback  context.CancelFunc
+	listener        net.Listener
+	closed          atomic.Bool
+	tlsConfig       *gotls.Config
+	realityConfig   *goreality.Config
+	authConfig      internet.ConnectionAuthenticator
+	addConn         internet.ConnHandler
 }
 
 // ListenTCP creates a new Listener based on configurations.
 func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSettings *internet.MemoryStreamConfig, handler internet.ConnHandler) (internet.Listener, error) {
+	tcpSettings, auth, err := parseTCPSettings(streamSettings)
+	if err != nil {
+		return nil, err
+	}
 	l := &Listener{
-		addConn: handler,
+		addConn:    handler,
+		authConfig: auth,
 	}
-	tcpSettings := streamSettings.ProtocolSettings.(*Config)
-	l.config = tcpSettings
-	if l.config != nil {
-		if streamSettings.SocketSettings == nil {
-			streamSettings.SocketSettings = &internet.SocketConfig{}
-		}
-		streamSettings.SocketSettings.AcceptProxyProtocol = l.config.AcceptProxyProtocol || streamSettings.SocketSettings.AcceptProxyProtocol
+	if streamSettings.SocketSettings == nil {
+		streamSettings.SocketSettings = &internet.SocketConfig{}
 	}
+	streamSettings.SocketSettings.AcceptProxyProtocol = tcpSettings.AcceptProxyProtocol || streamSettings.SocketSettings.AcceptProxyProtocol
 	var listener net.Listener
-	var err error
 	var addr net.Addr
 	if port == net.Port(0) { // unix
 		addr = &net.UnixAddr{Name: address.Domain(), Net: "unix"}
@@ -71,18 +76,11 @@ func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSe
 		go goreality.DetectPostHandshakeRecordsLens(l.realityConfig)
 	}
 
-	if tcpSettings.HeaderSettings != nil {
-		headerConfig, err := tcpSettings.HeaderSettings.GetInstance()
-		if err != nil {
-			return nil, errors.New("invalid header settings").Base(err)
-		}
-		auth, err := internet.CreateConnectionAuthenticator(headerConfig)
-		if err != nil {
-			return nil, errors.New("invalid header settings.").Base(err)
-		}
-		l.authConfig = auth
+	// Default listeners keep their historical lifetime behavior. Only the new
+	// opt-in fallback waits need cancellation while the handler owns the socket.
+	if l.realityConfig != nil && (l.realityConfig.LimitFallbackUpload.BytesPerSec != 0 || l.realityConfig.LimitFallbackDownload.BytesPerSec != 0) {
+		l.fallbackContext, l.cancelFallback = context.WithCancel(ctx)
 	}
-
 	go l.keepAccepting()
 	return l, nil
 }
@@ -91,22 +89,28 @@ func (v *Listener) keepAccepting() {
 	for {
 		conn, err := v.listener.Accept()
 		if err != nil {
-			errStr := err.Error()
-			if strings.Contains(errStr, "closed") {
+			// A mask may return a closed-pipe error for just one peer.
+			if v.closed.Load() || stderrors.Is(err, stdnet.ErrClosed) {
 				break
 			}
 			errors.LogWarningInner(context.Background(), err, "failed to accepted raw connections")
-			if strings.Contains(errStr, "too many") {
+			if strings.Contains(err.Error(), "too many") {
 				time.Sleep(time.Millisecond * 500)
 			}
 			continue
 		}
+		internet.SetTCPQuickAck(conn)
 
 		go func() {
 			if v.tlsConfig != nil {
 				conn = tls.Server(conn, v.tlsConfig)
 			} else if v.realityConfig != nil {
-				if conn, err = reality.Server(conn, v.realityConfig); err != nil {
+				if v.fallbackContext != nil {
+					conn, err = reality.ServerContext(v.fallbackContext, conn, v.realityConfig)
+				} else {
+					conn, err = reality.Server(conn, v.realityConfig)
+				}
+				if err != nil {
 					errors.LogInfo(context.Background(), err.Error())
 					return
 				}
@@ -126,6 +130,10 @@ func (v *Listener) Addr() net.Addr {
 
 // Close implements internet.Listener.Close.
 func (v *Listener) Close() error {
+	v.closed.Store(true)
+	if v.cancelFallback != nil {
+		v.cancelFallback()
+	}
 	return v.listener.Close()
 }
 

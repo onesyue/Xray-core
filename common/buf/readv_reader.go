@@ -20,15 +20,25 @@ func (s *allocStrategy) Current() uint32 {
 	return s.current
 }
 
+const maxReadVBuffers = 16
+
 func (s *allocStrategy) Adjust(n uint32) {
 	if n >= s.current {
-		s.current *= 2
+		if s.current <= 1 {
+			if n == 0 {
+				s.current = 1
+				return
+			}
+			s.current = 4
+		} else {
+			s.current *= 2
+		}
 	} else {
 		s.current = n
 	}
 
-	if s.current > 8 {
-		s.current = 8
+	if s.current > maxReadVBuffers {
+		s.current = maxReadVBuffers
 	}
 
 	if s.current == 0 {

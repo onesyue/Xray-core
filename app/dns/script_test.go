@@ -9,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	featureDNS "github.com/xtls/xray-core/features/dns"
+	"google.golang.org/protobuf/proto"
 )
 
 type scriptNameServer struct {
@@ -94,7 +96,7 @@ end
 			}
 			defer engine.close()
 
-			ips, ttl, err := engine.query("good.example", option)
+			ips, ttl, err := engine.query(t.Context(), "good.example", option)
 			switch {
 			case tc.wantErr != nil:
 				if err != tc.wantErr {
@@ -116,7 +118,7 @@ end
 				}
 			}
 
-			ips, calls, err := engine.query("count.example", option)
+			ips, calls, err := engine.query(t.Context(), "count.example", option)
 			if err != nil || calls != tc.wantCalls || len(ips) != 1 || !ips[0].Equal(wantIP) {
 				t.Fatalf("next query = %v, calls %d, %v; want %v, calls %d", ips, calls, err, wantIP, tc.wantCalls)
 			}
@@ -125,7 +127,21 @@ end
 }
 
 func TestDNSScriptGeoIPFallback(t *testing.T) {
-	t.Setenv("xray.location.asset", filepath.Join("..", "..", "resources"))
+	// Keep the matcher and fallback test independent of installed country data.
+	dir := t.TempDir()
+	t.Setenv("xray.location.asset", dir)
+	matched := net.IP{192, 0, 2, 1}
+	other := net.IP{192, 0, 2, 2}
+	replacement := net.IP{192, 0, 2, 3}
+	data, err := proto.Marshal(&geodata.GeoIPList{Entry: []*geodata.GeoIP{{
+		Code: "RU", Cidr: []*geodata.CIDR{{Ip: matched, Prefix: 32}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, geodata.DefaultGeoIPDat), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	script := `
 local servers = require("xray.dns").Servers
 local ru_ips = require("xray.geodata").BuildIPMatcher("geoip:ru")
@@ -152,14 +168,14 @@ end
 	primary := &scriptNameServer{
 		name: "primary",
 		answers: map[string]net.IP{
-			"ru.example":    net.ParseIP("2a02:6b8::feed:0ff"),
-			"other.example": net.ParseIP("127.0.0.1"),
+			"ru.example":    matched,
+			"other.example": other,
 		},
 		ttl: 30,
 	}
 	fallback := &scriptNameServer{
 		name:    "fallback",
-		answers: map[string]net.IP{"other.example": net.ParseIP("9.9.9.9")},
+		answers: map[string]net.IP{"other.example": replacement},
 		ttl:     60,
 	}
 	option := featureDNS.IPOption{IPv4Enable: true, IPv6Enable: true}
@@ -191,15 +207,15 @@ end
 		ip     net.IP
 		ttl    uint32
 	}{
-		{"Ru.Example.", net.ParseIP("2a02:6b8::feed:0ff"), 30},
-		{"other.example", net.ParseIP("9.9.9.9"), 60},
+		{"Ru.Example.", matched, 30},
+		{"other.example", replacement, 60},
 	} {
 		ips, ttl, err := server.LookupIP(tc.domain, option)
 		if err != nil {
 			t.Fatalf("LookupIP(%q): %v", tc.domain, err)
 		}
 		if ttl != tc.ttl || len(ips) != 1 || !ips[0].Equal(tc.ip) {
-			t.Fatalf("LookupIP(%q) = %v, TTL %d; want %v, TTL %d", tc.domain, ips, ttl, tc.ip, tc.ttl)
+			t.Fatalf("unexpected fallback result for %q, TTL %d, want %d", tc.domain, ttl, tc.ttl)
 		}
 	}
 	if primary.calls != 2 || fallback.calls != 1 {
@@ -265,7 +281,7 @@ func TestDNSScriptProgramSnapshot(t *testing.T) {
 	if err := engine.start(&DNS{ctx: context.Background()}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := engine.query("example.com", featureDNS.IPOption{}); err == nil || !strings.Contains(err.Error(), "compiled") {
+	if _, _, err := engine.query(t.Context(), "example.com", featureDNS.IPOption{}); err == nil || !strings.Contains(err.Error(), "compiled") {
 		t.Fatalf("query error = %v, want compiled", err)
 	}
 }

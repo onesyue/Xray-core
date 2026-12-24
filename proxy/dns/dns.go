@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -23,17 +24,61 @@ import (
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
+// DiagnosticSnapshot counts incoming messages and their outcomes. Answered
+// includes empty and negative IP replies. Forwarded counts successful upstream
+// writes (direct rules and own links). Fallbacks counts non-IP hijack requests
+// answered by the reject policy. Canceled lookups can have no final outcome.
+type DiagnosticSnapshot struct {
+	Queries, Malformed, Dropped, Rejected               uint64
+	Answered, QueryErrors                               uint64
+	Forwarded, ForwardErrors, Fallbacks, FallbackErrors uint64
+}
+
+type diagnosticKey struct{}
+type diagnosticCounters struct {
+	queries, malformed, dropped, rejected               atomic.Uint64
+	answered, queryErrors                               atomic.Uint64
+	forwarded, forwardErrors, fallbacks, fallbackErrors atomic.Uint64
+}
+
+// WithDiagnostics enables counters for ctx and its descendants. Only numeric
+// totals are retained, independently of the handler and other contexts.
+func WithDiagnostics(ctx context.Context) (context.Context, func() DiagnosticSnapshot) {
+	d := new(diagnosticCounters)
+	return context.WithValue(ctx, diagnosticKey{}, d), func() DiagnosticSnapshot {
+		return DiagnosticSnapshot{
+			Queries: d.queries.Load(), Malformed: d.malformed.Load(), Dropped: d.dropped.Load(), Rejected: d.rejected.Load(),
+			Answered: d.answered.Load(), QueryErrors: d.queryErrors.Load(),
+			Forwarded: d.forwarded.Load(), ForwardErrors: d.forwardErrors.Load(),
+			Fallbacks: d.fallbacks.Load(), FallbackErrors: d.fallbackErrors.Load(),
+		}
+	}
+}
+
+func recordResult(err error, success, failure *atomic.Uint64) {
+	if err != nil {
+		failure.Add(1)
+	} else {
+		success.Add(1)
+	}
+}
+
 func init() {
 	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
+		cfg := config.(*Config)
+		if cfg == nil {
+			return nil, errors.New("missing DNS config")
+		}
 		h := new(Handler)
 		if err := core.RequireFeatures(ctx, func(dnsClient dns.Client, policyManager policy.Manager) error {
 			core.OptionalFeatures(ctx, func(fdns dns.FakeDNSEngine) {
 				h.fdns = fdns
 			})
-			return h.Init(config.(*Config), dnsClient, policyManager)
+			return h.Init(cfg, dnsClient, policyManager)
 		}); err != nil {
 			return nil, err
 		}
@@ -81,6 +126,12 @@ type Handler struct {
 }
 
 func (h *Handler) Init(config *Config, dnsClient dns.Client, policyManager policy.Manager) error {
+	if err := config.Validate(); err != nil {
+		return err
+	}
+	if dnsClient == nil || policyManager == nil {
+		return errors.New("missing DNS client or policy manager")
+	}
 	h.client = dnsClient
 	h.timeout = policyManager.ForLevel(config.UserLevel).Timeouts.ConnectionIdle
 
@@ -123,13 +174,20 @@ func parseQuery(b []byte) (id uint16, qType dnsmessage.Type, domain string, ok b
 	var parser dnsmessage.Parser
 	header, err := parser.Start(b)
 	if err != nil {
-		errors.LogInfoInner(context.Background(), err, "parser start")
+		return
+	}
+	if header.Response {
 		return
 	}
 	id = header.ID
 	q, err := parser.Question()
 	if err != nil {
-		errors.LogInfoInner(context.Background(), err, "question")
+		return
+	}
+	// Rules and local replies describe exactly one question. Check section
+	// boundaries without unpacking resource data (including EDNS options).
+	if parser.SkipQuestion() != dnsmessage.ErrSectionDone || parser.SkipAllAnswers() != nil ||
+		parser.SkipAllAuthorities() != nil || parser.SkipAllAdditionals() != nil {
 		return
 	}
 	qType = q.Type
@@ -151,14 +209,68 @@ func (h *Handler) applyRules(qType dnsmessage.Type, domain string) (RuleAction, 
 	return RuleAction_Return, dnsmessage.RCodeSuccess
 }
 
+// Local lookups, rule replies and upstream responses share a single link.
+// LookupIP can finish after cancellation, even after Process has returned.
+type responseWriter struct {
+	mu     sync.Mutex
+	ctx    context.Context
+	writer dns_proto.MessageWriter
+}
+
+func (w *responseWriter) WriteMessage(b *buf.Buffer) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.ctx.Err(); err != nil {
+		b.Release()
+		return err
+	}
+	return w.writer.WriteMessage(b)
+}
+
+// After cancellation new responses are rejected under mu. Only an in-flight
+// write can still be stuck behind a full downstream pipe.
+func (w *responseWriter) unblock(out buf.Writer) {
+	if w.mu.TryLock() {
+		w.mu.Unlock()
+		return
+	}
+	// A wrapper's Close may flush under the blocked write's lock. Reach the
+	// underlying writer directly, bounding traversal in case of a cycle.
+	for range 16 {
+		switch v := out.(type) {
+		case *buf.EndpointOverrideWriter:
+			out = v.Writer
+		case interface{ UnwrapWriter() buf.Writer }:
+			out = v.UnwrapWriter()
+		case *pipe.Writer:
+			// Interrupt would discard already queued responses.
+			_ = v.Close()
+			return
+		case common.Interruptible:
+			v.Interrupt()
+			return
+		case net.Conn:
+			_ = v.Close()
+			return
+		default:
+			return
+		}
+	}
+}
+
 // Process implements proxy.Outbound.
 func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.Dialer) error {
+	if err := ctx.Err(); err != nil && !session.TimeoutOnlyFromContext(ctx) {
+		return err
+	}
 	outbounds := session.OutboundsFromContext(ctx)
-	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() {
+	if len(outbounds) == 0 {
 		return errors.New("invalid outbound")
 	}
-	ob.Name = "dns"
+	ob := outbounds[len(outbounds)-1]
+	if ob == nil || (ob.Target.Network != net.Network_TCP && ob.Target.Network != net.Network_UDP) {
+		return errors.New("invalid outbound")
+	}
 
 	srcNetwork := ob.Target.Network
 
@@ -173,13 +285,30 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		dest.Port = h.rewriteServer.Port
 	}
 
-	errors.LogInfo(ctx, "handling DNS traffic to ", dest)
+	if (dest.Network != net.Network_TCP && dest.Network != net.Network_UDP) || dest.Address == nil || dest.Port == 0 {
+		return errors.New("invalid DNS destination")
+	}
+	if dest.Address.Family().IsDomain() && (dest.Address.Domain() == "" || strings.ContainsAny(dest.Address.Domain(), " \t\r\n\x00")) {
+		return errors.New("invalid DNS destination")
+	}
+	if link == nil || link.Reader == nil || link.Writer == nil {
+		return errors.New("invalid DNS link")
+	}
+	ob.Name = "dns"
+	diag, _ := ctx.Value(diagnosticKey{}).(*diagnosticCounters)
+	if session.TimeoutOnlyFromContext(ctx) {
+		ctx = context.WithoutCancel(ctx)
+	}
+	ctx, cancel := context.WithCancel(ctx)
 
 	conn := &outboundConn{
 		dialer: func() (stat.Connection, error) {
+			if d == nil {
+				return nil, errors.New("missing DNS dialer")
+			}
 			return d.Dial(ctx, dest)
 		},
-		connReady: make(chan struct{}, 1),
+		connReady: make(chan struct{}),
 	}
 
 	var reader dns_proto.MessageReader
@@ -214,17 +343,25 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		}
 	}
 
-	if session.TimeoutOnlyFromContext(ctx) {
-		ctx = context.Background()
-	}
-
-	ctx, cancel := context.WithCancel(ctx)
+	responses := &responseWriter{ctx: ctx, writer: writer}
+	defer func() {
+		cancel()
+		responses.unblock(link.Writer)
+	}()
 	terminate := func() {
 		cancel()
-		conn.Close()
+		_ = conn.Close()
 	}
 	timer := signal.CancelAfterInactivity(ctx, terminate, h.timeout)
 	defer timer.SetTimeout(0)
+
+	forward := func(b *buf.Buffer) error {
+		err := connWriter.WriteMessage(b)
+		if diag != nil {
+			recordResult(err, &diag.forwarded, &diag.forwardErrors)
+		}
+		return err
+	}
 
 	request := func() error {
 		defer timer.SetTimeout(0)
@@ -236,11 +373,18 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			if err != nil {
 				return err
 			}
+			if err := ctx.Err(); err != nil {
+				b.Release()
+				return err
+			}
 
 			timer.Update()
+			if diag != nil {
+				diag.queries.Add(1)
+			}
 
 			if h.isOwnLink(ctx) {
-				if err := connWriter.WriteMessage(b); err != nil {
+				if err := forward(b); err != nil {
 					return err
 				}
 				continue
@@ -248,6 +392,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 
 			id, qType, domain, ok := parseQuery(b.Bytes())
 			if !ok {
+				if diag != nil {
+					diag.malformed.Add(1)
+				}
 				b.Release()
 				continue
 			}
@@ -256,29 +403,38 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			switch action {
 			case RuleAction_Drop:
 				b.Release()
-				errors.LogInfo(ctx, "blocked type ", qType, " query for domain ", domain)
+				if diag != nil {
+					diag.dropped.Add(1)
+				}
 			case RuleAction_Return:
 				b.Release()
-				errors.LogInfo(ctx, "rejected type ", qType, " query for domain ", domain)
-				if err := h.rejectNonIPQuery(id, qType, domain, writer, rCode); err != nil {
+				err := h.rejectNonIPQuery(id, qType, domain, responses, rCode)
+				if diag != nil {
+					recordResult(err, &diag.rejected, &diag.queryErrors)
+				}
+				if err != nil {
 					return err
 				}
 			case RuleAction_Hijack:
 				b.Release()
 				if qType != dnsmessage.TypeA && qType != dnsmessage.TypeAAAA {
-					errors.LogError(ctx, "can only hijack A/AAAA records")
-					if err := h.rejectNonIPQuery(id, qType, domain, writer, rCode); err != nil {
+					err := h.rejectNonIPQuery(id, qType, domain, responses, rCode)
+					if diag != nil {
+						recordResult(err, &diag.fallbacks, &diag.fallbackErrors)
+					}
+					if err != nil {
 						return err
 					}
 				} else {
-					go h.handleIPQuery(id, qType, domain, writer, timer)
+					go h.handleIPQuery(ctx, id, qType, domain, responses, timer, diag)
 				}
 			case RuleAction_Direct:
-				if err := connWriter.WriteMessage(b); err != nil {
+				if err := forward(b); err != nil {
 					return err
 				}
 			default:
-				panic("unknown rule action")
+				b.Release()
+				return errors.New("invalid DNS rule action")
 			}
 		}
 	}
@@ -297,20 +453,25 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 
 			timer.Update()
 
-			if err := writer.WriteMessage(b); err != nil {
+			if err := responses.WriteMessage(b); err != nil {
 				return err
 			}
 		}
 	}
 
 	if err := task.Run(ctx, request, response); err != nil {
+		terminate()
+		_ = common.Interrupt(link.Reader)
 		return errors.New("connection ends").Base(err)
 	}
 
 	return nil
 }
 
-func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string, writer dns_proto.MessageWriter, timer *signal.ActivityTimer) {
+func (h *Handler) handleIPQuery(ctx context.Context, id uint16, qType dnsmessage.Type, domain string, writer dns_proto.MessageWriter, timer *signal.ActivityTimer, diag *diagnosticCounters) {
+	if ctx.Err() != nil {
+		return
+	}
 	var ips []net.IP
 	var ttl uint32
 	var err error
@@ -330,9 +491,15 @@ func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string,
 		})
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
 	rCode := dns.RCodeFromError(err)
-	if rCode == 0 && len(ips) == 0 && !go_errors.Is(err, dns.ErrEmptyResponse) {
-		errors.LogInfoInner(context.Background(), err, "ip query")
+	// Even the smallest A answer needs a 10-byte header and 4 data bytes.
+	if len(ips) > buf.Size/14 || (rCode == 0 && len(ips) == 0 && !go_errors.Is(err, dns.ErrEmptyResponse)) {
+		if diag != nil {
+			diag.queryErrors.Add(1)
+		}
 		return
 	}
 
@@ -348,11 +515,17 @@ func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string,
 	})
 	builder.EnableCompression()
 	common.Must(builder.StartQuestions())
-	common.Must(builder.Question(dnsmessage.Question{
+	if err := builder.Question(dnsmessage.Question{
 		Name:  dnsmessage.MustNewName(domain),
 		Class: dnsmessage.ClassINET,
 		Type:  qType,
-	}))
+	}); err != nil {
+		if diag != nil {
+			diag.queryErrors.Add(1)
+		}
+		b.Release()
+		return
+	}
 	common.Must(builder.StartAnswers())
 
 	rHeader := dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName(domain), Class: dnsmessage.ClassINET, TTL: ttl}
@@ -377,22 +550,26 @@ func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string,
 		}
 	}
 	msgBytes, err := builder.Finish()
-	if err != nil {
-		errors.LogInfoInner(context.Background(), err, "pack message")
+	if err != nil || len(msgBytes) > len(rawBytes) {
+		if diag != nil {
+			diag.queryErrors.Add(1)
+		}
 		b.Release()
-		timer.SetTimeout(0)
-		return
-	}
-	if len(msgBytes) > buf.Size {
-		b.Release()
-		timer.SetTimeout(0)
-		errors.LogError(context.Background(), "DNS response message too large")
+		if timer != nil {
+			timer.SetTimeout(0)
+		}
+		if len(msgBytes) > buf.Size {
+			errors.LogError(context.Background(), "DNS response message too large")
+		}
 		return
 	}
 	b.Resize(0, int32(len(msgBytes)))
 
-	if err := writer.WriteMessage(b); err != nil {
-		errors.LogInfoInner(context.Background(), err, "write IP answer")
+	err = writer.WriteMessage(b)
+	if diag != nil {
+		recordResult(err, &diag.answered, &diag.queryErrors)
+	}
+	if err != nil && timer != nil {
 		timer.SetTimeout(0)
 	}
 }
@@ -420,91 +597,97 @@ func (h *Handler) rejectNonIPQuery(id uint16, qType dnsmessage.Type, domain stri
 		Type:  qType,
 	})
 	if err != nil {
-		errors.LogInfo(context.Background(), "unexpected domain ", domain, " when building reject message: ", err)
 		b.Release()
 		return err
 	}
 
 	msgBytes, err := builder.Finish()
 	if err != nil {
-		errors.LogInfoInner(context.Background(), err, "pack reject message")
 		b.Release()
 		return err
 	}
 	b.Resize(0, int32(len(msgBytes)))
 
-	if err := writer.WriteMessage(b); err != nil {
-		errors.LogInfoInner(context.Background(), err, "write reject answer")
-		return err
-	}
-	return nil
+	return writer.WriteMessage(b)
 }
 
 type outboundConn struct {
+	dialMu sync.Mutex
 	access sync.Mutex
 	dialer func() (stat.Connection, error)
 
 	conn      net.Conn
-	connReady chan struct{}
+	connReady chan struct{} // closed on first successful dial or close before dial
 	closed    bool
 }
 
-func (c *outboundConn) dial() error {
+func (c *outboundConn) dial() (net.Conn, error) {
+	// Serialize dial attempts without blocking Close on the dialer.
+	c.dialMu.Lock()
+	defer c.dialMu.Unlock()
+	c.access.Lock()
+	conn, closed := c.conn, c.closed
+	c.access.Unlock()
+	if closed {
+		return nil, errors.New("outbound connection closed")
+	}
+	if conn != nil {
+		return conn, nil
+	}
+
 	conn, err := c.dialer()
 	if err != nil {
-		return err
+		return nil, err
+	}
+	counter, wrapped := conn.(*stat.CounterConnection)
+	if conn == nil || (wrapped && (counter == nil || counter.Connection == nil)) {
+		return nil, errors.New("missing DNS outbound connection")
+	}
+	c.access.Lock()
+	if c.closed {
+		c.access.Unlock()
+		_ = conn.Close()
+		return nil, errors.New("outbound connection closed")
 	}
 	c.conn = conn
-	c.connReady <- struct{}{}
-	return nil
+	close(c.connReady)
+	c.access.Unlock()
+	return conn, nil
 }
 
 func (c *outboundConn) Write(b []byte) (int, error) {
-	c.access.Lock()
-	if c.closed {
-		c.access.Unlock()
-		return 0, errors.New("outbound connection closed")
+	conn, err := c.dial()
+	if err != nil {
+		return 0, err
 	}
-
-	if c.conn == nil {
-		if err := c.dial(); err != nil {
-			c.access.Unlock()
-			errors.LogWarningInner(context.Background(), err, "failed to dial outbound connection")
-			return 0, err
-		}
-	}
-
-	c.access.Unlock()
-
-	return c.conn.Write(b)
+	return conn.Write(b)
 }
 
 func (c *outboundConn) Read(b []byte) (int, error) {
+	<-c.connReady
 	c.access.Lock()
-	if c.closed {
-		c.access.Unlock()
+	conn, closed := c.conn, c.closed
+	c.access.Unlock()
+	if closed {
 		return 0, io.EOF
 	}
-
-	if c.conn == nil {
-		c.access.Unlock()
-		_, open := <-c.connReady
-		if !open {
-			return 0, io.EOF
-		}
-		return c.conn.Read(b)
-	}
-	c.access.Unlock()
-	return c.conn.Read(b)
+	return conn.Read(b)
 }
 
 func (c *outboundConn) Close() error {
 	c.access.Lock()
+	if c.closed {
+		c.access.Unlock()
+		return nil
+	}
 	c.closed = true
-	close(c.connReady)
-	if c.conn != nil {
-		c.conn.Close()
+	conn := c.conn
+	if conn == nil {
+		close(c.connReady)
 	}
 	c.access.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
 	return nil
 }

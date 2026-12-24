@@ -1,6 +1,7 @@
 package log
 
 import (
+	"reflect"
 	"sync"
 
 	"github.com/xtls/xray-core/common"
@@ -32,13 +33,19 @@ func RegisterHandlerCreator(logType LogType, f HandlerCreator) error {
 
 func createHandler(logType LogType, options HandlerCreatorOptions) (log.Handler, error) {
 	handlerCreatorMapLock.RLock()
-	defer handlerCreatorMapLock.RUnlock()
-
 	creator, found := handlerCreatorMap[logType]
+	handlerCreatorMapLock.RUnlock()
 	if !found {
 		return nil, errors.New("unable to create log handler for ", logType)
 	}
-	return creator(logType, options)
+	handler, err := creator(logType, options)
+	if err == nil && handler != nil {
+		v := reflect.ValueOf(handler)
+		if v.Kind() == reflect.Pointer && v.IsNil() {
+			return nil, errors.New("日志处理器为空")
+		}
+	}
+	return handler, err
 }
 
 func init() {

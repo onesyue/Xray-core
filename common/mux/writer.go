@@ -5,6 +5,7 @@ import (
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
@@ -76,6 +77,7 @@ func (w *Writer) writeMetaOnly() error {
 	meta := w.getNextFrameMeta()
 	b := buf.New()
 	if err := meta.WriteTo(b); err != nil {
+		b.Release()
 		return err
 	}
 	return w.writer.WriteMultiBuffer(buf.MultiBuffer{b})
@@ -87,9 +89,13 @@ func writeMetaWithFrame(writer buf.Writer, meta FrameMetadata, data buf.MultiBuf
 		frame.UDP = data[0].UDP
 	}
 	if err := meta.WriteTo(frame); err != nil {
+		frame.Release()
+		buf.ReleaseMulti(data)
 		return err
 	}
 	if _, err := serial.WriteUint16(frame, uint16(data.Len())); err != nil {
+		frame.Release()
+		buf.ReleaseMulti(data)
 		return err
 	}
 
@@ -117,8 +123,13 @@ func (w *Writer) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	for !mb.IsEmpty() {
 		var chunk buf.MultiBuffer
 		if w.transferType == protocol.TransferTypeStream {
-			mb, chunk = buf.SplitSize(mb, 8*1024)
+			mb, chunk = buf.SplitSize(mb, streamChunkSize)
 		} else {
+			// Packets cannot be split. Reject before advancing the session
+			// state or narrowing the length to the wire's uint16 field.
+			if size := mb[0].Len(); size > buf.Size {
+				return errors.New("packet size too large: ", size)
+			}
 			mb2, b := buf.SplitFirst(mb)
 			mb = mb2
 			chunk = buf.MultiBuffer{b}

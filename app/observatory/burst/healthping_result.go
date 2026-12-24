@@ -2,6 +2,7 @@ package burst
 
 import (
 	"math"
+	"sync"
 	"time"
 )
 
@@ -17,13 +18,14 @@ type HealthPingStats struct {
 
 // HealthPingRTTS holds ping rtts for health Checker
 type HealthPingRTTS struct {
-	idx      int
+	mu       sync.Mutex
+	next     int
 	cap      int
 	validity time.Duration
-	rtts     []*pingRTT
+	rtts     []pingRTT
 
-	lastUpdateAt time.Time
-	stats        *HealthPingStats
+	oldest time.Time
+	stats  *HealthPingStats
 }
 
 type pingRTT struct {
@@ -38,47 +40,45 @@ func NewHealthPingResult(cap int, validity time.Duration) *HealthPingRTTS {
 
 // Get gets statistics of the HealthPingRTTS
 func (h *HealthPingRTTS) Get() *HealthPingStats {
-	return h.getStatistics()
+	return h.GetWithCache()
 }
 
-// GetWithCache get statistics and write cache for next call
-// Make sure use Mutex.Lock() before calling it, RWMutex.RLock()
-// is not an option since it writes cache
+// GetWithCache returns a copy, valid until the next write or sample expiration.
 func (h *HealthPingRTTS) GetWithCache() *HealthPingStats {
-	lastPutAt := h.rtts[h.idx].time
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	now := time.Now()
-	if h.stats == nil || h.lastUpdateAt.Before(lastPutAt) || h.findOutdated(now) >= 0 {
-		h.stats = h.getStatistics()
-		h.lastUpdateAt = now
+	if h.stats == nil || (!h.oldest.IsZero() && now.Sub(h.oldest) > h.validity) {
+		h.stats = h.getStatistics(now)
 	}
-	return h.stats
+	stats := *h.stats
+	return &stats
 }
 
 // Put puts a new rtt to the HealthPingResult
 func (h *HealthPingRTTS) Put(d time.Duration) {
-	if h.rtts == nil {
-		h.rtts = make([]*pingRTT, h.cap)
-		for i := 0; i < h.cap; i++ {
-			h.rtts[i] = &pingRTT{value: rttUntested}
-		}
-		h.idx = -1
-	}
-	h.idx = h.calcIndex(1)
-	now := time.Now()
-	h.rtts[h.idx].time = now
-	h.rtts[h.idx].value = d
+	h.put(d)
 }
 
-func (h *HealthPingRTTS) calcIndex(step int) int {
-	idx := h.idx
-	idx += step
-	if idx >= h.cap {
-		idx %= h.cap
+// put reports whether an existing sample was overwritten.
+func (h *HealthPingRTTS) put(d time.Duration) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cap <= 0 {
+		return false
 	}
-	return idx
+	h.stats = nil
+	sample := pingRTT{time: time.Now(), value: d}
+	if len(h.rtts) < h.cap {
+		h.rtts = append(h.rtts, sample)
+		return false
+	}
+	h.rtts[h.next] = sample
+	h.next = (h.next + 1) % h.cap
+	return true
 }
 
-func (h *HealthPingRTTS) getStatistics() *HealthPingStats {
+func (h *HealthPingRTTS) getStatistics(now time.Time) *HealthPingStats {
 	stats := &HealthPingStats{}
 	stats.Fail = 0
 	stats.Max = 0
@@ -86,11 +86,15 @@ func (h *HealthPingRTTS) getStatistics() *HealthPingStats {
 	sum := time.Duration(0)
 	cnt := 0
 	validRTTs := make([]time.Duration, 0)
+	h.oldest = time.Time{}
 	for _, rtt := range h.rtts {
-		switch {
-		case rtt.value == rttUntested || time.Since(rtt.time) > h.validity:
+		if rtt.value == rttUntested || now.Sub(rtt.time) > h.validity {
 			continue
-		case rtt.value == rttFailed:
+		}
+		if h.oldest.IsZero() || rtt.time.Before(h.oldest) {
+			h.oldest = rtt.time
+		}
+		if rtt.value == rttFailed {
 			stats.Fail++
 			continue
 		}
@@ -125,19 +129,4 @@ func (h *HealthPingRTTS) getStatistics() *HealthPingStats {
 	}
 	stats.Deviation = time.Duration(std)
 	return stats
-}
-
-func (h *HealthPingRTTS) findOutdated(now time.Time) int {
-	for i := h.cap - 1; i < 2*h.cap; i++ {
-		// from oldest to latest
-		idx := h.calcIndex(i)
-		validity := h.rtts[idx].time.Add(h.validity)
-		if h.lastUpdateAt.After(validity) {
-			return idx
-		}
-		if validity.Before(now) {
-			return idx
-		}
-	}
-	return -1
 }

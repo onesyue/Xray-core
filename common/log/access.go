@@ -30,14 +30,26 @@ type AccessMessage struct {
 }
 
 func (m *AccessMessage) String() string {
-	builder := strings.Builder{}
-	builder.WriteString("from")
-	builder.WriteByte(' ')
-	builder.WriteString(serial.ToString(m.From))
+	from, to, reason := serial.ToString(m.From), serial.ToString(m.To), serial.ToString(m.Reason)
+	size := len("from   ") + len(from) + len(m.Status) + len(to)
+	if m.Detour != "" {
+		size += len(" []") + len(m.Detour)
+	}
+	if reason != "" {
+		size += 1 + len(reason)
+	}
+	if m.Email != "" {
+		size += len(" email: ") + len(m.Email)
+	}
+
+	var builder strings.Builder
+	builder.Grow(size)
+	builder.WriteString("from ")
+	builder.WriteString(from)
 	builder.WriteByte(' ')
 	builder.WriteString(string(m.Status))
 	builder.WriteByte(' ')
-	builder.WriteString(serial.ToString(m.To))
+	builder.WriteString(to)
 
 	if len(m.Detour) > 0 {
 		builder.WriteString(" [")
@@ -45,8 +57,8 @@ func (m *AccessMessage) String() string {
 		builder.WriteByte(']')
 	}
 
-	if reason := serial.ToString(m.Reason); len(reason) > 0 {
-		builder.WriteString(" ")
+	if reason != "" {
+		builder.WriteByte(' ')
 		builder.WriteString(reason)
 	}
 

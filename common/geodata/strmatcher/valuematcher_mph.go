@@ -103,6 +103,9 @@ type MphValueMatcherCombiner struct {
 
 // Add adds a built matcher that stands for value.
 func (s *MphValueMatcherCombiner) Add(m *MphValueMatcher, value uint32) {
+	if m == nil {
+		return
+	}
 	s.matchers = append(s.matchers, m)
 	s.values = append(s.values, value)
 }

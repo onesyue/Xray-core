@@ -11,6 +11,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/signal"
+	"github.com/xtls/xray-core/features/stats"
 )
 
 // NewID generates a new ID. The generated ID is high likely to be unique, but not cryptographically secure.
@@ -56,6 +57,23 @@ type Inbound struct {
 	// CanSpliceCopy is a property for this connection
 	// 1 = can, 2 = after processing protocol info should be able to, 3 = cannot
 	CanSpliceCopy int
+	// UserUplinkCounter and UserDownlinkCounter are optional counters injected
+	// by an embedding application. They remain visible when Vision switches
+	// from buffered copy to raw kernel splice.
+	UserUplinkCounter   stats.Counter
+	UserDownlinkCounter stats.Counter
+	// RequiresSplicePacing marks a credential whose byte rate is capped. Raw
+	// splice bypasses every buf.Writer, so the copy may only take that path
+	// when a SplicePacer is actually reachable from the writer chain. When this
+	// is set and no pacer is found, the copy falls back to the buffered path:
+	// serving an unmetered ceiling is worse than losing the zero-copy win.
+	RequiresSplicePacing bool
+	// RequestAddonsUnknown holds the unknown fields of the VLESS request
+	// addons exactly as the client sent them (nil when there were none). The
+	// embedding application parses its own extensions from it — yue-node reads
+	// a connection-level device tag from field 2026. Xray never interprets it,
+	// and a malformed or absent value must never fail the connection.
+	RequestAddonsUnknown []byte
 }
 
 // Outbound is the metadata of an outbound connection.

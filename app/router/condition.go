@@ -2,8 +2,10 @@ package router
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"slices"
@@ -14,10 +16,43 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/features/routing/dns"
+	"google.golang.org/protobuf/proto"
 )
 
 type Condition interface {
 	Apply(ctx routing.Context) bool
+}
+
+// ConditionSnapshot describes one evaluation. Evaluated counts top-level
+// matchers called before short-circuiting. Missing marks a nil condition.
+type ConditionSnapshot struct {
+	Total, Evaluated int
+	Matched, Missing bool
+}
+
+// EvaluateCondition evaluates cond once, returning only counts and the result.
+// Each call owns its snapshot. As with Apply, finish building the chain before
+// sharing it and use a separate routing context for each concurrent request.
+func EvaluateCondition(cond Condition, ctx routing.Context) (s ConditionSnapshot) {
+	chain, ok := cond.(*ConditionChan)
+	if !ok {
+		chain = &ConditionChan{cond}
+	}
+	s.Matched = chain.apply(ctx, &s)
+	return s
+}
+
+// A typed nil inside a matcher interface is not equal to nil.
+func isNilMatcher(m any) bool {
+	v := reflect.ValueOf(m)
+	switch v.Kind() {
+	case reflect.Invalid:
+		return true
+	case reflect.Pointer, reflect.Func, reflect.Map, reflect.Slice, reflect.Chan:
+		return v.IsNil()
+	default:
+		return false
+	}
 }
 
 type ConditionChan []Condition
@@ -34,7 +69,27 @@ func (v *ConditionChan) Add(cond Condition) *ConditionChan {
 
 // Apply applies all conditions registered in this chan.
 func (v *ConditionChan) Apply(ctx routing.Context) bool {
-	for _, cond := range *v {
+	return v.apply(ctx, nil)
+}
+
+func (v *ConditionChan) apply(ctx routing.Context, snapshot *ConditionSnapshot) bool {
+	if snapshot != nil {
+		snapshot.Total = v.Len()
+		snapshot.Missing = v == nil
+	}
+	if v == nil {
+		return false
+	}
+	for i, cond := range *v {
+		if isNilMatcher(cond) {
+			if snapshot != nil {
+				snapshot.Missing = true
+			}
+			return false
+		}
+		if snapshot != nil {
+			snapshot.Evaluated = i + 1
+		}
 		if !cond.Apply(ctx) {
 			return false
 		}
@@ -43,13 +98,40 @@ func (v *ConditionChan) Apply(ctx routing.Context) bool {
 }
 
 func (v *ConditionChan) Len() int {
+	if v == nil {
+		return 0
+	}
 	return len(*v)
+}
+
+// The geodata registries retain the rules for reload. Keep them independent
+// of the caller's slice, nested messages and CIDR bytes after compilation.
+func cloneMatcherRules[T proto.Message](rules []T) []T {
+	owned := make([]T, len(rules))
+	for i, rule := range rules {
+		owned[i] = proto.CloneOf(rule)
+	}
+	return owned
 }
 
 type DomainMatcher struct{ geodata.DomainMatcher }
 
 func NewDomainMatcher(rules []*geodata.DomainRule) (*DomainMatcher, error) {
-	m, err := geodata.DomainReg.BuildDomainMatcher(rules)
+	for i, rule := range rules {
+		switch v := rule.GetValue().(type) {
+		case *geodata.DomainRule_Custom:
+			if v == nil || strings.TrimSpace(v.Custom.GetValue()) == "" {
+				return nil, errors.New("empty domain pattern at index ", i)
+			}
+		case *geodata.DomainRule_Geosite:
+			if v == nil || strings.TrimSpace(v.Geosite.GetFile()) == "" || strings.TrimSpace(v.Geosite.GetCode()) == "" {
+				return nil, errors.New("invalid geosite rule at index ", i)
+			}
+		default:
+			return nil, errors.New("missing domain rule at index ", i)
+		}
+	}
+	m, err := geodata.DomainReg.BuildDomainMatcher(cloneMatcherRules(rules))
 	if err != nil {
 		return nil, err
 	}
@@ -57,16 +139,15 @@ func NewDomainMatcher(rules []*geodata.DomainRule) (*DomainMatcher, error) {
 }
 
 func (m *DomainMatcher) ApplyDomain(domain string) bool {
-	return m.DomainMatcher.MatchAny(strings.ToLower(domain))
+	return domain != "" && m != nil && !isNilMatcher(m.DomainMatcher) && m.MatchAny(strings.ToLower(domain))
 }
 
 // Apply implements Condition.
 func (m *DomainMatcher) Apply(ctx routing.Context) bool {
-	domain := ctx.GetTargetDomain()
-	if len(domain) == 0 {
+	if m == nil || ctx == nil {
 		return false
 	}
-	return m.DomainMatcher.MatchAny(strings.ToLower(domain))
+	return m.ApplyDomain(ctx.GetTargetDomain())
 }
 
 type MatcherAsType byte
@@ -84,7 +165,28 @@ type IPMatcher struct {
 }
 
 func NewIPMatcher(rules []*geodata.IPRule, asType MatcherAsType) (*IPMatcher, error) {
-	m, err := geodata.IPReg.BuildIPMatcher(rules)
+	if asType > MatcherAsType_Target {
+		return nil, errors.New("invalid IP matcher type")
+	}
+	for i, rule := range rules {
+		switch v := rule.GetValue().(type) {
+		case *geodata.IPRule_Custom:
+			if v == nil || v.Custom.GetCidr() == nil {
+				return nil, errors.New("missing CIDR at index ", i)
+			}
+			cidr := v.Custom.Cidr
+			if n := len(cidr.Ip); (n != 4 && n != 16) || cidr.Prefix > uint32(n*8) {
+				return nil, errors.New("invalid CIDR at index ", i)
+			}
+		case *geodata.IPRule_Geoip:
+			if v == nil || strings.TrimSpace(v.Geoip.GetFile()) == "" || strings.TrimSpace(v.Geoip.GetCode()) == "" {
+				return nil, errors.New("invalid geoip rule at index ", i)
+			}
+		default:
+			return nil, errors.New("missing IP rule at index ", i)
+		}
+	}
+	m, err := geodata.IPReg.BuildIPMatcher(cloneMatcherRules(rules))
 	if err != nil {
 		return nil, err
 	}
@@ -93,6 +195,9 @@ func NewIPMatcher(rules []*geodata.IPRule, asType MatcherAsType) (*IPMatcher, er
 
 // Apply implements Condition.
 func (m *IPMatcher) Apply(ctx routing.Context) bool {
+	if m == nil || isNilMatcher(m.matcher) || ctx == nil {
+		return false
+	}
 	var ips []net.IP
 
 	switch m.asType {
@@ -103,7 +208,7 @@ func (m *IPMatcher) Apply(ctx routing.Context) bool {
 	case MatcherAsType_Target:
 		ips = ctx.GetTargetIPs()
 	default:
-		panic("unk asType")
+		return false
 	}
 
 	return m.matcher.AnyMatch(ips)
@@ -114,8 +219,17 @@ type PortMatcher struct {
 	asType MatcherAsType
 }
 
-// NewPortMatcher create a new port matcher that can match source or local or destination port
+// NewPortMatcher returns nil for empty or malformed lists and unknown selectors.
+// A nil matcher never matches.
 func NewPortMatcher(list *net.PortList, asType MatcherAsType) *PortMatcher {
+	if len(list.GetRange()) == 0 || asType > MatcherAsType_VlessRoute {
+		return nil
+	}
+	for _, interval := range list.Range {
+		if interval == nil || interval.From > interval.To || interval.To > math.MaxUint16 {
+			return nil
+		}
+	}
 	return &PortMatcher{
 		port:   net.PortListFromProto(list),
 		asType: asType,
@@ -124,6 +238,9 @@ func NewPortMatcher(list *net.PortList, asType MatcherAsType) *PortMatcher {
 
 // Apply implements Condition.
 func (v *PortMatcher) Apply(ctx routing.Context) bool {
+	if v == nil || ctx == nil {
+		return false
+	}
 	switch v.asType {
 	case MatcherAsType_Local:
 		return v.port.Contains(ctx.GetLocalPort())
@@ -134,7 +251,7 @@ func (v *PortMatcher) Apply(ctx routing.Context) bool {
 	case MatcherAsType_VlessRoute:
 		return v.port.Contains(ctx.GetVlessRoute())
 	default:
-		panic("unk asType")
+		return false
 	}
 }
 
@@ -145,14 +262,20 @@ type NetworkMatcher struct {
 func NewNetworkMatcher(network []net.Network) NetworkMatcher {
 	var matcher NetworkMatcher
 	for _, n := range network {
-		matcher.list[int(n)] = true
+		if n >= 0 && int(n) < len(matcher.list) {
+			matcher.list[n] = true
+		}
 	}
 	return matcher
 }
 
 // Apply implements Condition.
 func (v NetworkMatcher) Apply(ctx routing.Context) bool {
-	return v.list[int(ctx.GetNetwork())]
+	if ctx == nil {
+		return false
+	}
+	n := ctx.GetNetwork()
+	return n >= 0 && int(n) < len(v.list) && v.list[n]
 }
 
 type UserMatcher struct {
@@ -183,6 +306,9 @@ func NewUserMatcher(users []string) *UserMatcher {
 
 // Apply implements Condition.
 func (v *UserMatcher) Apply(ctx routing.Context) bool {
+	if v == nil || ctx == nil {
+		return false
+	}
 	user := ctx.GetUser()
 	if len(user) == 0 {
 		return false
@@ -218,6 +344,9 @@ func NewInboundTagMatcher(tags []string) *InboundTagMatcher {
 
 // Apply implements Condition.
 func (v *InboundTagMatcher) Apply(ctx routing.Context) bool {
+	if v == nil || ctx == nil {
+		return false
+	}
 	tag := ctx.GetInboundTag()
 	if len(tag) == 0 {
 		return false
@@ -250,6 +379,9 @@ func NewProtocolMatcher(protocols []string) *ProtocolMatcher {
 
 // Apply implements Condition.
 func (m *ProtocolMatcher) Apply(ctx routing.Context) bool {
+	if m == nil || ctx == nil {
+		return false
+	}
 	protocol := ctx.GetProtocol()
 	if len(protocol) == 0 {
 		return false
@@ -268,13 +400,16 @@ type AttributeMatcher struct {
 
 // Match implements attributes matching.
 func (m *AttributeMatcher) Match(attrs map[string]string) bool {
+	if m == nil {
+		return false
+	}
 	// header keys are case insensitive most likely. So we do a convert
 	httpHeaders := make(map[string]string)
 	for key, value := range attrs {
 		httpHeaders[strings.ToLower(key)] = value
 	}
 	for key, regex := range m.configuredKeys {
-		if a, ok := httpHeaders[key]; !ok || !regex.MatchString(a) {
+		if a, ok := httpHeaders[key]; !ok || regex == nil || !regex.MatchString(a) {
 			return false
 		}
 	}
@@ -283,6 +418,9 @@ func (m *AttributeMatcher) Match(attrs map[string]string) bool {
 
 // Apply implements Condition.
 func (m *AttributeMatcher) Apply(ctx routing.Context) bool {
+	if m == nil || ctx == nil {
+		return false
+	}
 	attributes := ctx.GetAttributes()
 	if attributes == nil {
 		return false
@@ -339,7 +477,7 @@ func NewProcessNameMatcher(names []string) *ProcessNameMatcher {
 }
 
 func (m *ProcessNameMatcher) Apply(ctx routing.Context) bool {
-	if len(ctx.GetSourceIPs()) == 0 {
+	if m == nil || ctx == nil || len(ctx.GetSourceIPs()) == 0 {
 		return false
 	}
 
@@ -411,5 +549,5 @@ func NewLocalOSMatcher(names []string) *LocalOSMatcher {
 
 // Apply implements Condition.
 func (m *LocalOSMatcher) Apply(_ routing.Context) bool {
-	return m.matched
+	return m != nil && m.matched
 }

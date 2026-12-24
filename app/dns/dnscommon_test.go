@@ -14,16 +14,47 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
+func TestRecordTTLBoundaries(t *testing.T) {
+	now := time.Unix(100, 0)
+	for _, tc := range []struct {
+		name   string
+		expiry time.Time
+		want   int64
+	}{
+		{"zero lifetime", time.Time{}, 0},
+		{"expired", now.Add(-2 * time.Second), 0},
+		{"exact expiry", now, 0},
+		{"just fresh", now.Add(time.Nanosecond), 1},
+		{"whole second", now.Add(time.Second), 1},
+		{"fractional second", now.Add(time.Second + time.Nanosecond), 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := testAnswer(tc.expiry)
+			if ips, ttl, err := rec.getIPsAt(now); err != nil || len(ips) != 1 || ttl != tc.want {
+				t.Fatalf("positive TTL = %d, want %d", ttl, tc.want)
+			}
+			rec.IP = nil
+			if _, ttl, err := rec.getIPsAt(now); err != dns_feature.ErrEmptyResponse || ttl != tc.want {
+				t.Fatalf("negative answer TTL = %d, want %d", ttl, tc.want)
+			}
+		})
+	}
+}
+
 func Test_parseResponse(t *testing.T) {
 	var p [][]byte
 
 	ans := new(dns.Msg)
+	ans.SetQuestion(testDomain, dns.TypeA)
+	ans.Response = true
 	ans.Id = 0
 	p = append(p, common.Must2(ans.Pack()))
 
 	p = append(p, []byte{})
 
 	ans = new(dns.Msg)
+	ans.SetQuestion(testDomain, dns.TypeA)
+	ans.Response = true
 	ans.Id = 1
 	ans.Answer = append(
 		ans.Answer,
@@ -35,6 +66,8 @@ func Test_parseResponse(t *testing.T) {
 	p = append(p, common.Must2(ans.Pack()))
 
 	ans = new(dns.Msg)
+	ans.SetQuestion(testDomain, dns.TypeAAAA)
+	ans.Response = true
 	ans.Id = 2
 	ans.Answer = append(
 		ans.Answer,
@@ -81,7 +114,14 @@ func Test_parseResponse(t *testing.T) {
 	}
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseResponse(p[i])
+			req := dnsRequest{domain: testDomain, reqType: dnsmessage.TypeA, msg: new(dnsmessage.Message)}
+			if tt.want != nil {
+				req.msg.ID = tt.want.ReqID
+			}
+			if tt.want != nil && len(tt.want.IP) > 0 && tt.want.IP[0].To4() == nil {
+				req.reqType = dnsmessage.TypeAAAA
+			}
+			got, err := parseResponse(p[i], &req)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("handleResponse() error = %v, wantErr %v", err, tt.wantErr)
 				return

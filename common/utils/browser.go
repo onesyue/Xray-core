@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klauspost/cpuid/v2"
@@ -19,7 +20,16 @@ func GetRandomizer() *rand.Rand {
 	return rand.New(rand.NewSource(int64(fnvHash.Sum64())))
 }
 
-var globalRng *rand.Rand = GetRandomizer()
+var (
+	globalRng   = GetRandomizer()
+	globalRngMu sync.Mutex
+)
+
+func versionRandom() float64 {
+	globalRngMu.Lock()
+	defer globalRngMu.Unlock()
+	return globalRng.Float64()
+}
 
 // The Chrome version generator will suffer from deviation of a normal distribution.
 func ChromeVersion() int {
@@ -27,7 +37,7 @@ func ChromeVersion() int {
 	var startVersion int = 144
 	var timeStart int64 = time.Date(2026, 1, 13, 0, 0, 0, 0, time.UTC).Unix() / 86400
 	var timeCurrent int64 = time.Now().Unix() / 86400
-	var timeDiff int = int((timeCurrent - timeStart - 35)) - int(math.Floor(math.Pow(globalRng.Float64(), 2)*105))
+	var timeDiff int = int((timeCurrent - timeStart - 35)) - int(math.Floor(math.Pow(versionRandom(), 2)*105))
 	return startVersion + (timeDiff / 35) // It's 31.15 currently.
 }
 
@@ -42,7 +52,7 @@ func CurlVersion() string {
 	// curl 8.0.0 was released on 20/03/2023.
 	var timeCurrent int64 = time.Now().Unix() / 86400
 	var timeStart int64 = time.Date(2023, 3, 20, 0, 0, 0, 0, time.UTC).Unix() / 86400
-	var timeDiff int = int((timeCurrent - timeStart - 60)) - int(math.Floor(math.Pow(globalRng.Float64(), 2)*165))
+	var timeDiff int = int((timeCurrent - timeStart - 60)) - int(math.Floor(math.Pow(versionRandom(), 2)*165))
 	var minorValue int = int(timeDiff / 57) // The release cadence is actually 56.67 days.
 	return "8." + strconv.Itoa(minorValue) + ".0"
 }
@@ -51,7 +61,7 @@ func FirefoxVersion() int {
 	// Firefox 128 ESR was released on 09/07/2023.
 	var timeCurrent int64 = time.Now().Unix() / 86400
 	var timeStart int64 = time.Date(2024, 7, 29, 0, 0, 0, 0, time.UTC).Unix() / 86400
-	timeDiff := timeCurrent - timeStart - 25 - int64(math.Floor(math.Pow(globalRng.Float64(), 2)*50))
+	timeDiff := timeCurrent - timeStart - 25 - int64(math.Floor(math.Pow(versionRandom(), 2)*50))
 	return int(timeDiff/30) + 128
 }
 
@@ -59,7 +69,7 @@ func SafariVersion() string {
 	var anchoredTime time.Time = time.Now()
 	var releaseYear int = anchoredTime.Year()
 	var splitPoint time.Time = time.Date(releaseYear, 9, 23, 0, 0, 0, 0, time.UTC)
-	delayedDays := int(math.Floor(math.Pow(globalRng.Float64(), 3) * 75))
+	delayedDays := int(math.Floor(math.Pow(versionRandom(), 3) * 75))
 	splitPoint = splitPoint.AddDate(0, 0, delayedDays)
 	if anchoredTime.Compare(splitPoint) < 0 {
 		releaseYear--
@@ -264,6 +274,9 @@ func applyMasqueradedHeaders(header http.Header, browser string, variant string)
 }
 
 func TryDefaultHeadersWith(header http.Header, variant string) {
+	if header == nil {
+		return
+	}
 	// The global UA special value handler for transports. Used to be called HandleTransportUASettings.
 	// Just a FYI to whoever needing to fix this piece of code after some spontaneous event, I tried to make the two methods separate to let the code be cleaner and more organized.
 	if len(header.Values("User-Agent")) < 1 {

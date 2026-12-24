@@ -17,6 +17,13 @@ import (
 type SessionStatus byte
 
 const (
+	maxMetadataSize = 512
+	// The wire length is 16 bits. Limit individual stream writes in both
+	// directions without rejecting larger frames sent by other peers.
+	streamChunkSize = 8 * 1024
+)
+
+const (
 	SessionStatusNew       SessionStatus = 0x01
 	SessionStatusKeep      SessionStatus = 0x02
 	SessionStatusEnd       SessionStatus = 0x03
@@ -102,10 +109,15 @@ func (f FrameMetadata) WriteTo(b *buf.Buffer) error {
 		}
 	} else if b.UDP != nil {
 		b.WriteByte(byte(TargetNetworkUDP))
-		addrParser.WriteAddressPort(b, b.UDP.Address, b.UDP.Port)
+		if err := addrParser.WriteAddressPort(b, b.UDP.Address, b.UDP.Port); err != nil {
+			return err
+		}
 	}
 
 	len1 := b.Len()
+	if len1-len0 > maxMetadataSize {
+		return errors.New("invalid metalen ", len1-len0)
+	}
 	binary.BigEndian.PutUint16(lenBytes, uint16(len1-len0))
 	return nil
 }
@@ -114,9 +126,13 @@ func (f FrameMetadata) WriteTo(b *buf.Buffer) error {
 func (f *FrameMetadata) Unmarshal(reader io.Reader, readSourceAndLocal bool) error {
 	metaLen, err := serial.ReadUint16(reader)
 	if err != nil {
+		if errors.Cause(err) == io.ErrUnexpectedEOF {
+			diagnostics.truncatedFrames.Add(1)
+		}
 		return err
 	}
-	if metaLen > 512 {
+	if metaLen > maxMetadataSize {
+		diagnostics.invalidMetadata.Add(1)
 		return errors.New("invalid metalen ", metaLen)
 	}
 
@@ -124,7 +140,7 @@ func (f *FrameMetadata) Unmarshal(reader io.Reader, readSourceAndLocal bool) err
 	defer b.Release()
 
 	if _, err := b.ReadFullFrom(reader, int32(metaLen)); err != nil {
-		return err
+		return frameReadError(err)
 	}
 	return f.UnmarshalFromBuffer(b, readSourceAndLocal)
 }
@@ -132,6 +148,20 @@ func (f *FrameMetadata) Unmarshal(reader io.Reader, readSourceAndLocal bool) err
 // UnmarshalFromBuffer reads a FrameMetadata from the given buffer.
 // Visible for testing only.
 func (f *FrameMetadata) UnmarshalFromBuffer(b *buf.Buffer, readSourceAndLocal bool) error {
+	// Clients reuse the receiver. Optional addresses and IDs belong only to
+	// the current frame, even when a subsequent frame omits those fields.
+	*f = FrameMetadata{}
+	if err := f.decode(b, readSourceAndLocal); err != nil {
+		diagnostics.invalidMetadata.Add(1)
+		return err
+	}
+	if f.SessionStatus < SessionStatusNew || f.SessionStatus > SessionStatusKeepAlive {
+		diagnostics.unknownStatus.Add(1)
+	}
+	return nil
+}
+
+func (f *FrameMetadata) decode(b *buf.Buffer, readSourceAndLocal bool) error {
 	if b.Len() < 4 {
 		return errors.New("insufficient buffer: ", b.Len())
 	}
@@ -139,7 +169,6 @@ func (f *FrameMetadata) UnmarshalFromBuffer(b *buf.Buffer, readSourceAndLocal bo
 	f.SessionID = binary.BigEndian.Uint16(b.BytesTo(2))
 	f.SessionStatus = SessionStatus(b.Byte(2))
 	f.Option = bitmask.Byte(b.Byte(3))
-	f.Target.Network = net.Network_Unknown
 
 	if f.SessionStatus == SessionStatusNew || (f.SessionStatus == SessionStatusKeep && b.Len() > 4 &&
 		TargetNetwork(b.Byte(4)) == TargetNetworkUDP) { // MUST check the flag first

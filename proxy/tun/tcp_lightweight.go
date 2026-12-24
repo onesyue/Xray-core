@@ -90,9 +90,29 @@ type segment struct {
 	flags    byte
 	window   uint16
 	options  []byte
-	// payload is without its last rest bytes when those are in other buffers of the stack, see stack.whole
+	// payload is without its last rest bytes when those are in other buffers of the segment reader.
 	payload []byte
 	rest    int
+	buffers *segmentBuffers
+}
+
+// Check the framing before acting on any option. Unknown kinds and options
+// with an unsupported value are still skipped, as before.
+func validTCPOptions(o []byte) bool {
+	for len(o) > 0 {
+		switch o[0] {
+		case 0:
+			return true
+		case 1:
+			o = o[1:]
+		default:
+			if len(o) < 2 || o[1] < 2 || int(o[1]) > len(o) {
+				return false
+			}
+			o = o[o[1]:]
+		}
+	}
+	return true
 }
 
 // nextOption returns the first option of o and what follows it, kind is zero when there is none
@@ -140,6 +160,8 @@ type tcpConn struct {
 	stamps               bool
 	stampBase, stampSent uint32
 
+	// A writer owns the tail of sndQueue even while it releases mu for I/O.
+	writeMu  sync.Mutex
 	mu       sync.Mutex
 	readable sync.Cond
 	writable sync.Cond
@@ -246,7 +268,7 @@ func (c *tcpConn) synchronize(syn segment) {
 		case kind == 3 && len(value) == 1:
 			c.sndShift = min(value[0], 14)
 			c.rcvShift = tcpWindowShift
-		case kind == 4:
+		case kind == 4 && len(value) == 0:
 			c.sack = true
 		case kind == 8 && len(value) == 8 && c.stack.stamps:
 			c.stamps, c.stamp = true, binary.BigEndian.Uint32(value)
@@ -259,6 +281,19 @@ func (c *tcpConn) synchronize(syn segment) {
 	c.cwnd = tcpStart * uint32(c.mss)
 }
 
+// open publishes a new connection and releases s.mu. Hold the new connection's
+// lock until its first send and timer are complete so shutdown cannot reset it
+// before it starts. No other goroutine can hold c.mu before publication.
+func (s *stack) open(c *tcpConn) {
+	c.mu.Lock()
+	s.opening.Add(1)
+	s.conns[c.flow] = c
+	s.mu.Unlock()
+	c.sendSyn()
+	c.arm(tcpTick)
+	c.mu.Unlock()
+}
+
 // DialTCP implements Stack
 func (s *stack) DialTCP(ctx context.Context, remote netip.AddrPort) (net.Conn, error) {
 	remote = netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
@@ -268,7 +303,7 @@ func (s *stack) DialTCP(ctx context.Context, remote netip.AddrPort) (net.Conn, e
 	}
 	opened := make(chan struct{})
 	s.mu.Lock()
-	if s.closed {
+	if s.closed.Load() {
 		s.mu.Unlock()
 		return nil, io.ErrClosedPipe
 	}
@@ -285,15 +320,7 @@ func (s *stack) DialTCP(ctx context.Context, remote netip.AddrPort) (net.Conn, e
 	c := newTCPConn(s, f)
 	// what the SYN offers, until the answer says what of it is taken
 	c.sack, c.stamps, c.rcvShift, c.opened = true, s.stamps, tcpWindowShift, opened
-	s.conns[f] = c
-	s.mu.Unlock()
-	s.opening.Add(1)
-	c.mu.Lock()
-	if c.err == nil {
-		c.sendSyn()
-		c.arm(tcpTick)
-	}
-	c.mu.Unlock()
+	s.open(c)
 
 	select {
 	case <-opened:
@@ -579,7 +606,7 @@ func (c *tcpConn) acknowledge(s segment) {
 				c.cwnd = min(c.cwnd+max(uint32(uint64(c.mss)*uint64(acked)/uint64(c.cwnd)), 1), uint32(c.window))
 			}
 		}
-	} else if sent != 0 && window == c.sndWnd && len(s.payload) == 0 && s.flags&tcpFin == 0 {
+	} else if sent != 0 && window == c.sndWnd && len(s.payload)+s.rest == 0 && s.flags&tcpFin == 0 {
 		c.dupAcks++
 	}
 	if c.sack {
@@ -756,9 +783,9 @@ func (c *tcpConn) space() uint32 {
 func (c *tcpConn) receive(s segment) {
 	// what is large, the next and all taken stays in the buffers that it was read into
 	size := len(s.payload) + s.rest
-	keep := c.stack.bufs != nil && size >= tcpKept && s.seq == c.rcvNxt && size <= int(c.window-c.rcvLen)
-	if !keep {
-		s.payload = c.stack.whole(s.payload, s.rest)
+	keep := s.buffers != nil && len(s.payload) != 0 && size >= tcpKept && s.seq == c.rcvNxt && size <= int(c.window-c.rcvLen)
+	if !keep && s.rest != 0 {
+		s.payload = s.buffers.whole(s.payload, s.rest)
 	}
 	seq, payload, fin := s.seq, s.payload, s.flags&tcpFin != 0
 	if len(payload) == 0 && !fin {
@@ -801,7 +828,7 @@ func (c *tcpConn) receive(s segment) {
 	}
 
 	if keep {
-		c.rcvQueue = c.stack.keep(c.rcvQueue, payload, s.rest)
+		c.rcvQueue = s.buffers.keep(c.rcvQueue, payload, s.rest)
 	} else {
 		size = len(payload)
 		c.rcvQueue = buf.MergeBytes(c.rcvQueue, payload)
@@ -1112,8 +1139,10 @@ func (c *tcpConn) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// WriteMultiBuffer implements buf.Writer. It is not called again before it returns
+// WriteMultiBuffer implements buf.Writer and serializes concurrent net.Conn writes.
 func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// without the empty ones
@@ -1182,11 +1211,12 @@ func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		c.arm(tcpTick)
 		// segments that come in the meantime are taken while this one is written, and acknowledged after it
 		c.sending = true
+		mss := c.mss
 		c.mu.Unlock()
 		if s := c.stack.segmenter; s != nil {
 			t := h[c.ipSize:]
 			binary.BigEndian.PutUint16(t[16:], ^checksum(pseudoSum(h[:c.ipSize], protoTCP, len(t)+n)))
-			_ = s.WriteSegment(h, p, c.mss)
+			_ = s.WriteSegment(h, p, mss)
 		} else {
 			c.write(h, p[0])
 		}

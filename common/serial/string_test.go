@@ -16,6 +16,7 @@ func TestToString(t *testing.T) {
 	}{
 		{Value: s, String: s},
 		{Value: &s, String: s},
+		{Value: (*string)(nil), String: ""},
 		{Value: errors.New("t"), String: "t"},
 		{Value: []byte{'b', 'c'}, String: "[98 99]"},
 	}

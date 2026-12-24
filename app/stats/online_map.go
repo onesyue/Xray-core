@@ -25,6 +25,26 @@ type OnlineMap struct {
 	count   atomic.Int64
 }
 
+// OnlineMapSnapshot contains only cardinalities, without addresses or timestamps.
+type OnlineMapSnapshot struct {
+	Entries    int
+	References int
+}
+
+// DiagnosticSnapshot counts distinct entries and their active references.
+func (om *OnlineMap) DiagnosticSnapshot(enabled bool) (s OnlineMapSnapshot) {
+	if !enabled || om == nil {
+		return s
+	}
+	om.access.Lock()
+	defer om.access.Unlock()
+	s.Entries = len(om.entries)
+	for _, entry := range om.entries {
+		s.References += entry.refCount
+	}
+	return s
+}
+
 // NewOnlineMap creates a new OnlineMap instance.
 func NewOnlineMap() *OnlineMap {
 	return &OnlineMap{

@@ -3,6 +3,7 @@ package reverse
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -21,6 +22,7 @@ import (
 )
 
 type Portal struct {
+	mu     sync.Mutex
 	ohm    outbound.Manager
 	tag    string
 	domain string
@@ -54,6 +56,11 @@ func NewPortal(config *PortalConfig, ohm outbound.Manager) (*Portal, error) {
 }
 
 func (p *Portal) Start() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.picker.access.Lock()
+	p.picker.closed = false
+	p.picker.access.Unlock()
 	return p.ohm.AddHandler(context.Background(), &Outbound{
 		portal: p,
 		tag:    p.tag,
@@ -61,16 +68,22 @@ func (p *Portal) Start() error {
 }
 
 func (p *Portal) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	defer p.picker.Close()
 	return p.ohm.RemoveHandler(context.Background(), p.tag)
 }
 
 func (p *Portal) HandleConnection(ctx context.Context, link *transport.Link) error {
 	outbounds := session.OutboundsFromContext(ctx)
-	ob := outbounds[len(outbounds)-1]
-	if ob == nil {
+	if len(outbounds) == 0 {
 		return errors.New("outbound metadata not found")
 	}
 
+	ob := outbounds[len(outbounds)-1]
+	if ob == nil || ob.Target.Address == nil {
+		return errors.New("outbound metadata not found")
+	}
 	if isDomain(ob.Target, p.domain) {
 		muxClient, err := mux.NewClientWorker(*link, mux.ClientStrategy{})
 		if err != nil {
@@ -79,6 +92,7 @@ func (p *Portal) HandleConnection(ctx context.Context, link *transport.Link) err
 
 		worker, err := NewPortalWorker(muxClient)
 		if err != nil {
+			muxClient.Close()
 			return errors.New("failed to create portal worker").Base(err)
 		}
 
@@ -87,6 +101,7 @@ func (p *Portal) HandleConnection(ctx context.Context, link *transport.Link) err
 		if _, ok := link.Reader.(*pipe.Reader); !ok {
 			select {
 			case <-ctx.Done():
+				worker.close()
 			case <-muxClient.WaitClosed():
 			}
 		}
@@ -140,6 +155,7 @@ type StaticMuxPicker struct {
 	access  sync.Mutex
 	workers []*PortalWorker
 	cTask   *task.Periodic
+	closed  bool
 }
 
 func NewStaticMuxPicker() (*StaticMuxPicker, error) {
@@ -148,7 +164,6 @@ func NewStaticMuxPicker() (*StaticMuxPicker, error) {
 		Execute:  p.cleanup,
 		Interval: time.Second * 30,
 	}
-	p.cTask.Start()
 	return p, nil
 }
 
@@ -156,12 +171,16 @@ func (p *StaticMuxPicker) cleanup() error {
 	p.access.Lock()
 	defer p.access.Unlock()
 
+	if p.closed {
+		// A concurrent AddWorker may have started the task after Close.
+		return p.cTask.Close()
+	}
 	var activeWorkers []*PortalWorker
 	for _, w := range p.workers {
 		if !w.Closed() {
 			activeWorkers = append(activeWorkers, w)
 		} else {
-			w.timer.SetTimeout(0)
+			w.close()
 		}
 	}
 
@@ -183,7 +202,7 @@ func (p *StaticMuxPicker) PickAvailable() (*mux.ClientWorker, error) {
 	var minIdx int = -1
 	var minConn uint32 = 9999
 	for i, w := range p.workers {
-		if w.draining {
+		if w.draining.Load() {
 			continue
 		}
 		if w.IsFull() {
@@ -216,9 +235,28 @@ func (p *StaticMuxPicker) PickAvailable() (*mux.ClientWorker, error) {
 
 func (p *StaticMuxPicker) AddWorker(worker *PortalWorker) {
 	p.access.Lock()
-	defer p.access.Unlock()
-
+	if p.closed {
+		p.access.Unlock()
+		worker.close()
+		return
+	}
 	p.workers = append(p.workers, worker)
+	p.access.Unlock()
+	// Start runs cleanup synchronously, so it must be called outside the lock.
+	p.cTask.Start()
+}
+
+// Close stops periodic cleanup and releases the workers owned by the picker.
+func (p *StaticMuxPicker) Close() error {
+	p.access.Lock()
+	p.closed = true
+	workers := p.workers
+	p.workers = nil
+	p.access.Unlock()
+	for _, w := range workers {
+		w.close()
+	}
+	return p.cTask.Close()
 }
 
 type PortalWorker struct {
@@ -226,7 +264,7 @@ type PortalWorker struct {
 	control  *task.Periodic
 	writer   buf.Writer
 	reader   buf.Reader
-	draining bool
+	draining atomic.Bool
 	counter  uint32
 	timer    *signal.ActivityTimer
 }
@@ -265,12 +303,17 @@ func NewPortalWorker(client *mux.ClientWorker) (*PortalWorker, error) {
 	return w, nil
 }
 
+func (w *PortalWorker) close() {
+	w.control.Close()
+	w.timer.SetTimeout(0)
+}
+
 func (w *PortalWorker) heartbeat() error {
 	if w.Closed() {
 		return errors.New("client worker stopped")
 	}
 
-	if w.draining || w.writer == nil {
+	if w.draining.Load() || w.writer == nil {
 		return errors.New("already disposed")
 	}
 
@@ -278,7 +321,7 @@ func (w *PortalWorker) heartbeat() error {
 	msg.FillInRandom()
 
 	if w.client.TotalConnections() > 256 {
-		w.draining = true
+		w.draining.Store(true)
 		msg.State = Control_DRAIN
 
 		defer func() {
@@ -289,7 +332,7 @@ func (w *PortalWorker) heartbeat() error {
 	}
 
 	w.counter = (w.counter + 1) % 5
-	if w.draining || w.counter == 1 {
+	if w.draining.Load() || w.counter == 1 {
 		b, err := proto.Marshal(msg)
 		common.Must(err)
 		mb := buf.MergeBytes(nil, b)

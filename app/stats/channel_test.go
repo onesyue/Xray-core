@@ -3,7 +3,9 @@ package stats_test
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	. "github.com/xtls/xray-core/app/stats"
@@ -401,5 +403,164 @@ func TestStatsChannelConcurrency(t *testing.T) {
 	case e := <-errCh:
 		t.Fatal(e)
 	case <-stopCh:
+	}
+}
+
+func TestChannelNilAndSubscriberIsolation(t *testing.T) {
+	var absent *Channel
+	if absent.Running() || absent.Subscribers() != nil || absent.Start() == nil {
+		t.Fatal("nil channel reported usable")
+	}
+	if sub, err := absent.Subscribe(); err == nil || sub != nil {
+		t.Fatal("subscribed to nil channel")
+	}
+	absent.Publish(t.Context(), nil)
+	common.Must(absent.Unsubscribe(nil))
+	common.Must(absent.Close())
+
+	c := NewChannel(nil)
+	sub, err := c.Subscribe()
+	common.Must(err)
+	common.Must(c.Unsubscribe(nil))
+	list := c.Subscribers()
+	list[0] = nil
+	if got := c.Subscribers(); len(got) != 1 || got[0] != sub {
+		t.Fatal("subscriber list was modified through a snapshot or nil unsubscribe")
+	}
+	common.Must(c.Close())
+	if _, ok := <-sub; ok {
+		t.Fatal("subscriber survived close before start")
+	}
+	if sub, err := c.Subscribe(); err == nil || sub != nil {
+		t.Fatal("subscription accepted after close")
+	}
+
+	unbuffered := NewChannel(&ChannelConfig{BufferSize: -1})
+	sub, err = unbuffered.Subscribe()
+	common.Must(err)
+	if cap(sub) != 0 {
+		t.Fatal("negative buffer size should use an unbuffered channel")
+	}
+	common.Must(unbuffered.Close())
+}
+
+func TestChannelShutdownAndRestart(t *testing.T) {
+	for _, blocking := range []bool{true, false} {
+		t.Run(fmt.Sprintf("blocking=%t", blocking), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := NewChannel(&ChannelConfig{Blocking: blocking})
+				common.Must(c.Start())
+				defer func() { common.Must(c.Close()) }()
+				sub, err := c.Subscribe()
+				common.Must(err)
+				c.Publish(t.Context(), "blocked broadcast")
+				done := make(chan struct{})
+				go func() {
+					c.Publish(t.Context(), "pending publish")
+					close(done)
+				}()
+				synctest.Wait()
+				common.Must(c.Close())
+				<-done
+				if _, ok := <-sub; ok {
+					t.Fatal("old subscription still open")
+				}
+				common.Must(c.Start())
+				fresh, err := c.Subscribe()
+				common.Must(err)
+				c.Publish(t.Context(), nil)
+				if got, ok := <-fresh; !ok || got != nil {
+					t.Fatal("restart leaked a message or closed the new subscription")
+				}
+				common.Must(c.Close())
+			})
+		})
+	}
+}
+
+func TestChannelConcurrentLifecycle(t *testing.T) {
+	c := NewChannel(&ChannelConfig{BufferSize: 1})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 40 {
+				common.Must(c.Start())
+				if sub, err := c.Subscribe(); err == nil {
+					c.Publish(t.Context(), nil)
+					common.Must(c.Unsubscribe(sub))
+				}
+				_ = c.Running()
+				_ = c.Subscribers()
+				common.Must(c.Close())
+			}
+		})
+	}
+	wg.Wait()
+	if c.Running() || len(c.Subscribers()) != 0 {
+		t.Fatal("channel not stopped after concurrent closes")
+	}
+}
+
+func TestChannelConcurrentClose(t *testing.T) {
+	c := NewChannel(nil)
+	common.Must(c.Start())
+	sub, err := c.Subscribe()
+	common.Must(err)
+
+	// Every caller must observe completed shutdown, including a second Close
+	// while the first one is waiting for the dispatcher to exit.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			<-start
+			common.Must(c.Close())
+			select {
+			case _, ok := <-sub:
+				if ok {
+					t.Error("unexpected delivery")
+				}
+			default:
+				t.Error("Close returned before the subscriber closed")
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+}
+
+func TestChannelConcurrentSubscriptionLimit(t *testing.T) {
+	c := NewChannel(&ChannelConfig{SubscriberLimit: 2, BufferSize: 1, Blocking: true})
+	common.Must(c.Start())
+	defer c.Close()
+	permanent, err := c.Subscribe()
+	common.Must(err)
+	for round := range 20 {
+		accepted := make(chan chan interface{}, 8)
+		var wg sync.WaitGroup
+		for range cap(accepted) {
+			wg.Go(func() {
+				sub, err := c.Subscribe()
+				if err != nil {
+					if sub != nil {
+						t.Error("rejected subscription returned a channel")
+					}
+					return
+				}
+				accepted <- sub
+			})
+		}
+		wg.Wait()
+		if len(accepted) != 1 {
+			t.Fatalf("accepted %d subscribers for one slot", len(accepted))
+		}
+		c.Publish(t.Context(), round)
+		common.Must(c.Unsubscribe(<-accepted))
+		if got := c.Subscribers(); len(got) != 1 || got[0] != permanent {
+			t.Fatalf("unexpected subscribers after round %d: %v", round, got)
+		}
+		if got := <-permanent; got != round {
+			t.Fatalf("received %v, want round %d", got, round)
+		}
 	}
 }

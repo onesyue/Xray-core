@@ -29,33 +29,43 @@ func IsValidTLSVersion(major, minor byte) bool {
 	return major == 3
 }
 
-// ReadClientHello returns server name (if any) from TLS client hello message.
+// ReadClientHello sets h.domain only after parsing a complete ClientHello.
 // https://github.com/golang/go/blob/master/src/crypto/tls/handshake_messages.go#L300
 func ReadClientHello(data []byte, h *SniffHeader) error {
-	if len(data) < 42 {
+	if len(data) < 4 {
 		return common.ErrNoClue
+	}
+	if data[0] != 1 { // client_hello
+		return errNotClientHello
+	}
+	bodyLen := int(data[1])<<16 | int(data[2])<<8 | int(data[3])
+	if bodyLen > len(data)-4 {
+		return common.ErrNoClue
+	}
+	if bodyLen != len(data)-4 || len(data) < 39 || !IsValidTLSVersion(data[4], data[5]) {
+		return errNotClientHello
 	}
 	sessionIDLen := int(data[38])
 	if sessionIDLen > 32 || len(data) < 39+sessionIDLen {
-		return common.ErrNoClue
+		return errNotClientHello
 	}
 	data = data[39+sessionIDLen:]
 	if len(data) < 2 {
-		return common.ErrNoClue
+		return errNotClientHello
 	}
 	// cipherSuiteLen is the number of bytes of cipher suite numbers. Since
 	// they are uint16s, the number must be even.
 	cipherSuiteLen := int(data[0])<<8 | int(data[1])
-	if cipherSuiteLen%2 == 1 || len(data) < 2+cipherSuiteLen {
+	if cipherSuiteLen == 0 || cipherSuiteLen%2 == 1 || len(data) < 2+cipherSuiteLen {
 		return errNotClientHello
 	}
 	data = data[2+cipherSuiteLen:]
 	if len(data) < 1 {
-		return common.ErrNoClue
+		return errNotClientHello
 	}
 	compressionMethodsLen := int(data[0])
-	if len(data) < 1+compressionMethodsLen {
-		return common.ErrNoClue
+	if compressionMethodsLen == 0 || len(data) < 1+compressionMethodsLen {
+		return errNotClientHello
 	}
 	data = data[1+compressionMethodsLen:]
 
@@ -69,6 +79,8 @@ func ReadClientHello(data []byte, h *SniffHeader) error {
 		return errNotClientHello
 	}
 
+	var serverName []byte
+	seenServerName := false
 	for len(data) != 0 {
 		if len(data) < 4 {
 			return errNotClientHello
@@ -82,12 +94,13 @@ func ReadClientHello(data []byte, h *SniffHeader) error {
 
 		if extension == 0x00 { /* extensionServerName */
 			d := data[:length]
-			if len(d) < 2 {
+			if seenServerName || len(d) < 2 {
 				return errNotClientHello
 			}
+			seenServerName = true
 			namesLen := int(d[0])<<8 | int(d[1])
 			d = d[2:]
-			if len(d) != namesLen {
+			if namesLen == 0 || len(d) != namesLen {
 				return errNotClientHello
 			}
 			for len(d) > 0 {
@@ -97,18 +110,17 @@ func ReadClientHello(data []byte, h *SniffHeader) error {
 				nameType := d[0]
 				nameLen := int(d[1])<<8 | int(d[2])
 				d = d[3:]
-				if len(d) < nameLen {
+				if nameLen == 0 || len(d) < nameLen {
 					return errNotClientHello
 				}
 				if nameType == 0 {
-					// RFC 6066 requires a non-empty HostName.
-					if nameLen == 0 {
+					if serverName != nil {
 						return errNotClientHello
 					}
+					serverName = d[:nameLen]
 					// QUIC separated across packets
 					// May cause the serverName to be incomplete
-					b := byte(0)
-					for _, b = range d[:nameLen] {
+					for _, b := range serverName {
 						if b <= ' ' {
 							return protocol.ErrProtoNeedMoreData
 						}
@@ -116,12 +128,9 @@ func ReadClientHello(data []byte, h *SniffHeader) error {
 					// An SNI value may not include a
 					// trailing dot. See
 					// https://tools.ietf.org/html/rfc6066#section-3.
-					if b == '.' {
+					if serverName[nameLen-1] == '.' {
 						return errNotClientHello
 					}
-					serverName := string(d[:nameLen])
-					h.domain = serverName
-					return nil
 				}
 				d = d[nameLen:]
 			}
@@ -129,7 +138,11 @@ func ReadClientHello(data []byte, h *SniffHeader) error {
 		data = data[length:]
 	}
 
-	return errNotTLS
+	if serverName == nil {
+		return errNotTLS
+	}
+	h.domain = string(serverName)
+	return nil
 }
 
 func SniffTLS(b []byte) (*SniffHeader, error) {

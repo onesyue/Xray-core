@@ -2,28 +2,54 @@ package reality
 
 import (
 	"context"
-	"crypto/ecdh"
-	"crypto/mldsa"
 	"io"
 	"net"
 	"os"
+	"sync/atomic"
 	"time"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/xtls/reality"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
+// DialContextFunc dials a REALITY camouflage destination.
+type DialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+var (
+	customDialContext  atomic.Pointer[DialContextFunc]
+	defaultREALITYDial net.Dialer
+)
+
+// RegisterDialContext installs an optional process-wide dialer for REALITY
+// camouflage handshakes. Passing nil restores the default net.Dialer.DialContext.
+func RegisterDialContext(fn DialContextFunc) {
+	if fn == nil {
+		customDialContext.Store(nil)
+		return
+	}
+	hook := fn
+	customDialContext.Store(&hook)
+}
+
+func realityDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if fn := customDialContext.Load(); fn != nil && *fn != nil {
+		return (*fn)(ctx, network, addr)
+	}
+	return defaultREALITYDial.DialContext(ctx, network, addr)
+}
+
 func (c *Config) GetREALITYConfig() *reality.Config {
-	var dialer net.Dialer
 	config := &reality.Config{
-		DialContext: dialer.DialContext,
+		DialContext: realityDialContext,
 
 		Show: c.Show,
 		Type: c.Type,
 		Dest: c.Dest,
 		Xver: byte(c.Xver),
 
+		PrivateKey:   c.PrivateKey,
 		MinClientVer: c.MinClientVer,
 		MaxClientVer: c.MaxClientVer,
 		MaxTimeDiff:  time.Duration(c.MaxTimeDiff) * time.Millisecond,
@@ -33,14 +59,9 @@ func (c *Config) GetREALITYConfig() *reality.Config {
 
 		KeyLogWriter: KeyLogWriterFromConfig(c),
 	}
-	var err error
-	if config.PrivateKey, err = ecdh.X25519().NewPrivateKey(c.PrivateKey); err != nil {
-		panic(err)
-	}
 	if c.Mldsa65Seed != nil {
-		if config.Mldsa65Key, err = mldsa.NewPrivateKey(mldsa.MLDSA65(), c.Mldsa65Seed); err != nil {
-			panic(err)
-		}
+		_, key := mldsa65.NewKeyFromSeed((*[32]byte)(c.Mldsa65Seed))
+		config.Mldsa65Key = key.Bytes()
 	}
 	if c.LimitFallbackUpload != nil {
 		config.LimitFallbackUpload.AfterBytes = c.LimitFallbackUpload.AfterBytes

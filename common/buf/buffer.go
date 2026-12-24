@@ -267,6 +267,7 @@ func (b *Buffer) Write(data []byte) (int, error) {
 	nBytes := copy(b.v[b.end:], data)
 	b.end += int32(nBytes)
 	if nBytes < len(data) {
+		diagnostics.writePressure.Add(1)
 		return nBytes, ErrBufferFull
 	}
 	return nBytes, nil
@@ -275,6 +276,7 @@ func (b *Buffer) Write(data []byte) (int, error) {
 // WriteByte writes a single byte into the buffer.
 func (b *Buffer) WriteByte(v byte) error {
 	if b.IsFull() {
+		diagnostics.writePressure.Add(1)
 		return ErrBufferFull
 	}
 	b.v[b.end] = v
@@ -332,11 +334,13 @@ func (b *Buffer) ReadFrom(reader io.Reader) (int64, error) {
 
 // ReadFullFrom reads exact size of bytes from given reader, or until error occurs.
 func (b *Buffer) ReadFullFrom(reader io.Reader, size int32) (int64, error) {
-	end := b.end + size
-	if end > int32(len(b.v)) {
-		v := end
-		return 0, errors.New("out of bound: ", v)
+	if size < 0 || size > b.Available() {
+		if size > 0 {
+			diagnostics.readPressure.Add(1)
+		}
+		return 0, errors.New("out of bound: ", int64(b.end)+int64(size))
 	}
+	end := b.end + size
 	n, err := io.ReadFull(reader, b.v[b.end:end])
 	b.end += int32(n)
 	return int64(n), err

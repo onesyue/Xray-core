@@ -16,7 +16,8 @@ type DNSLog struct {
 }
 
 func (l *DNSLog) String() string {
-	builder := &strings.Builder{}
+	var builder strings.Builder
+	builder.Grow(len(l.Server) + len(l.Status) + len(l.Domain) + len("   -> []"))
 
 	// Server got answer: domain -> [ip1, ip2] 23ms
 	builder.WriteString(l.Server)
@@ -25,7 +26,12 @@ func (l *DNSLog) String() string {
 	builder.WriteString(" ")
 	builder.WriteString(l.Domain)
 	builder.WriteString(" -> [")
-	builder.WriteString(joinNetIP(l.Result))
+	for i, ip := range l.Result {
+		if i > 0 {
+			builder.WriteString(", ")
+		}
+		builder.WriteString(ip.String())
+	}
 	builder.WriteString("]")
 
 	if l.Elapsed > 0 {
@@ -47,14 +53,3 @@ var (
 	DNSCacheHit       = dnsStatus("cache HIT:")
 	DNSCacheOptimiste = dnsStatus("cache OPTIMISTE:")
 )
-
-func joinNetIP(ips []net.IP) string {
-	if len(ips) == 0 {
-		return ""
-	}
-	sips := make([]string, 0, len(ips))
-	for _, ip := range ips {
-		sips = append(sips, ip.String())
-	}
-	return strings.Join(sips, ", ")
-}

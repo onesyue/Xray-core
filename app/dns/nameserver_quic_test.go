@@ -1,87 +1,77 @@
-package dns_test
+package dns
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
-	. "github.com/xtls/xray-core/app/dns"
-	"github.com/xtls/xray-core/common"
-	"github.com/xtls/xray-core/common/net"
+	"github.com/apernet/quic-go"
 	"github.com/xtls/xray-core/features/dns"
 )
 
+func checkQUIC(t *testing.T, opt dns.IPOption, checkCache bool) {
+	t.Helper()
+	// Trust only the fixture certificate, without changing the resolver's
+	// system roots or disabling hostname or chain verification.
+	fixture := httptest.NewTLSServer(nil)
+	cert := fixture.Certificate()
+	identity := fixture.TLS.Certificates
+	fixture.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	ln, err := quic.ListenAddr("localhost:0", &tls.Config{
+		Certificates: identity, NextProtos: []string{NextProtoDQ},
+	}, nil)
+	if err != nil {
+		t.Fatal("cannot start QUIC fixture")
+	}
+	up := new(loopbackDNS)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept(t.Context())
+		if err != nil {
+			return
+		}
+		defer conn.CloseWithError(0, "")
+		for {
+			stream, err := conn.AcceptStream(t.Context())
+			if err != nil {
+				return
+			}
+			up.serveFrame(stream)
+		}
+	}()
+	t.Cleanup(func() { ln.Close(); <-done })
+	s, err := NewQUICNameServer(&url.URL{Scheme: "quic", Host: "resolver.test"}, false, false, 0, nil)
+	if err != nil {
+		t.Fatal("cannot initialize QUIC resolver")
+	}
+	defer s.cacheController.cacheCleanup.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	s.connection, err = quic.DialAddr(ctx, ln.Addr().String(), &tls.Config{
+		RootCAs: roots, ServerName: cert.DNSNames[0], NextProtos: []string{NextProtoDQ},
+	}, nil)
+	if err != nil {
+		t.Fatal("cannot verify QUIC fixture")
+	}
+	defer s.connection.CloseWithError(0, "")
+	up.check(t, s, opt, 2*time.Second, checkCache)
+}
+
 func TestQUICNameServer(t *testing.T) {
-	url, err := url.Parse("quic://dns.adguard-dns.com")
-	common.Must(err)
-	s, err := NewQUICNameServer(url, false, false, 0, net.IP(nil))
-	common.Must(err)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*2)
-	ips, _, err := s.QueryIP(ctx, "google.com", dns.IPOption{
-		IPv4Enable: true,
-		IPv6Enable: true,
-	})
-	cancel()
-	common.Must(err)
-	if len(ips) == 0 {
-		t.Error("expect some ips, but got 0")
-	}
-	ctx2, cancel := context.WithTimeout(context.Background(), time.Second*5)
-	ips2, _, err := s.QueryIP(ctx2, "google.com", dns.IPOption{
-		IPv4Enable: true,
-		IPv6Enable: true,
-	})
-	cancel()
-	common.Must(err)
-	if r := cmp.Diff(ips2, ips); r != "" {
-		t.Fatal(r)
-	}
+	checkQUIC(t, dns.IPOption{IPv4Enable: true, IPv6Enable: true}, true)
 }
 
 func TestQUICNameServerWithIPv4Override(t *testing.T) {
-	url, err := url.Parse("quic://dns.adguard-dns.com")
-	common.Must(err)
-	s, err := NewQUICNameServer(url, false, false, 0, net.IP(nil))
-	common.Must(err)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*2)
-	ips, _, err := s.QueryIP(ctx, "google.com", dns.IPOption{
-		IPv4Enable: true,
-		IPv6Enable: false,
-	})
-	cancel()
-	common.Must(err)
-	if len(ips) == 0 {
-		t.Error("expect some ips, but got 0")
-	}
-
-	for _, ip := range ips {
-		if len(ip) != net.IPv4len {
-			t.Error("expect only IPv4 response from DNS query")
-		}
-	}
+	checkQUIC(t, dns.IPOption{IPv4Enable: true}, false)
 }
 
 func TestQUICNameServerWithIPv6Override(t *testing.T) {
-	url, err := url.Parse("quic://dns.adguard-dns.com")
-	common.Must(err)
-	s, err := NewQUICNameServer(url, false, false, 0, net.IP(nil))
-	common.Must(err)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*2)
-	ips, _, err := s.QueryIP(ctx, "google.com", dns.IPOption{
-		IPv4Enable: false,
-		IPv6Enable: true,
-	})
-	cancel()
-	common.Must(err)
-	if len(ips) == 0 {
-		t.Error("expect some ips, but got 0")
-	}
-
-	for _, ip := range ips {
-		if len(ip) != net.IPv6len {
-			t.Error("expect only IPv6 response from DNS query")
-		}
-	}
+	checkQUIC(t, dns.IPOption{IPv6Enable: true}, false)
 }

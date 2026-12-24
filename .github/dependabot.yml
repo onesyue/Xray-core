@@ -1,3 +1,5 @@
+# Owner policy: no automatic Issues or PRs. Security-update PRs are separately
+# disabled in repository settings; dependency alerts and scans remain enabled.
 # To get started with Dependabot version updates, you'll need to specify which
 # package ecosystems to update and where the package manifests are located.
 # Please see the documentation for all configuration options:
@@ -6,10 +8,25 @@
 version: 2
 updates:
   - package-ecosystem: "gomod"
+    open-pull-requests-limit: 0
     directory: "/" # Location of package manifests
     schedule:
       interval: "daily"
+    # 供应链冷却：新版本发布满 3 天才开 PR，给被投毒版本留出下架窗口（安全更新不受此限）。
+    cooldown:
+      default-days: 3
+    ignore:
+      # Held strictly below 8cdf7bf9 (20260908062103), which rejects every
+      # ClientHello without an X25519MLKEM768 key share and would lock out
+      # default-configured clients. See yue-node fork-ledger.yaml,
+      # reality-classical-keyshare-hold. Moving it is a deliberate decision,
+      # never a bot PR.
+      - dependency-name: "github.com/xtls/reality"
   - package-ecosystem: "github-actions"
+    open-pull-requests-limit: 0
     directory: "/"
     schedule:
       interval: "daily"
+    # 供应链冷却：Actions 以可重指的 tag 分发，冷却更长（安全更新不受此限）。
+    cooldown:
+      default-days: 7
