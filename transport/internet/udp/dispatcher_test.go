@@ -2,6 +2,7 @@ package udp_test
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -86,5 +87,61 @@ func TestSameDestinationDispatching(t *testing.T) {
 	}
 	if v := atomic.LoadUint32(&msgCount); v != 6 {
 		t.Error("msgCount: ", v)
+	}
+}
+
+func TestDispatcherLocalTerminationRace(t *testing.T) {
+	ctx := t.Context()
+	dest := net.UDPDestination(net.LocalHostIP, 5353)
+
+	td := &TestDispatcher{
+		OnDispatch: func(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+			uplinkReader, uplinkWriter := pipe.New(pipe.WithSizeLimit(4096))
+			downlinkReader, downlinkWriter := pipe.New(pipe.WithSizeLimit(4096))
+			go func() {
+				defer common.Close(downlinkWriter)
+				for {
+					data, err := uplinkReader.ReadMultiBuffer()
+					if err != nil {
+						return
+					}
+					if err := downlinkWriter.WriteMultiBuffer(data); err != nil {
+						buf.ReleaseMulti(data)
+						return
+					}
+				}
+			}()
+			return &transport.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
+		},
+	}
+
+	for round := 0; round < 32; round++ {
+		d := NewDispatcher(td, func(ctx context.Context, packet *udp.Packet) {
+			packet.Payload.Release()
+		})
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 16; i++ {
+				b := buf.New()
+				b.WriteString("ping")
+				d.Dispatch(ctx, dest, b)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 16; i++ {
+				b := buf.New()
+				b.WriteString("pong")
+				d.Dispatch(ctx, dest, b)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Millisecond)
+			d.RemoveRay()
+		}()
+		wg.Wait()
 	}
 }

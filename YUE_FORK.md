@@ -13,9 +13,13 @@ deployed revision are owned by that repository and the deployment pipeline.
 - Exact base commit: `676eaf66f8f05d4d558ee7a74b4736623d3feeb9` — upstream
   tag [`v26.11.9`](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)
   (published 2026-11-09). Merged 2026-12-24 from `v26.10.21-yue.13`
-  (`e5f8ebb12d17f9a61004357d6b7286aa9e97084c`). `core.Version` is `26.11.9`.
-  Proposed tag `v26.11.9-yue.1` is signed by the release owner. This lane does
-  not push it. `v26.12.22` stays out until 2026-12-29.
+  (`e5f8ebb12d17f9a61004357d6b7286aa9e97084c`) as `v26.11.9-yue.1`
+  (`03b90bb936bf63afb45f3bb9d4dfcf4e89dc7cda`). `core.Version` is `26.11.9`,
+  and `go.mod` replaces `github.com/xtls/reality` with
+  `github.com/onesyue/REALITY v0.0.0-yue.6` (`c28930728271`: `yue.5` plus the
+  10s masquerade-target probe deadline from `XTLS/REALITY` `#43` / `4bb46b2a`,
+  retaining classical `X25519` ClientHello fallback and Go 1.27 by-value
+  `Conn.rawInput` compatibility). `v26.12.22` stays out until 2026-12-29.
 - Previous bases: `1b1647cd9ddf0abc34b981d4611fc03bcac1ca74` (upstream tag
   `v26.10.21`); `701af60772cda123492f86e383e1fdba066614a9` (upstream tag
   `v26.10.10`, withdrawn; tags `v26.10.10-yue.1` / `v26.10.10-yue.2`);
@@ -24,6 +28,17 @@ deployed revision are owned by that repository and the deployment pipeline.
   `cd4ce973e9f6ef3a7acf9a7030927b4143f9ea47` (`upstream/main`,
   2026-09-04, tags `v26.9.4-yue.1` / `v26.9.11-yue.1`);
   `5ca6f4b7d4dc20a881d4330e498892697627ec0c` (= tag `v26.7.28`).
+
+### 2026-12-25 selected backports onto `v26.11.9-yue.1` (`v26.11.9-yue.2` candidate)
+
+Same upstream base `676eaf66` (`v26.11.9`) and `github.com/onesyue/REALITY v0.0.0-yue.6`:
+
+| Upstream commit / PR | Disposition |
+|---|---|
+| `02cf0f60` (`#7431`) | **Adopted.** Update `github.com/klauspost/compress` to `v1.20.4` (`CVE-2026-116591`). |
+| `88227214` (`#7649`) | **Adopted.** `common/buf` `ReadVReader` (`readv_reader.go`, `readv_posix.go`, `readv_windows.go`, `readv_unix.go`) returns non-`EAGAIN` `readv` syscall errors immediately instead of returning `-1` and waiting for readability again (`TestReadvReaderReturnsSyscallErrorImmediately`). |
+| `b1905088` (`#7411`) | **Adopted.** `transport/internet/udp/dispatcher.go` stores `connEntry.closed` as `atomic.Bool` and logs local UDP input closure at debug level without racing `terminate()` against `getInboundRay`/`handleInput` (`TestDispatcherLocalTerminationRace`). |
+| `881d5abd` (`#7661`) | **Adopted with classical `X25519` compatibility preserved.** Disable adaptive TLS record sizing (`DynamicRecordSizingDisabled: true`) on `reality.Config`, `reality.UClient`, and `tls.UConn`, apply Chrome's 30s handshake timeout (`tls.UConn.HandshakeContext` / `tls.ChromeClient`), and always close `tls.UConn` / `reality.UConn` directly without emitting `close_notify` (keeping `SuppressCloseNotify` as a no-op method for embedder interface compatibility while server `tls.Conn` and `reality.Conn` continue suppressing `close_notify` on Vision direct-copy switch). `TestRealityServerAcceptsClassicalX25519ClientHello` and `TestRealityDynamicRecordSizingDisabled` pass. |
 
 ### 2026-10-26 rebase onto `v26.10.21` (`701af607..1b1647cd`)
 

@@ -166,30 +166,57 @@ func newRealityPair(t *testing.T) realityPair {
 }
 
 func TestRealityCloseAfterDirectCopyWritesNothingToRawSocket(t *testing.T) {
-	sides := []struct {
-		name string
-		pick func(realityPair) (net.Conn, *closeRecorder)
-	}{
-		{"server reality.Conn", func(p realityPair) (net.Conn, *closeRecorder) { return p.server, p.serverRaw }},
-		{"client reality.UConn", func(p realityPair) (net.Conn, *closeRecorder) { return p.client, p.clientRaw }},
+	t.Run("server reality.Conn/control", func(t *testing.T) {
+		p := newRealityPair(t)
+		p.serverRaw.mark()
+		_ = p.server.Close()
+		if p.serverRaw.bytesSinceMark() == 0 {
+			t.Fatal("close without suppression wrote nothing; the recorder is not observing the raw socket")
+		}
+	})
+	t.Run("server reality.Conn/suppressed", func(t *testing.T) {
+		p := newRealityPair(t)
+		proxy.SuppressOuterCloseNotify(p.server)
+		p.serverRaw.mark()
+		_ = p.server.Close()
+		if n := p.serverRaw.bytesSinceMark(); n != 0 {
+			t.Fatalf("close after direct-copy suppression wrote %d bytes (a close_notify under stale keys) to the raw socket", n)
+		}
+	})
+	t.Run("client reality.UConn/always-suppressed", func(t *testing.T) {
+		// Per XTLS/Xray-core #7661, Chrome uTLS always closes the underlying
+		// transport directly without sending a close_notify alert.
+		p := newRealityPair(t)
+		p.clientRaw.mark()
+		_ = p.client.Close()
+		if n := p.clientRaw.bytesSinceMark(); n != 0 {
+			t.Fatalf("client reality.UConn close wrote %d bytes; expected direct transport close without close_notify", n)
+		}
+	})
+	t.Run("client reality.UConn/suppressed", func(t *testing.T) {
+		p := newRealityPair(t)
+		proxy.SuppressOuterCloseNotify(p.client)
+		p.clientRaw.mark()
+		_ = p.client.Close()
+		if n := p.clientRaw.bytesSinceMark(); n != 0 {
+			t.Fatalf("close after direct-copy suppression wrote %d bytes (a close_notify under stale keys) to the raw socket", n)
+		}
+	})
+}
+
+func TestRealityDynamicRecordSizingDisabled(t *testing.T) {
+	priv := make([]byte, 32)
+	if _, err := rand.Read(priv); err != nil {
+		t.Fatal(err)
 	}
-	for _, side := range sides {
-		t.Run(side.name+"/control", func(t *testing.T) {
-			conn, rec := side.pick(newRealityPair(t))
-			rec.mark()
-			_ = conn.Close()
-			if rec.bytesSinceMark() == 0 {
-				t.Fatal("close without suppression wrote nothing; the recorder is not observing the raw socket")
-			}
-		})
-		t.Run(side.name+"/suppressed", func(t *testing.T) {
-			conn, rec := side.pick(newRealityPair(t))
-			proxy.SuppressOuterCloseNotify(conn)
-			rec.mark()
-			_ = conn.Close()
-			if n := rec.bytesSinceMark(); n != 0 {
-				t.Fatalf("close after direct-copy suppression wrote %d bytes (a close_notify under stale keys) to the raw socket", n)
-			}
-		})
+	cfg := (&reality.Config{
+		Dest:        "127.0.0.1:443",
+		Type:        "tcp",
+		ServerNames: []string{"www.example.com"},
+		PrivateKey:  priv,
+		ShortIds:    [][]byte{{1, 2, 3, 4, 5, 6, 7, 8}},
+	}).GetREALITYConfig()
+	if !cfg.DynamicRecordSizingDisabled {
+		t.Fatal("expected GetREALITYConfig().DynamicRecordSizingDisabled to be true")
 	}
 }

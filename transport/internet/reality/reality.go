@@ -79,22 +79,18 @@ func ServerContext(ctx context.Context, c net.Conn, config *reality.Config) (net
 
 type UConn struct {
 	*utls.UConn
-	Config              *Config
-	ServerName          string
-	AuthKey             []byte
-	Verified            bool
-	suppressCloseNotify atomic.Bool
+	Config     *Config
+	ServerName string
+	AuthKey    []byte
+	Verified   bool
 }
 
 func (c *UConn) SuppressCloseNotify() {
-	c.suppressCloseNotify.Store(true)
+	// Chrome uTLS always closes the underlying transport directly without sending close_notify.
 }
 
 func (c *UConn) Close() error {
-	if c.suppressCloseNotify.Load() {
-		return c.NetConn().Close()
-	}
-	return c.UConn.Close()
+	return c.NetConn().Close()
 }
 
 func (c *UConn) HandshakeAddress() net.Address {
@@ -199,11 +195,12 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 		Config: config,
 	}
 	utlsConfig := &utls.Config{
-		VerifyPeerCertificate:  uConn.VerifyPeerCertificate,
-		ServerName:             config.ServerName,
-		InsecureSkipVerify:     true,
-		SessionTicketsDisabled: true,
-		KeyLogWriter:           KeyLogWriterFromConfig(config),
+		DynamicRecordSizingDisabled: true,
+		VerifyPeerCertificate:       uConn.VerifyPeerCertificate,
+		ServerName:                  config.ServerName,
+		InsecureSkipVerify:          true,
+		SessionTicketsDisabled:      true,
+		KeyLogWriter:                KeyLogWriterFromConfig(config),
 	}
 	if closer, ok := utlsConfig.KeyLogWriter.(io.Closer); ok {
 		defer closer.Close()
@@ -264,7 +261,8 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 		aead.Seal(hello.SessionId[:0], hello.Random[20:], hello.SessionId[:16], hello.Raw)
 		copy(sessionID, hello.SessionId)
 	}
-	err := uConn.HandshakeContext(ctx)
+	handshake := tls.UConn{UConn: uConn.UConn}
+	err := handshake.HandshakeContext(ctx)
 	recordClientHandshake(err, uConn.Verified)
 	if err != nil {
 		return nil, err
