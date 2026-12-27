@@ -3,6 +3,7 @@
 package inbound
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -10,11 +11,29 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy"
 	hysteriaProxy "github.com/xtls/xray-core/proxy/hysteria"
+	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/hysteria"
 )
+
+type diagnosticTestDispatcher struct {
+	link *transport.Link
+	err  error
+}
+
+func (*diagnosticTestDispatcher) Type() any    { return routing.DispatcherType() }
+func (*diagnosticTestDispatcher) Start() error { return nil }
+func (*diagnosticTestDispatcher) Close() error { return nil }
+func (d *diagnosticTestDispatcher) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+	return d.link, d.err
+}
+
+func (d *diagnosticTestDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
+	return d.err
+}
 
 func TestHysteriaListenDiagnostics(t *testing.T) {
 	ctx, snapshot := WithDiagnostics(t.Context())

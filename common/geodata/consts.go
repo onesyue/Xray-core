@@ -40,8 +40,10 @@ var privateIPMatcher = sync.OnceValue(func() IPMatcher {
 		"224.0.0.0/4",
 
 		// https://www.iana.org/assignments/iana-ipv6-special-registry
-		"::1/128", // Loopback Address
-		"::/128",  // Unspecified Address
+		"::1/128",         // Loopback Address
+		"::/128",          // Unspecified Address
+		"::/96",           // IPv4-Compatible Address (RFC 4291, deprecated)
+		"::ffff:0:0:0/96", // SIIT IPv4-Translated Address (RFC 2765)
 		// "::ffff:0:0/96",     // IPv4-mapped Address
 		"64:ff9b::/96",   // IPv4-IPv6 Translat.
 		"64:ff9b:1::/48", // IPv4-IPv6 Translat.

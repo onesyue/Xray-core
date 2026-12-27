@@ -68,10 +68,8 @@ func Server(c net.Conn, config *reality.Config) (net.Conn, error) {
 
 // ServerContext keeps shutdown ownership only until REALITY authentication or fallback completes.
 func ServerContext(ctx context.Context, c net.Conn, config *reality.Config) (net.Conn, error) {
-	peer := c.RemoteAddr() // The server closes the connection on rejection.
 	realityConn, err := reality.Server(ctx, c, config)
 	if err != nil {
-		recordServerFailure(peer, err)
 		return nil, err
 	}
 	return &Conn{Conn: realityConn}, nil
@@ -262,9 +260,7 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 		copy(sessionID, hello.SessionId)
 	}
 	handshake := tls.UConn{UConn: uConn.UConn}
-	err := handshake.HandshakeContext(ctx)
-	recordClientHandshake(err, uConn.Verified)
-	if err != nil {
+	if err := handshake.HandshakeContext(ctx); err != nil {
 		return nil, err
 	}
 	if config.Show {

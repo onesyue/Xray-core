@@ -97,17 +97,16 @@ func TestDispatchRouting(t *testing.T) {
 	for _, tc := range []struct {
 		name, forced, rule string
 		noDefault          bool
-		want               Diagnostics
+		wantMissing        bool
 	}{
-		{"default", "", "", false, Diagnostics{RouteDefault: 1}},
-		{"forced beats rule", "selected", "missing", false, Diagnostics{RouteForced: 1}},
-		{"rule", "", "selected", false, Diagnostics{RouteRule: 1}},
-		{"missing forced", "missing", "selected", false, Diagnostics{RouteMissing: 1}},
-		{"missing rule", "", "missing", false, Diagnostics{RouteMissing: 1}},
-		{"missing default", "", "", true, Diagnostics{RouteMissing: 1}},
+		{"default", "", "", false, false},
+		{"forced beats rule", "selected", "missing", false, false},
+		{"rule", "", "selected", false, false},
+		{"missing forced", "missing", "selected", false, true},
+		{"missing rule", "", "missing", false, true},
+		{"missing default", "", "", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			enableDiagnostics(t)
 			calls := 0
 			m := dispatchManager{}
 			if !tc.noDefault {
@@ -131,7 +130,7 @@ func TestDispatchRouting(t *testing.T) {
 			if link.Reader != up || link.Writer != down {
 				t.Fatal("dispatcher replaced caller endpoints")
 			}
-			if tc.want.RouteMissing != 0 {
+			if tc.wantMissing {
 				if calls != 0 {
 					t.Fatal("missing route reached a handler")
 				}
@@ -144,9 +143,6 @@ func TestDispatchRouting(t *testing.T) {
 			} else if calls != 1 {
 				t.Fatalf("handler calls = %d", calls)
 			}
-			if got := SnapshotDiagnostics(); got != tc.want {
-				t.Fatalf("diagnostics = %+v, want %+v", got, tc.want)
-			}
 		})
 	}
 }
@@ -158,7 +154,6 @@ func (r finalReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 }
 
 func TestDispatchSniffReplayAndFallback(t *testing.T) {
-	enableDiagnostics(t)
 	dest := net.TCPDestination(net.LocalHostIP, 80)
 	for _, tc := range []struct{ name, data, protocol string }{
 		{"match", "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n", "http1"},
@@ -187,17 +182,14 @@ func TestDispatchSniffReplayAndFallback(t *testing.T) {
 			}
 		})
 	}
-	got := SnapshotDiagnostics()
-	if got.SniffMatches != 1 || got.SniffFallbacks != 1 || got.RouteDefault != 2 {
-		t.Fatalf("diagnostics = %+v", got)
-	}
 }
 
 func TestDispatchRejectsIncompleteLinks(t *testing.T) {
-	enableDiagnostics(t)
 	d := DefaultDispatcher{ohm: dispatchManager{}}
 	for _, link := range []*transport.Link{
-		nil, {Reader: finalReader("")}, {Writer: buf.Discard},
+		nil,
+		{Reader: finalReader("")},
+		{Writer: buf.Discard},
 		{Reader: (*pipe.Reader)(nil), Writer: buf.Discard},
 		{Reader: finalReader(""), Writer: (*pipe.Writer)(nil)},
 	} {
@@ -208,13 +200,9 @@ func TestDispatchRejectsIncompleteLinks(t *testing.T) {
 			t.Fatalf("invalid link error = %v", err)
 		}
 	}
-	if got := SnapshotDiagnostics().DispatchRejected; got != 5 {
-		t.Fatalf("rejections = %d", got)
-	}
 }
 
 func TestDispatchCloseDuringRouting(t *testing.T) {
-	enableDiagnostics(t)
 	started, resume := make(chan struct{}), make(chan struct{})
 	d := DefaultDispatcher{
 		ohm: dispatchManager{handler: dispatchHandler{run: func(_ context.Context, link *transport.Link) {
@@ -245,8 +233,5 @@ func TestDispatchCloseDuringRouting(t *testing.T) {
 	close(resume)
 	if _, err := link.Reader.(buf.TimeoutReader).ReadMultiBufferTimeout(2 * time.Second); err != io.EOF {
 		t.Fatalf("downlink error = %v", err)
-	}
-	if got := SnapshotDiagnostics(); got != (Diagnostics{DispatchRejected: 3}) {
-		t.Fatalf("diagnostics = %+v", got)
 	}
 }

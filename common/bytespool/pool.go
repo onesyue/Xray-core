@@ -2,71 +2,42 @@ package bytespool
 
 import "sync"
 
-func createAllocFunc(size int32) func() interface{} {
-	return func() interface{} {
-		return make([]byte, size)
-	}
-}
-
-// The following parameters controls the size of buffer pools.
+// The following parameters control the size of buffer pools.
 // There are numPools pools. Starting from 2k size, the size of each pool is sizeMulti of the previous one.
 // Package buf is guaranteed to not use buffers larger than the largest pool.
 // Other packets may use larger buffers.
 const (
 	numPools  = 4
 	sizeMulti = 4
+
+	poolSize0 = 2048
+	poolSize1 = poolSize0 * sizeMulti // 8192
+	poolSize2 = poolSize1 * sizeMulti // 32768
+	poolSize3 = poolSize2 * sizeMulti // 131072
 )
 
 var (
-	pool     [numPools]sync.Pool
-	poolSize [numPools]int32
+	pool = [numPools]sync.Pool{
+		{New: func() any { return new([poolSize0]byte) }},
+		{New: func() any { return new([poolSize1]byte) }},
+		{New: func() any { return new([poolSize2]byte) }},
+		{New: func() any { return new([poolSize3]byte) }},
+	}
+	poolSize = [numPools]int32{poolSize0, poolSize1, poolSize2, poolSize3}
 )
 
-func init() {
-	size := int32(2048)
-	for i := 0; i < numPools; i++ {
-		pool[i] = sync.Pool{
-			New: createAllocFunc(size),
-		}
-		poolSize[i] = size
-		size *= sizeMulti
-	}
-}
-
-func bucketIndex(size int32) int {
-	if size < 0 {
-		return -1
-	}
-	for idx, ps := range poolSize {
-		if size <= ps {
-			return idx
-		}
-	}
-	return -1
-}
-
-// Snapshot returns the bucket capacities in bytes, smallest first.
-// It copies the configuration without borrowing buffers from the pools.
-func Snapshot() [numPools]int32 {
-	return poolSize
-}
-
-// BucketSize reports the capacity of the smallest pool that fits size,
-// without acquiring a buffer. Negative and oversized requests return (0, false).
-func BucketSize(size int32) (int32, bool) {
-	if idx := bucketIndex(size); idx >= 0 {
-		return poolSize[idx], true
-	}
-	return 0, false
-}
-
-// GetPool returns the smallest pool that fits size, or nil for negative
-// sizes and sizes larger than the largest pool.
+// GetPool returns a sync.Pool that generates bytes array with at least the given size.
+// It may return nil if no such pool exists.
 //
 // xray:api:stable
 func GetPool(size int32) *sync.Pool {
-	if idx := bucketIndex(size); idx >= 0 {
-		return &pool[idx]
+	if size < 0 {
+		return nil
+	}
+	for idx, ps := range poolSize {
+		if size <= ps {
+			return &pool[idx]
+		}
 	}
 	return nil
 }
@@ -76,34 +47,71 @@ func GetPool(size int32) *sync.Pool {
 //
 // xray:api:stable
 func Alloc(size int32) []byte {
-	if idx := bucketIndex(size); idx >= 0 {
-		// GetPool also allows direct Put calls, bypassing Free.
-		b, _ := pool[idx].Get().([]byte)
-		if cap(b) == int(poolSize[idx]) {
-			return b[:cap(b)]
-		}
-		return make([]byte, poolSize[idx])
-	}
 	if size < 0 {
 		return nil
 	}
-	return make([]byte, size)
-}
-
-func poolForCapacity(capacity int) *sync.Pool {
-	for i := numPools - 1; i >= 0; i-- {
-		if capacity == int(poolSize[i]) {
-			return &pool[i]
+	switch {
+	case size <= poolSize0:
+		switch v := pool[0].Get().(type) {
+		case *[poolSize0]byte:
+			return v[:]
+		case []byte:
+			if cap(v) == poolSize0 {
+				return v[:poolSize0]
+			}
 		}
+		return make([]byte, poolSize0)
+	case size <= poolSize1:
+		switch v := pool[1].Get().(type) {
+		case *[poolSize1]byte:
+			return v[:]
+		case []byte:
+			if cap(v) == poolSize1 {
+				return v[:poolSize1]
+			}
+		}
+		return make([]byte, poolSize1)
+	case size <= poolSize2:
+		switch v := pool[2].Get().(type) {
+		case *[poolSize2]byte:
+			return v[:]
+		case []byte:
+			if cap(v) == poolSize2 {
+				return v[:poolSize2]
+			}
+		}
+		return make([]byte, poolSize2)
+	case size <= poolSize3:
+		switch v := pool[3].Get().(type) {
+		case *[poolSize3]byte:
+			return v[:]
+		case []byte:
+			if cap(v) == poolSize3 {
+				return v[:poolSize3]
+			}
+		}
+		return make([]byte, poolSize3)
+	default:
+		return make([]byte, size)
 	}
-	return nil
 }
 
 // Free returns a slice to its pool only if its capacity matches a bucket.
 //
 // xray:api:stable
 func Free(b []byte) {
-	if p := poolForCapacity(cap(b)); p != nil {
-		p.Put(b[:cap(b)])
+	switch cap(b) {
+	case poolSize0:
+		b = b[:poolSize0]
+		pool[0].Put((*[poolSize0]byte)(b))
+	case poolSize1:
+		b = b[:poolSize1]
+		pool[1].Put((*[poolSize1]byte)(b))
+	case poolSize2:
+		b = b[:poolSize2]
+		pool[2].Put((*[poolSize2]byte)(b))
+	case poolSize3:
+		b = b[:poolSize3]
+		pool[3].Put((*[poolSize3]byte)(b))
 	}
 }

@@ -15,7 +15,6 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
-	"github.com/xtls/xray-core/proxy/shadowsocks/diagnostics"
 )
 
 type UDPCodec struct {
@@ -212,7 +211,7 @@ func (c *UDPCodec) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 		ciphertext := data[PacketNonceSize:]
 		plain, err := c.chachaCipher.Open(nil, nonce, ciphertext, nil)
 		if err != nil {
-			return DecodedUDPPacket{}, errors.New("failed to decrypt chacha udp packet").Base(aeadError{err})
+			return DecodedUDPPacket{}, errors.New("failed to decrypt chacha udp packet").Base(err)
 		}
 		if len(plain) < 16+1+8+2 {
 			return DecodedUDPPacket{}, ErrPacketTooShort
@@ -279,7 +278,7 @@ func (s *ServerUDPSession) decryptAESPayload(method *CipherMethod, psk []byte, s
 	bodyNonce := rawHeader[4:16]
 	bodyPlain, err := bodyAead.Open(nil, bodyNonce, bodyCipher, nil)
 	if err != nil {
-		return DecodedUDPPacket{}, errors.New("failed to decrypt aes udp body").Base(aeadError{err})
+		return DecodedUDPPacket{}, errors.New("failed to decrypt aes udp body").Base(err)
 	}
 
 	decoded, err := parsePlainUDPPacket(sessionID, packetID, bodyPlain)
@@ -651,7 +650,7 @@ func (s *ClientUDPSession) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 		ciphertext := data[PacketNonceSize:]
 		plain, err := s.codec.chachaCipher.Open(nil, nonce, ciphertext, nil)
 		if err != nil {
-			return DecodedUDPPacket{}, errors.New("failed to decrypt chacha udp packet").Base(aeadError{err})
+			return DecodedUDPPacket{}, errors.New("failed to decrypt chacha udp packet").Base(err)
 		}
 		if len(plain) < 16+1+8+2 {
 			return DecodedUDPPacket{}, ErrPacketTooShort
@@ -707,7 +706,7 @@ func (s *ClientUDPSession) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 	bodyCipher := data[16:]
 	bodyPlain, err := bodyAead.Open(nil, bodyNonce, bodyCipher, nil)
 	if err != nil {
-		return DecodedUDPPacket{}, errors.New("failed to decrypt aes udp body").Base(aeadError{err})
+		return DecodedUDPPacket{}, errors.New("failed to decrypt aes udp body").Base(err)
 	}
 
 	decoded, err := parsePlainUDPPacket(sessionID, packetID, bodyPlain)
@@ -770,10 +769,6 @@ type UDPReader struct {
 }
 
 func (r *UDPReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	return r.readMultiBuffer(nil)
-}
-
-func (r *UDPReader) readMultiBuffer(d *diagnostics.Counters) (buf.MultiBuffer, error) {
 	for {
 		buffer := buf.New()
 		_, err := buffer.ReadFrom(r.Reader)
@@ -784,7 +779,6 @@ func (r *UDPReader) readMultiBuffer(d *diagnostics.Counters) (buf.MultiBuffer, e
 
 		decoded, err := r.Session.DecodePacket(buffer.Bytes())
 		if err != nil {
-			recordDecodeError(d, err)
 			buffer.Release()
 			continue
 		}

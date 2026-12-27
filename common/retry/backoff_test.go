@@ -85,7 +85,6 @@ func TestCancelInPredicate(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
-			before := SnapshotDiagnostics()
 			calls := 0
 			err := Timed(tc.attempts, 10).OnContext(ctx, func(error) bool {
 				cancel()
@@ -97,10 +96,6 @@ func TestCancelInPredicate(t *testing.T) {
 			cancel()
 			if err != context.Canceled || calls != 1 {
 				t.Fatal("predicate cancellation ignored")
-			}
-			before.Canceled++
-			if SnapshotDiagnostics() != before {
-				t.Fatal("cancellation counted as a wait or exhaustion")
 			}
 		})
 	}
@@ -117,14 +112,12 @@ func TestCancelDuringErrorComparison(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		want := SnapshotDiagnostics()
 		calls := 0
 		err := ExponentialBackoff(3, 5000).OnContext(ctx, nil, func() error {
 			calls++
 			return cancelOnFormat{cancel}
 		})
-		want.Canceled++
-		if err != context.Canceled || calls != 2 || SnapshotDiagnostics() != want {
+		if err != context.Canceled || calls != 2 {
 			t.Fatalf("cancellation during comparison started a wait or retry, calls = %d, err = %v", calls, err)
 		}
 	})
@@ -136,15 +129,12 @@ func TestDeadlineDuringReusedBackoff(t *testing.T) {
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		want := SnapshotDiagnostics()
 		calls := 0
 		err := Timed(4, 10).OnContext(ctx, nil, func() error {
 			calls++
 			return transient
 		})
-		want.Canceled++
-		want.BackoffWaits += 2
-		if err != context.DeadlineExceeded || calls != 2 || time.Since(start) != timeout || SnapshotDiagnostics() != want {
+		if err != context.DeadlineExceeded || calls != 2 || time.Since(start) != timeout {
 			t.Fatalf("deadline during second wait, calls = %d, err = %v, elapsed = %v", calls, err, time.Since(start))
 		}
 	})
@@ -170,45 +160,23 @@ func TestBackoffReuse(t *testing.T) {
 	})
 }
 
-func TestRetryDiagnostics(t *testing.T) {
-	want := SnapshotDiagnostics()
-	for _, tc := range []struct{ attempts, bucket int }{
-		{-1, 0},
-		{0, 0},
-		{1, 1},
-		{2, 2},
-		{3, 2},
-		{4, 3},
-		{7, 3},
-		{8, 4},
-		{15, 4},
-		{16, 5},
-		{32, 5},
-	} {
-		s := Timed(tc.attempts, 0)
+func TestRetryExhaustions(t *testing.T) {
+	for _, attempts := range []int{-1, 0, 1, 2, 3, 4, 7, 8, 15, 16, 32} {
+		s := Timed(attempts, 0)
 		calls := 0
 		fail := func() error { calls++; return transient }
-		if xerrors.Cause(s.On(fail)) != ErrRetryFailed || xerrors.Cause(s.OnContext(context.Background(), nil, fail)) != ErrRetryFailed || calls != 2*max(0, tc.attempts) {
-			t.Fatalf("unexpected failure at %d attempts", tc.attempts)
-		}
-		want.OnExhaustions[tc.bucket]++
-		want.OnContextExhaustions[tc.bucket]++
-		if SnapshotDiagnostics() != want {
-			t.Fatalf("wrong exhaustion bucket at %d attempts", tc.attempts)
+		if xerrors.Cause(s.On(fail)) != ErrRetryFailed || xerrors.Cause(s.OnContext(context.Background(), nil, fail)) != ErrRetryFailed || calls != 2*max(0, attempts) {
+			t.Fatalf("unexpected failure at %d attempts", attempts)
 		}
 	}
 	s := Timed(2, 0)
 	if s.On(func() error { return nil }) != nil || s.OnContext(context.Background(), func(error) bool { return false }, func() error { return transient }) != transient {
 		t.Fatal("success or predicate result changed")
 	}
-	if SnapshotDiagnostics() != want {
-		t.Fatal("success or rejected retry counted")
-	}
 }
 
 func TestCancelBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		want := SnapshotDiagnostics()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		done := make(chan error, 1)
@@ -221,27 +189,21 @@ func TestCancelBackoff(t *testing.T) {
 		}()
 		synctest.Wait()
 		cancel()
-		want.BackoffWaits++
-		want.Canceled++
-		if err := <-done; err != context.Canceled || calls != 1 || SnapshotDiagnostics() != want {
-			t.Fatal("canceled wait started another attempt or counted exhaustion")
+		if err := <-done; err != context.Canceled || calls != 1 {
+			t.Fatal("canceled wait started another attempt")
 		}
 	})
 }
 
-func TestConcurrentRetrySnapshots(t *testing.T) {
+func TestConcurrentRetries(t *testing.T) {
 	s := ExponentialBackoff(2, 0)
-	want := SnapshotDiagnostics()
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Go(func() {
-			_ = s.OnContext(context.Background(), nil, func() error { return transient })
-			_ = SnapshotDiagnostics()
+			if err := s.OnContext(context.Background(), nil, func() error { return transient }); xerrors.Cause(err) != ErrRetryFailed {
+				t.Errorf("unexpected error: %v", err)
+			}
 		})
 	}
 	wg.Wait()
-	want.OnContextExhaustions[2] += 16
-	if SnapshotDiagnostics() != want {
-		t.Fatal("concurrent exhaustions lost")
-	}
 }

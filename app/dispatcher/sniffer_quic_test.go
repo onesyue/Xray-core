@@ -12,7 +12,6 @@ import (
 )
 
 func TestQUICSniffOutcomes(t *testing.T) {
-	enableDiagnostics(t)
 	ctx := t.Context()
 	// A non-Initial long header with a four-byte payload. A complete packet
 	// still needs a subsequent Initial before a name can be identified.
@@ -38,9 +37,5 @@ func TestQUICSniffOutcomes(t *testing.T) {
 	}
 	if !bytes.Equal(malformed, before) {
 		t.Fatal("sniffer modified the input packet")
-	}
-	want := Diagnostics{QUIC: SniffOutcomes{NoClue: 5, NeedMore: 1, Rejected: 8}}
-	if got := SnapshotDiagnostics(); got != want {
-		t.Fatalf("diagnostics = %+v, want %+v", got, want)
 	}
 }

@@ -170,7 +170,7 @@ func (r *StreamReader) Read(p []byte) (int, error) {
 
 	decryptedLen, err := r.cipher.Open(r.lenBuf[:0], r.nonce[:], r.lenBuf[:], nil)
 	if err != nil {
-		return 0, errors.New("failed to decrypt chunk length").Base(aeadError{err})
+		return 0, errors.New("failed to decrypt chunk length").Base(err)
 	}
 	IncreaseNonce(r.nonce[:])
 
@@ -186,7 +186,7 @@ func (r *StreamReader) Read(p []byte) (int, error) {
 
 	decryptedPayload, err := r.cipher.Open(r.buffer[:0], r.nonce[:], r.buffer[:chunkEnd], nil)
 	if err != nil {
-		return 0, errors.New("failed to decrypt chunk payload").Base(aeadError{err})
+		return 0, errors.New("failed to decrypt chunk payload").Base(err)
 	}
 	IncreaseNonce(r.nonce[:])
 
@@ -213,7 +213,7 @@ func (r *StreamReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 
 	decryptedLen, err := r.cipher.Open(r.lenBuf[:0], r.nonce[:], r.lenBuf[:], nil)
 	if err != nil {
-		return nil, errors.New("failed to decrypt chunk length").Base(aeadError{err})
+		return nil, errors.New("failed to decrypt chunk length").Base(err)
 	}
 	IncreaseNonce(r.nonce[:])
 
@@ -229,7 +229,7 @@ func (r *StreamReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 
 	decryptedPayload, err := r.cipher.Open(r.buffer[:0], r.nonce[:], r.buffer[:chunkEnd], nil)
 	if err != nil {
-		return nil, errors.New("failed to decrypt chunk payload").Base(aeadError{err})
+		return nil, errors.New("failed to decrypt chunk payload").Base(err)
 	}
 	IncreaseNonce(r.nonce[:])
 
@@ -251,7 +251,7 @@ func ReadClientRequestHeaderWithFixed(reader *StreamReader, fixedChunk []byte) (
 	}
 	plainFixed, err := reader.cipher.Open(fixedChunk[:0], reader.Nonce(), fixedChunk, nil)
 	if err != nil {
-		return nil, errors.New("failed to decrypt client request header").Base(aeadError{err})
+		return nil, errors.New("failed to decrypt client request header").Base(err)
 	}
 	IncreaseNonce(reader.Nonce())
 
@@ -284,7 +284,7 @@ func ReadClientRequestHeaderWithFixed(reader *StreamReader, fixedChunk []byte) (
 
 	plainVar, err := reader.cipher.Open(varChunkCipher[:0], reader.Nonce(), varChunkCipher, nil)
 	if err != nil {
-		return nil, errors.New("failed to decrypt variable request header").Base(aeadError{err})
+		return nil, errors.New("failed to decrypt variable request header").Base(err)
 	}
 	IncreaseNonce(reader.Nonce())
 
@@ -437,7 +437,7 @@ func ReadTCPResponse(r io.Reader, method *CipherMethod, psk []byte, clientSalt [
 
 	decryptedFixed, err := reader.cipher.Open(chunkSlice[:0], reader.nonce[:], chunkSlice, nil)
 	if err != nil {
-		return nil, errors.New("failed to decrypt server response header").Base(aeadError{err})
+		return nil, errors.New("failed to decrypt server response header").Base(err)
 	}
 	IncreaseNonce(reader.nonce[:])
 
@@ -466,7 +466,7 @@ func ReadTCPResponse(r io.Reader, method *CipherMethod, psk []byte, clientSalt [
 		}
 		decryptedInitial, err := reader.cipher.Open(reader.buffer[:0], reader.nonce[:], reader.buffer[:initialCipherLen], nil)
 		if err != nil {
-			return nil, errors.New("failed to decrypt initial response payload").Base(aeadError{err})
+			return nil, errors.New("failed to decrypt initial response payload").Base(err)
 		}
 		IncreaseNonce(reader.nonce[:])
 		reader.cached = len(decryptedInitial)
@@ -625,9 +625,7 @@ func TransportTCP(ctx context.Context, sessionPolicy policy.Session, reader buf.
 
 	requestDone := func() error {
 		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
-		err := buf.Copy(reader, link.Writer, buf.UpdateActivity(timer))
-		recordStreamError(diagnosticsFromContext(ctx), err)
-		return err
+		return buf.Copy(reader, link.Writer, buf.UpdateActivity(timer))
 	}
 
 	responseDone := func() error {

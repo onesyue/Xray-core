@@ -2,6 +2,7 @@ package udp_test
 
 import (
 	"context"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -144,4 +145,69 @@ func TestDispatcherLocalTerminationRace(t *testing.T) {
 		}()
 		wg.Wait()
 	}
+}
+
+type flakyFirstFailWriter struct {
+	writes atomic.Int32
+	next   buf.Writer
+}
+
+func (w *flakyFirstFailWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	if w.writes.Add(1)%3 == 0 {
+		buf.ReleaseMulti(mb)
+		return io.ErrClosedPipe
+	}
+	return w.next.WriteMultiBuffer(mb)
+}
+
+func (w *flakyFirstFailWriter) Interrupt() {
+	common.Interrupt(w.next)
+}
+
+func TestConnEntryClosedRaceOnWriteFailure(t *testing.T) {
+	ctx := t.Context()
+	dest := net.UDPDestination(net.LocalHostIP, 5354)
+
+	td := &TestDispatcher{
+		OnDispatch: func(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+			uplinkReader, uplinkWriter := pipe.New(pipe.WithSizeLimit(4096))
+			downlinkReader, downlinkWriter := pipe.New(pipe.WithSizeLimit(4096))
+			go func() {
+				defer common.Close(downlinkWriter)
+				for {
+					data, err := uplinkReader.ReadMultiBuffer()
+					if err != nil {
+						return
+					}
+					if err := downlinkWriter.WriteMultiBuffer(data); err != nil {
+						buf.ReleaseMulti(data)
+						return
+					}
+				}
+			}()
+			return &transport.Link{
+				Reader: downlinkReader,
+				Writer: &flakyFirstFailWriter{next: uplinkWriter},
+			}, nil
+		},
+	}
+
+	d := NewDispatcher(td, func(ctx context.Context, packet *udp.Packet) {
+		packet.Payload.Release()
+	})
+	defer d.RemoveRay()
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 64 {
+				b := buf.New()
+				b.WriteString("race-check")
+				d.Dispatch(ctx, dest, b)
+			}
+		}()
+	}
+	wg.Wait()
 }

@@ -4,62 +4,12 @@ import (
 	"context"
 	"io"
 	"reflect"
-	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/features/stats"
 )
-
-// Diagnostics counts events across dispatchers. SniffMatches and SniffFallbacks
-// count final decisions, including metadata-only requests. MetadataFallbacks is
-// the subset of matches where only metadata identified the destination.
-// Writer events count each wrapper separately, including stacked wrappers.
-type Diagnostics struct {
-	QUIC, VLESSProfile                                                            SniffOutcomes
-	SniffMatches, SniffFallbacks, MetadataFallbacks                               uint64
-	RouteForced, RouteRule, RouteDefault, RouteMissing, DispatchRejected          uint64
-	WriterWrites, WriterErrors, WriterCloses, WriterCloseErrors, WriterInterrupts uint64
-}
-
-type diagnosticCounters struct {
-	quic, vlessProfile                                                            sniffCounters
-	sniffMatches, sniffFallbacks, metadataFallbacks                               atomic.Uint64
-	routeForced, routeRule, routeDefault, routeMissing, dispatchRejected          atomic.Uint64
-	writerWrites, writerErrors, writerCloses, writerCloseErrors, writerInterrupts atomic.Uint64
-}
-
-var diagnostics atomic.Pointer[diagnosticCounters]
-
-// SetDiagnosticsEnabled opts into process-wide counters. Disabling discards
-// the current counters. In-flight updates cannot leak into a later interval.
-func SetDiagnosticsEnabled(enabled bool) {
-	if !enabled {
-		diagnostics.Store(nil)
-	} else if diagnostics.Load() == nil {
-		diagnostics.CompareAndSwap(nil, new(diagnosticCounters))
-	}
-}
-
-// SnapshotDiagnostics reads each counter independently and returns zero while disabled.
-func SnapshotDiagnostics() Diagnostics {
-	c := diagnostics.Load()
-	if c == nil {
-		return Diagnostics{}
-	}
-	return Diagnostics{
-		QUIC: c.quic.snapshot(), VLESSProfile: c.vlessProfile.snapshot(),
-		SniffMatches: c.sniffMatches.Load(), SniffFallbacks: c.sniffFallbacks.Load(),
-		MetadataFallbacks: c.metadataFallbacks.Load(),
-		RouteForced:       c.routeForced.Load(), RouteRule: c.routeRule.Load(),
-		RouteDefault: c.routeDefault.Load(), RouteMissing: c.routeMissing.Load(),
-		DispatchRejected: c.dispatchRejected.Load(),
-		WriterWrites:     c.writerWrites.Load(), WriterErrors: c.writerErrors.Load(),
-		WriterCloses: c.writerCloses.Load(), WriterCloseErrors: c.writerCloseErrors.Load(),
-		WriterInterrupts: c.writerInterrupts.Load(),
-	}
-}
 
 // An interface holding a nil endpoint pointer is non-nil.
 func nilEndpoint(v any) bool {
@@ -94,46 +44,25 @@ func (w *SizeStatWriter) UnwrapWriter() buf.Writer {
 }
 
 func writeStats(writer buf.Writer, counter stats.Counter, mb buf.MultiBuffer) error {
-	c := diagnostics.Load()
-	var err error
 	if nilEndpoint(writer) {
 		buf.ReleaseMulti(mb)
-		err = io.ErrClosedPipe
-	} else {
-		// Existing traffic counters charge attempted bytes, even on write failure.
-		if counter != nil {
-			counter.Add(int64(mb.Len()))
-		}
-		err = writer.WriteMultiBuffer(mb)
+		return io.ErrClosedPipe
 	}
-	if c != nil {
-		c.writerWrites.Add(1)
-		if err != nil {
-			c.writerErrors.Add(1)
-		}
+	// Existing traffic counters charge attempted bytes, even on write failure.
+	if counter != nil {
+		counter.Add(int64(mb.Len()))
 	}
-	return err
+	return writer.WriteMultiBuffer(mb)
 }
 
 func closeStats(writer buf.Writer) error {
-	c := diagnostics.Load()
-	var err error
-	if !nilEndpoint(writer) {
-		err = common.Close(writer)
+	if nilEndpoint(writer) {
+		return nil
 	}
-	if c != nil {
-		c.writerCloses.Add(1)
-		if err != nil {
-			c.writerCloseErrors.Add(1)
-		}
-	}
-	return err
+	return common.Close(writer)
 }
 
 func interruptStats(writer buf.Writer) {
-	if c := diagnostics.Load(); c != nil {
-		c.writerInterrupts.Add(1)
-	}
 	if !nilEndpoint(writer) {
 		common.Interrupt(writer)
 	}
@@ -258,6 +187,7 @@ func (r *AccountingReader) Close() error {
 	}
 	return common.Close(r.Reader)
 }
+
 func (r *AccountingReader) Interrupt() {
 	if r != nil {
 		interruptReader(r.Reader)

@@ -127,9 +127,115 @@ func TestTlsRecordEnd(t *testing.T) {
 		{"not tls", []byte("GET / HTTP/1.1\r\n\r\n"), 0, 0, 0, -1, 0},
 	}
 	for _, c := range cases {
-		end, remaining, lastType := tlsRecordEnd(toMultiBuffer(c.data), c.skip, c.typ)
+		mb := toMultiBuffer(c.data)
+		end, remaining, lastType := tlsRecordEnd(mb, c.skip, c.typ)
+		buf.ReleaseMulti(mb)
 		if end != c.end || remaining != c.remaining || lastType != c.lastType {
 			t.Errorf("%s: got (%d, %d, %#x), want (%d, %d, %#x)", c.name, end, remaining, lastType, c.end, c.remaining, c.lastType)
 		}
+	}
+}
+
+func legacyTlsRecordEndReference(raw []byte, skip int32, typ byte) (end int32, remaining int32, lastType byte) {
+	i := int(skip)
+	handshake := skip > 0 && typ == 0x16
+	if skip > 0 && typ == 0x17 && i <= len(raw) {
+		end = skip
+	}
+	for i+5 <= len(raw) {
+		typ = raw[i]
+		if typ < 0x14 || typ > 0x17 || raw[i+1] != 0x03 {
+			return 0, -1, 0
+		}
+		handshake = handshake || typ == 0x16
+		next := i + 5 + (int(raw[i+3])<<8 | int(raw[i+4]))
+		if typ == 0x17 && next <= len(raw) {
+			end = int32(next)
+		}
+		i = next
+	}
+	if handshake {
+		end = 0
+	}
+	if i < len(raw) {
+		return end, -1, 0
+	}
+	return end, int32(i - len(raw)), typ
+}
+
+func splitTinyMultiBuffer(raw []byte, step int, withEmptyAndNil bool) buf.MultiBuffer {
+	var mb buf.MultiBuffer
+	if withEmptyAndNil {
+		mb = append(mb, nil, buf.New())
+	}
+	for pos := 0; pos < len(raw); {
+		n := min(step, len(raw)-pos)
+		b := buf.New()
+		_, _ = b.Write(raw[pos : pos+n])
+		mb = append(mb, b)
+		if withEmptyAndNil {
+			mb = append(mb, nil, buf.New())
+		}
+		pos += n
+	}
+	return mb
+}
+
+func TestTlsRecordEndSplitHeadersAndZeroAlloc(t *testing.T) {
+	hs := tlsRecord(0x16, 17)
+	ccs := tlsRecord(0x14, 1)
+	alert := tlsRecord(0x15, 2)
+	ad1 := tlsRecord(0x17, 11)
+	ad2 := tlsRecord(0x17, 29)
+	adZero := []byte{0x17, 0x03, 0x03, 0x00, 0x00}
+	join := func(b ...[]byte) []byte { return bytes.Join(b, nil) }
+
+	cases := []struct {
+		name string
+		data []byte
+		skip int32
+		typ  byte
+	}{
+		{"empty", nil, 0, 0},
+		{"single_ad", ad1, 0, 0},
+		{"back_to_back_ad", join(ad1, ad2), 0, 0},
+		{"ccs_then_ad_then_partial", join(ccs, ad1, ad2[:12]), 0, 0},
+		{"zero_len_ad_then_ad", join(adZero, ad1), 0, 0},
+		{"alert_then_ad", join(alert, ad1), 0, 0},
+		{"hs_then_ad", join(hs, ad1), 0, 0},
+		{"carried_ad_then_ad_then_cut_hdr", join(ad1[5:], ad2, ad1[:3]), int32(len(ad1) - 5), 0x17},
+		{"carried_hs_then_ad", join(hs[7:], ad1), int32(len(hs) - 7), 0x16},
+		{"skip_beyond_buffer", ad1[:6], 40, 0x17},
+		{"cut_first_header_1b", ad1[:1], 0, 0},
+		{"cut_first_header_4b", ad1[:4], 0, 0},
+		{"non_tls_http", []byte("POST /api HTTP/1.1\r\nHost: x\r\n\r\n"), 0, 0},
+		{"bad_tls_major", []byte{0x17, 0x02, 0x03, 0x00, 0x01, 0xaa}, 0, 0},
+	}
+
+	for _, tc := range cases {
+		wantEnd, wantRem, wantTyp := legacyTlsRecordEndReference(tc.data, tc.skip, tc.typ)
+		for _, step := range []int{1, 2, 3, 4, 5, 7, 64} {
+			for _, sparse := range []bool{false, true} {
+				mb := splitTinyMultiBuffer(tc.data, step, sparse)
+				gotEnd, gotRem, gotTyp := tlsRecordEnd(mb, tc.skip, tc.typ)
+				buf.ReleaseMulti(mb)
+				if gotEnd != wantEnd || gotRem != wantRem || gotTyp != wantTyp {
+					t.Fatalf("%s (step=%d sparse=%t): got (%d, %d, %#x), want (%d, %d, %#x)",
+						tc.name, step, sparse, gotEnd, gotRem, gotTyp, wantEnd, wantRem, wantTyp)
+				}
+			}
+		}
+	}
+
+	// Verify 0 heap allocations per call on both contiguous and 2-byte split MultiBuffers.
+	splitMB := splitTinyMultiBuffer(join(ccs, ad1, ad2, ad1[:9]), 2, true)
+	defer buf.ReleaseMulti(splitMB)
+	if allocs := testing.AllocsPerRun(1000, func() {
+		end, rem, typ := tlsRecordEnd(splitMB, 0, 0)
+		if end == 0 || rem <= 0 || typ != 0x17 {
+			t.Fatalf("unexpected tlsRecordEnd result: (%d, %d, %#x)", end, rem, typ)
+		}
+	}); allocs != 0 {
+		t.Fatalf("tlsRecordEnd allocated %v times/op, want 0", allocs)
 	}
 }

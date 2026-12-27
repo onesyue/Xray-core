@@ -39,9 +39,6 @@ func TestMetricsMissingDependencies(t *testing.T) {
 		if err := p.Start(); err == nil {
 			t.Fatal("started without a usable configuration or manager")
 		}
-		if p.Snapshot() != (HandlerSnapshot{}) || p.DiagnosticSnapshot(true) != (RegistrySnapshot{Unavailable: 1}) {
-			t.Fatal("unresolved handler reported available resources")
-		}
 		record := httptest.NewRecorder()
 		p.httpHandler().ServeHTTP(record, httptest.NewRequest(http.MethodGet, "/debug/vars", nil))
 		var result struct {
@@ -117,17 +114,17 @@ func TestMetricsConcurrentRegistration(t *testing.T) {
 	for range 2 {
 		wg.Go(func() {
 			for range 100 {
-				s := p.DiagnosticSnapshot(true)
-				if s != (RegistrySnapshot{Unavailable: 1}) && s != (RegistrySnapshot{Recognized: 1}) && s != (RegistrySnapshot{Recognized: 2}) {
-					t.Errorf("inconsistent registry: %+v", s)
+				p.access.RLock()
+				statsReady := p.statsManager != nil
+				listening := p.tcpListener != nil
+				mgr, h := p.ohm, p.handler
+				p.access.RUnlock()
+				registered := h != nil && mgr != nil && mgr.GetHandler(h.tag) == h
+				if registered && (!statsReady || !listening) {
+					t.Errorf("partially published handler: stats=%t listening=%t", statsReady, listening)
 					return
 				}
-				state := p.Snapshot()
-				if state.Registered && (!state.StatsAvailable || !state.Listening) {
-					t.Errorf("partially published handler: %+v", state)
-					return
-				}
-				if got := p.stats()["inbound"]["stable"]["uplink"]; state.StatsAvailable && got != 42 {
+				if got := p.stats()["inbound"]["stable"]["uplink"]; statsReady && got != 42 {
 					t.Errorf("stable counter changed: %d", got)
 					return
 				}
@@ -135,11 +132,8 @@ func TestMetricsConcurrentRegistration(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if got := p.Snapshot(); got != (HandlerSnapshot{StatsAvailable: true, Listening: true, Registered: true}) {
-		t.Fatalf("registration incomplete: %+v", got)
-	}
-	if got := p.DiagnosticSnapshot(true); got != (RegistrySnapshot{Recognized: 1}) || base.Value() != 42 {
-		t.Fatalf("unexpected final registry: %+v", got)
+	if om.GetHandler("metrics") == nil || base.Value() != 42 {
+		t.Fatalf("registration incomplete or counter changed: value=%d", base.Value())
 	}
 }
 
@@ -157,10 +151,10 @@ func TestMetricsClosePreservesReplacement(t *testing.T) {
 		}
 		cleanupMetricsResource(t, p.Close)
 	}
-	if first.Snapshot().Registered || !next.Snapshot().Registered {
-		t.Fatal("snapshot did not distinguish tag ownership")
+	if manager.GetHandler("shared") != next.handler {
+		t.Fatal("manager did not publish replacement handler")
 	}
-	if err := first.Close(); err != nil || !next.Snapshot().Registered {
+	if err := first.Close(); err != nil || manager.GetHandler("shared") != next.handler {
 		t.Fatalf("closing the old handler disturbed its replacement: %v", err)
 	}
 	if err := next.Close(); err != nil || manager.GetHandler("shared") != nil {
@@ -196,7 +190,7 @@ func TestMetricsFailedRegistrationKeepsWinner(t *testing.T) {
 	if err := p.Start(); err == nil {
 		t.Fatal("expected a duplicate tag error")
 	}
-	if manager.GetHandler(winner.tag) != winner || p.Snapshot() != (HandlerSnapshot{}) {
+	if manager.GetHandler(winner.tag) != winner || p.tcpListener != nil {
 		t.Fatal("failed registration disturbed the winner or published resources")
 	}
 	listener, err := stdnet.Listen("tcp", p.listen)

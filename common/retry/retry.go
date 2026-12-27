@@ -42,13 +42,9 @@ func (r *retryer) On(method func() error) error {
 			accumulatedError = append(accumulatedError, err)
 		}
 		delay := r.nextDelay(attempt)
-		if delay > 0 {
-			diagnostics.waits.Add(1)
-		}
 		time.Sleep(time.Duration(delay) * time.Millisecond)
 		attempt++
 	}
-	diagnostics.on.record(attempt)
 	return errors.New(accumulatedError).Base(ErrRetryFailed)
 }
 
@@ -68,7 +64,6 @@ func (r *retryer) OnContext(ctx context.Context, shouldRetry func(error) bool, m
 	for attempt := 0; attempt < r.totalAttempt; attempt++ {
 		// A timer and cancellation may have become ready together.
 		if err := ctx.Err(); err != nil {
-			diagnostics.canceled.Add(1)
 			return err
 		}
 		err := method()
@@ -76,14 +71,12 @@ func (r *retryer) OnContext(ctx context.Context, shouldRetry func(error) bool, m
 			return nil
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			diagnostics.canceled.Add(1)
 			return ctxErr
 		}
 		if shouldRetry != nil {
 			retry := shouldRetry(err)
 			// Cancellation takes precedence even when the predicate rejects.
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				diagnostics.canceled.Add(1)
 				return ctxErr
 			}
 			if !retry {
@@ -106,7 +99,6 @@ func (r *retryer) OnContext(ctx context.Context, shouldRetry func(error) bool, m
 		if ctx.Err() != nil {
 			break
 		}
-		diagnostics.waits.Add(1)
 		if timer == nil {
 			timer = time.NewTimer(delay)
 		} else {
@@ -114,16 +106,13 @@ func (r *retryer) OnContext(ctx context.Context, shouldRetry func(error) bool, m
 		}
 		select {
 		case <-ctx.Done():
-			diagnostics.canceled.Add(1)
 			return ctx.Err()
 		case <-timer.C:
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		diagnostics.canceled.Add(1)
 		return err
 	}
-	diagnostics.onContext.record(r.totalAttempt)
 	return errors.New(accumulatedError).Base(ErrRetryFailed)
 }
 

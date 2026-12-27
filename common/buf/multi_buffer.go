@@ -129,9 +129,6 @@ func SplitFirstBytes(mb MultiBuffer, p []byte) (MultiBuffer, int) {
 		return mb, 0
 	}
 	n := copy(p, b.Bytes())
-	if int32(n) < b.Len() {
-		diagnostics.truncations.Add(1)
-	}
 	b.Release()
 	return mb, n
 }

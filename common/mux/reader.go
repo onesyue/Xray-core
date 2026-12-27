@@ -40,7 +40,6 @@ func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	}
 
 	if size > buf.Size {
-		diagnostics.oversizedPackets.Add(1)
 		return nil, errors.New("packet size too large: ", size)
 	}
 
@@ -59,7 +58,6 @@ func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 // In particular, buf.Copy treats an ordinary EOF as success.
 func frameReadError(err error) error {
 	if cause := errors.Cause(err); cause == io.EOF || cause == io.ErrUnexpectedEOF {
-		diagnostics.truncatedFrames.Add(1)
 		return io.ErrUnexpectedEOF
 	}
 	return err

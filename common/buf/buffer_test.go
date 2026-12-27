@@ -3,6 +3,7 @@ package buf_test
 import (
 	"bytes"
 	"crypto/rand"
+	"runtime/debug"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -146,6 +147,41 @@ func TestBufferReadFullFrom(t *testing.T) {
 
 	if diff := cmp.Diff(payload, b.Bytes()); diff != "" {
 		t.Error(diff)
+	}
+}
+
+func TestBufferNewReleaseZeroAllocs(t *testing.T) {
+	prevGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prevGC)
+
+	warm := New()
+	warm.Release()
+	if allocs := testing.AllocsPerRun(1000, func() {
+		b := New()
+		_ = b.WriteByte('x')
+		b.Release()
+	}); allocs != 0 {
+		t.Fatalf("buf.New()+Release() allocated %v times/op, want 0", allocs)
+	}
+
+	if allocs := testing.AllocsPerRun(1000, func() {
+		b := StackNew()
+		_ = b.WriteByte('y')
+		b.Release()
+	}); allocs != 0 {
+		t.Fatalf("buf.StackNew()+Release() allocated %v times/op, want 0", allocs)
+	}
+
+	for _, sz := range []int32{2048, 8192, 32768, 131072} {
+		w := NewWithSize(sz)
+		w.Release()
+		if allocs := testing.AllocsPerRun(1000, func() {
+			b := NewWithSize(sz)
+			_ = b.WriteByte('z')
+			b.Release()
+		}); allocs != 0 {
+			t.Fatalf("buf.NewWithSize(%d)+Release() allocated %v times/op, want 0", sz, allocs)
+		}
 	}
 }
 

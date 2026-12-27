@@ -15,7 +15,6 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/proxy/shadowsocks/diagnostics"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -78,9 +77,7 @@ func (i *Inbound) Network() []net.Network {
 	return i.networks
 }
 
-func (i *Inbound) Process(ctx context.Context, network net.Network, connection stat.Connection, dispatcher routing.Dispatcher) (result error) {
-	d := diagnosticsFromContext(ctx)
-	defer func() { d.Closed(network, result) }()
+func (i *Inbound) Process(ctx context.Context, network net.Network, connection stat.Connection, dispatcher routing.Dispatcher) error {
 	inbound := session.InboundFromContext(ctx)
 	inbound.Name = "shadowsocks-2022"
 	inbound.CanSpliceCopy = 3
@@ -105,7 +102,6 @@ func (i *Inbound) processTCP(ctx context.Context, conn net.Conn, dispatcher rout
 	headerBuf := make([]byte, headerLen)
 	n, err := conn.Read(headerBuf)
 	if err != nil || n < headerLen {
-		diagnosticsFromContext(ctx).Record(diagnostics.DecodeError)
 		ResetTCPConn(conn)
 		return errors.New("failed to read complete handshake header")
 	}
@@ -117,7 +113,6 @@ func (i *Inbound) processTCP(ctx context.Context, conn net.Conn, dispatcher rout
 
 	reader, reqHeader, err := InitServerStream(conn, i.method, i.psk, saltSlice, salt, fixedChunk, i.saltFilter)
 	if err != nil {
-		recordDecodeError(diagnosticsFromContext(ctx), err)
 		ResetTCPConn(conn)
 		return err
 	}
@@ -151,7 +146,6 @@ func (i *Inbound) processTCP(ctx context.Context, conn net.Conn, dispatcher rout
 }
 
 func (i *Inbound) processUDP(ctx context.Context, conn stat.Connection, dispatcher routing.Dispatcher) error {
-	d := diagnosticsFromContext(ctx)
 	reader := buf.NewPacketReader(conn)
 	for {
 		mb, err := reader.ReadMultiBuffer()
@@ -163,12 +157,7 @@ func (i *Inbound) processUDP(ctx context.Context, conn stat.Connection, dispatch
 		for _, b := range mb {
 			decoded, err := i.udpCodec.DecodePacket(b.Bytes())
 			b.Release()
-			if err != nil {
-				recordDecodeError(d, err)
-				continue
-			}
-			if decoded.HeaderType != HeaderTypeClient {
-				d.Record(diagnostics.DecodeError)
+			if err != nil || decoded.HeaderType != HeaderTypeClient {
 				continue
 			}
 

@@ -192,7 +192,7 @@ func TestStalledSharedWriter(t *testing.T) {
 		}
 		time.Sleep(writeTimeout)
 		synctest.Wait()
-		if !w.SessionSnapshot().Closed || w.ActiveConnections() != 0 || b.Cap() != 0 || sink.Len() != 0 {
+		if !w.Closed() || w.ActiveConnections() != 0 || b.Cap() != 0 || sink.Len() != 0 {
 			t.Fatal("stalled transport retained worker resources")
 		}
 	})

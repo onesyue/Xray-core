@@ -11,7 +11,6 @@ import (
 	"github.com/xtls/xray-core/common/dice"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/protocol"
-	"github.com/xtls/xray-core/proxy/shadowsocks/diagnostics"
 )
 
 // Validator stores valid Shadowsocks users.
@@ -111,18 +110,12 @@ func (v *Validator) GetCount() int64 {
 
 // Get a Shadowsocks user.
 func (v *Validator) Get(bs []byte, command protocol.RequestCommand) (u *protocol.MemoryUser, aead cipher.AEAD, ret []byte, ivLen int32, err error) {
-	return v.get(bs, command, nil)
-}
-
-func (v *Validator) get(bs []byte, command protocol.RequestCommand, d *diagnostics.Counters) (u *protocol.MemoryUser, aead cipher.AEAD, ret []byte, ivLen int32, err error) {
 	if command != protocol.RequestCommandTCP && command != protocol.RequestCommandUDP {
-		d.Record(diagnostics.DecodeError)
 		return nil, nil, nil, 0, ErrNotFound
 	}
 	v.RLock()
 	defer v.RUnlock()
 
-	tried := false
 	for _, user := range v.users {
 		account := user.Account.(*MemoryAccount)
 		ivLen = account.Cipher.IVSize()
@@ -138,7 +131,6 @@ func (v *Validator) get(bs []byte, command protocol.RequestCommand, d *diagnosti
 			if len(bs) < minimum {
 				continue
 			}
-			tried = true
 			aeadCipher := account.Cipher.(*AEADCipher)
 			iv := bs[:ivLen]
 			subkey := make([]byte, 32)
@@ -166,15 +158,6 @@ func (v *Validator) get(bs []byte, command protocol.RequestCommand, d *diagnosti
 		}
 	}
 
-	// Count the final outcome, never failed candidates before a valid match.
-	if tried {
-		d.Record(diagnostics.AEADError)
-		d.Record(diagnostics.AuthRejected)
-	} else if len(v.users) == 0 {
-		d.Record(diagnostics.AuthRejected)
-	} else {
-		d.Record(diagnostics.DecodeError)
-	}
 	return nil, nil, nil, 0, ErrNotFound
 }
 

@@ -21,7 +21,6 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/proxy/shadowsocks/diagnostics"
 	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
@@ -147,9 +146,7 @@ func (s *Server) Network() []net.Network {
 }
 
 // Process implements proxy.Inbound.Process().
-func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher) (result error) {
-	d := diagnosticsFromContext(ctx)
-	defer func() { d.Closed(network, result) }()
+func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher) error {
 	iConn := stat.TryUnwrapStatsConn(conn)
 
 	sessionPolicy := s.policyManager.ForLevel(0)
@@ -177,7 +174,6 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 
 	shouldFallback := false
 	if firstLen < 58 || first.Byte(56) != '\r' {
-		d.Record(diagnostics.DecodeError)
 		// invalid protocol
 		err = errors.New("not trojan protocol")
 		log.Record(&log.AccessMessage{
@@ -191,7 +187,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 	} else {
 		user = s.validator.Get(hexString(first.BytesTo(56)))
 		if user == nil {
-			d.Record(diagnostics.AuthRejected)
+			// invalid user, let's fallback
 			err = errors.New("not a valid user")
 			log.Record(&log.AccessMessage{
 				From:   conn.RemoteAddr(),
@@ -212,7 +208,6 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 
 	clientReader := &ConnReader{Reader: bufferedReader}
 	if err := clientReader.ParseHeader(); err != nil {
-		d.Record(diagnostics.DecodeError)
 		log.Record(&log.AccessMessage{
 			From:   conn.RemoteAddr(),
 			To:     "",
@@ -273,7 +268,6 @@ func (s *Server) handleUDPPayload(ctx context.Context, sessionPolicy policy.Sess
 	inbound := session.InboundFromContext(ctx)
 	user := inbound.User
 
-	d := diagnosticsFromContext(ctx)
 	var dest *net.Destination
 
 	requestDone := func() error {
@@ -285,7 +279,6 @@ func (s *Server) handleUDPPayload(ctx context.Context, sessionPolicy policy.Sess
 				mb, err := clientReader.ReadMultiBuffer()
 				if err != nil {
 					if errors.Cause(err) != io.EOF {
-						d.Record(diagnostics.DecodeError)
 						return errors.New("unexpected EOF").Base(err)
 					}
 					return nil

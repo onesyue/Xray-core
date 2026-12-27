@@ -31,9 +31,6 @@ func sniffQUIC(_ context.Context, payload []byte) (SniffResult, error) {
 	default:
 		result, err = quic.SniffQUIC(payload)
 	}
-	if c := diagnostics.Load(); c != nil {
-		c.quic.record(err)
-	}
 	if err != nil {
 		return nil, err
 	}

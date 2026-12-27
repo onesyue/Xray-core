@@ -332,9 +332,6 @@ func (d *DefaultDispatcher) shouldOverride(ctx context.Context, result SniffResu
 }
 
 func rejectDispatch() error {
-	if c := diagnostics.Load(); c != nil {
-		c.dispatchRejected.Add(1)
-	}
 	return io.ErrClosedPipe
 }
 
@@ -400,13 +397,6 @@ func (d *DefaultDispatcher) dispatch(ctx context.Context, outbound *transport.Li
 		}
 		outbound.Reader = cReader
 		result, err := sniffer(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
-		if c := diagnostics.Load(); c != nil {
-			if err == nil {
-				c.sniffMatches.Add(1)
-			} else {
-				c.sniffFallbacks.Add(1)
-			}
-		}
 		if err == nil {
 			content.Protocol = result.Protocol()
 		}
@@ -480,9 +470,6 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
 		}
 	}()
 	if contentErr != nil && metadataErr == nil {
-		if c := diagnostics.Load(); c != nil {
-			c.metadataFallbacks.Add(1)
-		}
 		return metaresult, nil
 	}
 	if contentErr == nil && metadataErr == nil {
@@ -497,9 +484,6 @@ func closeUnrouted(link *transport.Link) {
 }
 
 func missingRoute(link *transport.Link) {
-	if c := diagnostics.Load(); c != nil {
-		c.routeMissing.Add(1)
-	}
 	closeUnrouted(link)
 }
 
@@ -588,16 +572,6 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 		rejectDispatch()
 		closeUnrouted(link)
 		return
-	}
-	if c := diagnostics.Load(); c != nil {
-		switch isPickRoute {
-		case 1:
-			c.routeForced.Add(1)
-		case 2:
-			c.routeRule.Add(1)
-		default:
-			c.routeDefault.Add(1)
-		}
 	}
 	handler.Dispatch(ctx, link)
 }

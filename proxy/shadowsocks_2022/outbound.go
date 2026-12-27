@@ -15,7 +15,6 @@ import (
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/proxy/shadowsocks/diagnostics"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -80,7 +79,7 @@ func initialBuffers(reader buf.TimeoutReader) (buf.MultiBuffer, *buf.Buffer) {
 	return buf.SplitFirst(mb)
 }
 
-func (o *Outbound) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) (result error) {
+func (o *Outbound) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
@@ -90,8 +89,6 @@ func (o *Outbound) Process(ctx context.Context, link *transport.Link, dialer int
 	ob.CanSpliceCopy = 3
 	destination := ob.Target
 	network := destination.Network
-	d := diagnosticsFromContext(ctx)
-	defer func() { d.Closed(network, result) }()
 
 	errors.LogInfo(ctx, "tunneling request to ", destination, " via ", o.server.NetAddr())
 
@@ -175,13 +172,10 @@ func (o *Outbound) Process(ctx context.Context, link *transport.Link, dialer int
 
 			responseReader, err := ReadTCPResponse(conn, o.method, o.finalPSK, clientSaltSlice)
 			if err != nil {
-				recordDecodeError(d, err)
 				return err
 			}
 
-			err = buf.Copy(responseReader, link.Writer, buf.UpdateActivity(timer))
-			recordStreamError(d, err)
-			return err
+			return buf.Copy(responseReader, link.Writer, buf.UpdateActivity(timer))
 		}
 
 		responseDonePost := task.OnSuccess(responseDone, task.Close(link.Writer))
@@ -221,8 +215,7 @@ func (o *Outbound) Process(ctx context.Context, link *transport.Link, dialer int
 				Session: session,
 			}
 
-			read := diagnostics.ReaderFunc(func() (buf.MultiBuffer, error) { return reader.readMultiBuffer(d) })
-			if err := buf.Copy(read, link.Writer, buf.UpdateActivity(timer)); err != nil {
+			if err := buf.Copy(reader, link.Writer, buf.UpdateActivity(timer)); err != nil {
 				return errors.New("failed to transport all UDP response").Base(err)
 			}
 			return nil

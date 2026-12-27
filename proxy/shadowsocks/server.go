@@ -102,7 +102,6 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 }
 
 func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dispatcher routing.Dispatcher) error {
-	d := diagnosticsFromContext(ctx)
 	udpServer := udp.NewDispatcher(dispatcher, func(ctx context.Context, packet *udp_proto.Packet) {
 		request := protocol.RequestHeaderFromContext(ctx)
 		payload := packet.Payload
@@ -138,7 +137,6 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 		mpayload, err := reader.ReadMultiBuffer()
 		if err != nil {
 			buf.ReleaseMulti(mpayload)
-			d.Closed(net.Network_UDP, err)
 			break
 		}
 
@@ -150,9 +148,9 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 			if inbound.User != nil {
 				validator := new(Validator)
 				validator.Add(inbound.User)
-				request, data, err = decodeUDPPacket(validator, payload, d)
+				request, data, err = DecodeUDPPacket(validator, payload)
 			} else {
-				request, data, err = decodeUDPPacket(s.validator, payload, d)
+				request, data, err = DecodeUDPPacket(s.validator, payload)
 				if err == nil {
 					inbound.User = request.User
 				}
@@ -200,16 +198,14 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 	return nil
 }
 
-func (s *Server) handleConnection(ctx context.Context, conn stat.Connection, dispatcher routing.Dispatcher) (result error) {
-	d := diagnosticsFromContext(ctx)
-	defer func() { d.Closed(net.Network_TCP, result) }()
+func (s *Server) handleConnection(ctx context.Context, conn stat.Connection, dispatcher routing.Dispatcher) error {
 	sessionPolicy := s.policyManager.ForLevel(0)
 	if err := conn.SetReadDeadline(time.Now().Add(sessionPolicy.Timeouts.Handshake)); err != nil {
 		return errors.New("unable to set read deadline").Base(err)
 	}
 
 	bufferedReader := buf.BufferedReader{Reader: buf.NewReader(conn)}
-	request, bodyReader, err := readTCPSession(s.validator, &bufferedReader, d)
+	request, bodyReader, err := ReadTCPSession(s.validator, &bufferedReader)
 	if err != nil {
 		log.Record(&log.AccessMessage{
 			From:   conn.RemoteAddr(),

@@ -7,12 +7,6 @@ import (
 	"github.com/xtls/xray-core/common/net"
 )
 
-func enableDiagnostics(t *testing.T) {
-	t.Helper()
-	SetDiagnosticsEnabled(true)
-	t.Cleanup(func() { SetDiagnosticsEnabled(false) })
-}
-
 func TestSniffTruncatedThenComplete(t *testing.T) {
 	ctx := t.Context()
 	for _, tc := range []struct {
@@ -36,23 +30,5 @@ func TestSniffTruncatedThenComplete(t *testing.T) {
 				t.Fatalf("complete packet returned %T, %v", got, err)
 			}
 		})
-	}
-}
-
-func TestDisabledDiagnosticsAllocations(t *testing.T) {
-	ctx := t.Context()
-	s := NewSniffer(ctx)
-	packet := make([]byte, 20)
-	if allocs := testing.AllocsPerRun(1000, func() {
-		if _, err := s.Sniff(ctx, packet, net.Network_UDP); err != errUnknownContent {
-			t.Fatalf("malformed packet error = %v", err)
-		}
-		rejectDispatch()
-		_ = SnapshotDiagnostics()
-	}); allocs != 0 {
-		t.Fatalf("disabled sniff and dispatch diagnostics allocated %v times", allocs)
-	}
-	if got := SnapshotDiagnostics(); got != (Diagnostics{}) {
-		t.Fatalf("disabled diagnostics = %+v", got)
 	}
 }

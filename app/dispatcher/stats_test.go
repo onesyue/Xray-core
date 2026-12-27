@@ -103,34 +103,19 @@ func (failingStatsWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 
 func (failingStatsWriter) Close() error { return io.ErrUnexpectedEOF }
 
-func TestStatsWriterLifecycleDiagnostics(t *testing.T) {
+func TestStatsWriterLifecycle(t *testing.T) {
 	var counter TestCounter
 	w := &AccountingWriter{Writer: &SizeStatWriter{Counter: &counter, Writer: failingStatsWriter{}}}
-	SetDiagnosticsEnabled(true)
-	t.Cleanup(func() { SetDiagnosticsEnabled(false) })
 	if err := w.WriteMultiBuffer(buf.MergeBytes(nil, []byte("data"))); err != io.ErrClosedPipe {
 		t.Fatalf("write error = %v", err)
 	}
 	if counter.Value() != 4 {
 		t.Fatalf("attempted bytes = %d", counter.Value())
 	}
-	SetDiagnosticsEnabled(true)
 	if err := w.Close(); err != io.ErrUnexpectedEOF {
 		t.Fatalf("close error = %v", err)
 	}
 	w.Interrupt()
-	want := Diagnostics{WriterWrites: 2, WriterErrors: 2, WriterCloses: 2, WriterCloseErrors: 2, WriterInterrupts: 2}
-	if got := SnapshotDiagnostics(); got != want {
-		t.Fatalf("diagnostics = %+v, want %+v", got, want)
-	}
-	SetDiagnosticsEnabled(false)
-	if got := SnapshotDiagnostics(); got != (Diagnostics{}) {
-		t.Fatalf("disabled diagnostics = %+v", got)
-	}
-	SetDiagnosticsEnabled(true)
-	if got := SnapshotDiagnostics(); got != (Diagnostics{}) {
-		t.Fatalf("new interval inherited %+v", got)
-	}
 }
 
 func TestStatsNilEndpoints(t *testing.T) {
@@ -161,33 +146,22 @@ func TestStatsNilEndpoints(t *testing.T) {
 	common.Must(r.Close())
 }
 
-func TestStatsDisabledAllocations(t *testing.T) {
+func TestStatsWriterZeroAllocations(t *testing.T) {
 	w := &SizeStatWriter{Writer: &AccountingWriter{Writer: buf.Discard}}
 	if allocs := testing.AllocsPerRun(1000, func() {
 		common.Must(w.WriteMultiBuffer(nil))
 		common.Must(w.Close())
 		w.Interrupt()
 	}); allocs != 0 {
-		t.Fatalf("disabled writer diagnostics allocated %v times", allocs)
-	}
-	if got := SnapshotDiagnostics(); got != (Diagnostics{}) {
-		t.Fatalf("disabled diagnostics = %+v", got)
+		t.Fatalf("stats writers allocated %v times", allocs)
 	}
 }
 
-func TestStatsConcurrentWriteCloseAndToggle(t *testing.T) {
-	t.Cleanup(func() { SetDiagnosticsEnabled(false) })
+func TestStatsConcurrentWriteAndClose(t *testing.T) {
 	r, dst := pipe.New(pipe.WithSizeLimit(1))
 	defer r.Interrupt()
 	w := &AccountingWriter{Writer: &SizeStatWriter{Writer: dst}}
 	var wg sync.WaitGroup
-	wg.Go(func() {
-		for range 100 {
-			SetDiagnosticsEnabled(true)
-			_ = SnapshotDiagnostics()
-			SetDiagnosticsEnabled(false)
-		}
-	})
 	wg.Go(func() {
 		for range 100 {
 			if err := w.WriteMultiBuffer(buf.MergeBytes(nil, []byte{1})); err != nil && err != io.ErrClosedPipe {

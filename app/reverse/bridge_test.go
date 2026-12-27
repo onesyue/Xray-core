@@ -31,38 +31,6 @@ func (d bridgeDispatcher) Dispatch(ctx context.Context, _ net.Destination) (*tra
 	return &transport.Link{Reader: r, Writer: buf.Discard}, nil
 }
 
-func TestBridgeDiagnosticSnapshot(t *testing.T) {
-	b := &Bridge{}
-	r := &Reverse{bridges: []*Bridge{nil, b}}
-	if r.DiagnosticSnapshot(true) != (BridgeSnapshot{}) || (*Reverse)(nil).DiagnosticSnapshot(true) != (BridgeSnapshot{}) {
-		t.Fatal("missing bridges reported workers")
-	}
-	var workers []*BridgeWorker
-	for _, state := range []Control_State{Control_ACTIVE, Control_DRAIN, Control_State(8), Control_DRAIN} {
-		w, err := NewBridgeWorker("sample.invalid", "test", bridgeDispatcher{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer w.Close()
-		w.State = state
-		workers = append(workers, w)
-	}
-	workers[3].Close()
-	b.workers = append(workers, nil, &BridgeWorker{})
-	if r.DiagnosticSnapshot(false) != (BridgeSnapshot{}) {
-		t.Fatal("disabled snapshot returned counters")
-	}
-	want := BridgeSnapshot{Active: 1, Draining: 1, Unknown: 3, Closed: 1}
-	for range 2 {
-		if got := r.DiagnosticSnapshot(true); got != want {
-			t.Fatalf("unexpected counts: %+v", got)
-		}
-	}
-	if !workers[0].IsActive() || workers[1].IsActive() || workers[3].IsActive() || len(b.workers) != 6 {
-		t.Fatal("snapshot changed worker state")
-	}
-}
-
 type finalBatch struct{ data buf.MultiBuffer }
 
 func (r finalBatch) ReadMultiBuffer() (buf.MultiBuffer, error) { return r.data, io.EOF }
@@ -142,7 +110,6 @@ func TestBridgeRetainsDrainingUntilClose(t *testing.T) {
 	if err := b.Start(); err != nil {
 		t.Fatal(err)
 	}
-	r := &Reverse{bridges: []*Bridge{b}}
 	w := b.workers[0]
 	frame, err := proto.Marshal(&Control{State: Control_DRAIN})
 	if err != nil {
@@ -150,14 +117,14 @@ func TestBridgeRetainsDrainingUntilClose(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	wg.Go(func() { _ = w.applyControl(buf.MergeBytes(nil, frame)) })
-	wg.Go(func() { _ = r.DiagnosticSnapshot(true); _ = w.IsActive() })
+	wg.Go(func() { _ = w.IsActive() })
 	wg.Wait()
 	_ = b.monitor()
-	if got := r.DiagnosticSnapshot(true); got != (BridgeSnapshot{Active: 1, Draining: 1}) {
-		t.Fatalf("unexpected replacement counts: %+v", got)
+	if len(b.workers) != 2 || w.IsActive() || !b.workers[1].IsActive() {
+		t.Fatalf("unexpected replacement workers: len=%d", len(b.workers))
 	}
 	_ = b.Close()
-	if !w.Closed() || r.DiagnosticSnapshot(true) != (BridgeSnapshot{}) {
+	if !w.Closed() || len(b.workers) != 0 {
 		t.Fatal("bridge kept workers after close")
 	}
 }

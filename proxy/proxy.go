@@ -477,21 +477,96 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 // record), how many bytes of the last record are still to come (-1 if mb is not
 // TLS records or ends inside a record header) and the type of that record.
 func tlsRecordEnd(mb buf.MultiBuffer, skip int32, typ byte) (end int32, remaining int32, lastType byte) {
-	b := make([]byte, mb.Len())
-	mb.Copy(b)
+	totalLen := int(mb.Len())
 	i := int(skip)
+	if i < 0 {
+		return 0, -1, 0
+	}
 	handshake := skip > 0 && typ == 0x16
-	if skip > 0 && typ == 0x17 && i <= len(b) {
+	if skip > 0 && typ == 0x17 && i <= totalLen {
 		end = skip
 	}
-	for i+5 <= len(b) {
-		typ = b[i]
-		if typ < 0x14 || typ > 0x17 || b[i+1] != 0x03 {
+
+	segIdx, segOff, pos := 0, 0, 0
+	for i+5 <= totalLen {
+		need := i - pos
+		for need > 0 && segIdx < len(mb) {
+			seg := mb[segIdx]
+			if seg == nil {
+				segIdx++
+				segOff = 0
+				continue
+			}
+			b := seg.Bytes()
+			avail := len(b) - segOff
+			if need < avail {
+				segOff += need
+				pos += need
+				need = 0
+				break
+			}
+			need -= avail
+			pos += avail
+			segIdx++
+			segOff = 0
+		}
+		if need > 0 {
+			return 0, -1, 0
+		}
+
+		var h0, h1, h3, h4 byte
+		if segIdx < len(mb) && mb[segIdx] != nil {
+			if b := mb[segIdx].Bytes(); len(b)-segOff >= 5 {
+				h0, h1, h3, h4 = b[segOff], b[segOff+1], b[segOff+3], b[segOff+4]
+				segOff += 5
+				pos += 5
+				if segOff == len(b) {
+					segIdx++
+					segOff = 0
+				}
+				goto checkHeader
+			}
+		}
+		{
+			var hdr [5]byte
+			filled := 0
+			for filled < 5 {
+				if segIdx >= len(mb) {
+					return 0, -1, 0
+				}
+				seg := mb[segIdx]
+				if seg == nil {
+					segIdx++
+					segOff = 0
+					continue
+				}
+				b := seg.Bytes()
+				avail := len(b) - segOff
+				if avail == 0 {
+					segIdx++
+					segOff = 0
+					continue
+				}
+				n := copy(hdr[filled:], b[segOff:])
+				filled += n
+				segOff += n
+				pos += n
+				if segOff == len(b) {
+					segIdx++
+					segOff = 0
+				}
+			}
+			h0, h1, h3, h4 = hdr[0], hdr[1], hdr[3], hdr[4]
+		}
+
+	checkHeader:
+		typ = h0
+		if typ < 0x14 || typ > 0x17 || h1 != 0x03 {
 			return 0, -1, 0
 		}
 		handshake = handshake || typ == 0x16
-		next := i + 5 + (int(b[i+3])<<8 | int(b[i+4]))
-		if typ == 0x17 && next <= len(b) {
+		next := i + 5 + (int(h3)<<8 | int(h4))
+		if typ == 0x17 && next <= totalLen {
 			end = int32(next)
 		}
 		i = next
@@ -499,10 +574,10 @@ func tlsRecordEnd(mb buf.MultiBuffer, skip int32, typ byte) (end int32, remainin
 	if handshake {
 		end = 0
 	}
-	if i < len(b) {
+	if i < totalLen {
 		return end, -1, 0
 	}
-	return end, int32(i - len(b)), typ
+	return end, int32(i - totalLen), typ
 }
 
 // IsCompleteRecord reports whether buffer consists of zero or more complete

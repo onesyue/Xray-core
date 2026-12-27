@@ -28,6 +28,21 @@ type SystemDialer interface {
 	DestIpAddress() net.IP
 }
 
+// UDPDestinationResolver is an optional interface implemented by a SystemDialer
+// (or internet.Dialer) to resolve and validate per-packet UDP destinations
+// (such as VLESS XUDP multi-destination datagrams) through the embedder's DNS
+// cache and egress destination policy before sending packets on the wire.
+type UDPDestinationResolver interface {
+	ResolveUDPDestination(ctx context.Context, dest net.Destination) (*stdnet.UDPAddr, error)
+}
+
+// EffectiveUDPDestinationResolver returns the active SystemDialer if it
+// implements UDPDestinationResolver, or nil otherwise.
+func EffectiveUDPDestinationResolver() UDPDestinationResolver {
+	r, _ := effectiveSystemDialer.(UDPDestinationResolver)
+	return r
+}
+
 type preConnectAddrValidatorKey struct{}
 
 // PreConnectAddrValidator inspects a resolved target IP and port right before

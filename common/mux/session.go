@@ -140,11 +140,13 @@ func (m *SessionManager) monitor(ctx context.Context, cancel context.CancelFunc,
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
-		before := m.Snapshot()
+		m.RLock()
+		checkSize, checkCount := len(m.sessions), int(m.count)
+		m.RUnlock()
 		select {
 		case <-ctx.Done():
 		case <-ticker.C:
-			if !m.CloseIfNoSessionAndIdle(before.Active, before.Count) {
+			if !m.CloseIfNoSessionAndIdle(checkSize, checkCount) {
 				continue
 			}
 			cancel()

@@ -90,44 +90,35 @@ func TestFrameLimitsAndFollowingFrame(t *testing.T) {
 	}
 }
 
-func TestFrameDiagnostics(t *testing.T) {
-	want := SnapshotDiagnostics()
+func TestFrameBoundaries(t *testing.T) {
 	var f FrameMetadata
 	limit := make([]byte, 514)
 	limit[0], limit[4] = 2, byte(SessionStatusKeepAlive)
 	if err := f.Unmarshal(bytes.NewReader(limit), false); err != nil {
 		t.Fatal("metadata at limit rejected")
 	}
-	if err := f.Unmarshal(bytes.NewReader(nil), false); err != io.EOF || SnapshotDiagnostics() != want {
-		t.Fatal("normal frame or clean EOF counted")
+	if err := f.Unmarshal(bytes.NewReader(nil), false); err != io.EOF {
+		t.Fatal("clean EOF failed")
 	}
 	for _, data := range [][]byte{{2, 1}, {0, 3, 0, 0, 0}, {0, 4, 0, 0, byte(SessionStatusNew), 0}} {
 		if err := f.Unmarshal(bytes.NewReader(data), false); err == nil {
 			t.Fatal("invalid metadata accepted")
 		}
-		want.InvalidMetadata++
 	}
 	if err := f.Unmarshal(bytes.NewReader([]byte{0, 4, 0, 0, 0xff, 0}), false); err != nil {
 		t.Fatal("unknown status must still reach the worker")
 	}
-	want.UnknownStatus++
 	for _, data := range [][]byte{{0}, {0, 4}, {0, 4, 0}} {
 		if err := f.Unmarshal(bytes.NewReader(data), false); err != io.ErrUnexpectedEOF {
 			t.Fatal("expected truncated metadata")
 		}
-		want.TruncatedFrames++
 	}
 	if _, err := NewPacketReader(bytes.NewReader([]byte{0xff, 0xff}), &net.Destination{}).ReadMultiBuffer(); err == nil {
 		t.Fatal("oversize packet accepted")
 	}
-	want.OversizedPackets++
 	r := &buf.BufferedReader{Reader: buf.NewReader(bytes.NewReader([]byte{0, 1}))}
 	if err := buf.Copy(NewStreamReader(r), buf.Discard); err == nil {
 		t.Fatal("expected truncated stream")
-	}
-	want.TruncatedFrames++
-	if SnapshotDiagnostics() != want {
-		t.Fatal("unexpected frame counters")
 	}
 }
 
@@ -138,7 +129,6 @@ func (wrappedEOFReader) Read([]byte) (int, error) {
 }
 
 func TestWrappedFrameEOF(t *testing.T) {
-	want := SnapshotDiagnostics()
 	partial := func() io.Reader {
 		return io.MultiReader(bytes.NewReader([]byte{0, 2, 1}), wrappedEOFReader{})
 	}
@@ -149,10 +139,6 @@ func TestWrappedFrameEOF(t *testing.T) {
 		if err := buf.Copy(r, buf.Discard); err == nil || errors.Cause(err) != io.ErrUnexpectedEOF {
 			t.Error("wrapped EOF hid a truncated frame")
 		}
-		want.TruncatedFrames++
-	}
-	if SnapshotDiagnostics() != want {
-		t.Error("wrong truncation count")
 	}
 }
 

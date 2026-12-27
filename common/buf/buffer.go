@@ -37,17 +37,22 @@ type Buffer struct {
 	UDP       *net.Destination
 }
 
+func allocManaged() []byte {
+	switch v := pool.Get().(type) {
+	case *[Size]byte:
+		return v[:]
+	case []byte:
+		if cap(v) >= Size {
+			return v[:Size]
+		}
+	}
+	return make([]byte, Size)
+}
+
 // New creates a Buffer with 0 length and 8K capacity, managed.
 func New() *Buffer {
-	buf := pool.Get().([]byte)
-	if cap(buf) >= Size {
-		buf = buf[:Size]
-	} else {
-		buf = make([]byte, Size)
-	}
-
 	return &Buffer{
-		v: buf,
+		v: allocManaged(),
 	}
 }
 
@@ -80,15 +85,8 @@ func FromBytes(b []byte) *Buffer {
 // StackNew creates a new Buffer object on stack, managed.
 // This method is for buffers that is released in the same function.
 func StackNew() Buffer {
-	buf := pool.Get().([]byte)
-	if cap(buf) >= Size {
-		buf = buf[:Size]
-	} else {
-		buf = make([]byte, Size)
-	}
-
 	return Buffer{
-		v: buf,
+		v: allocManaged(),
 	}
 }
 
@@ -113,7 +111,8 @@ func (b *Buffer) Release() {
 	switch b.ownership {
 	case managed:
 		if cap(p) == Size {
-			pool.Put(p)
+			p = p[:Size]
+			pool.Put((*[Size]byte)(p))
 		}
 	case bytespools:
 		bytespool.Free(p)
@@ -267,7 +266,6 @@ func (b *Buffer) Write(data []byte) (int, error) {
 	nBytes := copy(b.v[b.end:], data)
 	b.end += int32(nBytes)
 	if nBytes < len(data) {
-		diagnostics.writePressure.Add(1)
 		return nBytes, ErrBufferFull
 	}
 	return nBytes, nil
@@ -276,7 +274,6 @@ func (b *Buffer) Write(data []byte) (int, error) {
 // WriteByte writes a single byte into the buffer.
 func (b *Buffer) WriteByte(v byte) error {
 	if b.IsFull() {
-		diagnostics.writePressure.Add(1)
 		return ErrBufferFull
 	}
 	b.v[b.end] = v
@@ -335,9 +332,6 @@ func (b *Buffer) ReadFrom(reader io.Reader) (int64, error) {
 // ReadFullFrom reads exact size of bytes from given reader, or until error occurs.
 func (b *Buffer) ReadFullFrom(reader io.Reader, size int32) (int64, error) {
 	if size < 0 || size > b.Available() {
-		if size > 0 {
-			diagnostics.readPressure.Add(1)
-		}
 		return 0, errors.New("out of bound: ", int64(b.end)+int64(size))
 	}
 	end := b.end + size

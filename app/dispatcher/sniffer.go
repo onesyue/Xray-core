@@ -3,7 +3,6 @@ package dispatcher
 import (
 	"bytes"
 	"context"
-	"sync/atomic"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
@@ -14,36 +13,6 @@ import (
 	"github.com/xtls/xray-core/common/protocol/tls"
 	"github.com/xtls/xray-core/core"
 )
-
-// SniffOutcomes counts individual parser attempts. NoClue keeps candidates
-// pending, while NeedMore selects a single protocol for the next read.
-type SniffOutcomes struct {
-	Matched, NoClue, NeedMore, Rejected uint64
-}
-
-type sniffCounters struct {
-	matched, noClue, needMore, rejected atomic.Uint64
-}
-
-func (c *sniffCounters) record(err error) {
-	switch err {
-	case nil:
-		c.matched.Add(1)
-	case common.ErrNoClue:
-		c.noClue.Add(1)
-	case protocol.ErrProtoNeedMoreData:
-		c.needMore.Add(1)
-	default:
-		c.rejected.Add(1)
-	}
-}
-
-func (c *sniffCounters) snapshot() SniffOutcomes {
-	return SniffOutcomes{
-		Matched: c.matched.Load(), NoClue: c.noClue.Load(),
-		NeedMore: c.needMore.Load(), Rejected: c.rejected.Load(),
-	}
-}
 
 type SniffResult interface {
 	Protocol() string
@@ -99,13 +68,6 @@ func (s *Sniffer) Sniff(c context.Context, payload []byte, network net.Network) 
 }
 
 func (s *Sniffer) sniff(c context.Context, payload []byte, network net.Network) (SniffResult, error) {
-	if vlessProfile {
-		if counters := diagnostics.Load(); counters != nil {
-			result, err := s.sniffContent(c, payload, network)
-			counters.vlessProfile.record(err)
-			return result, err
-		}
-	}
 	return s.sniffContent(c, payload, network)
 }
 

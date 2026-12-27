@@ -2,7 +2,6 @@
 
 package dispatcher
 
-// Diagnostics describe the shared sniffers in this build, not a VLESS wire parser.
 const vlessProfile = true
 
 // Yue's VLESS role does not configure inbound sniffing. Keep the shared TCP/UTP

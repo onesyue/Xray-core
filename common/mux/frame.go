@@ -126,13 +126,9 @@ func (f FrameMetadata) WriteTo(b *buf.Buffer) error {
 func (f *FrameMetadata) Unmarshal(reader io.Reader, readSourceAndLocal bool) error {
 	metaLen, err := serial.ReadUint16(reader)
 	if err != nil {
-		if errors.Cause(err) == io.ErrUnexpectedEOF {
-			diagnostics.truncatedFrames.Add(1)
-		}
 		return err
 	}
 	if metaLen > maxMetadataSize {
-		diagnostics.invalidMetadata.Add(1)
 		return errors.New("invalid metalen ", metaLen)
 	}
 
@@ -152,11 +148,7 @@ func (f *FrameMetadata) UnmarshalFromBuffer(b *buf.Buffer, readSourceAndLocal bo
 	// the current frame, even when a subsequent frame omits those fields.
 	*f = FrameMetadata{}
 	if err := f.decode(b, readSourceAndLocal); err != nil {
-		diagnostics.invalidMetadata.Add(1)
 		return err
-	}
-	if f.SessionStatus < SessionStatusNew || f.SessionStatus > SessionStatusKeepAlive {
-		diagnostics.unknownStatus.Add(1)
 	}
 	return nil
 }

@@ -58,7 +58,7 @@ func TestIdleClientStopsDialer(t *testing.T) {
 		default:
 			t.Error("outbound still waiting for cancellation after idle shutdown")
 		}
-		if !w.Closed() || !w.SessionSnapshot().Closed {
+		if !w.Closed() {
 			t.Fatal("idle client did not shut down")
 		}
 	})

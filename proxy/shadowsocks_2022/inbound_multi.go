@@ -23,7 +23,6 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/proxy/shadowsocks/diagnostics"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -186,9 +185,7 @@ func (i *MultiUserInbound) Network() []net.Network {
 	return i.networks
 }
 
-func (i *MultiUserInbound) Process(ctx context.Context, network net.Network, connection stat.Connection, dispatcher routing.Dispatcher) (result error) {
-	d := diagnosticsFromContext(ctx)
-	defer func() { d.Closed(network, result) }()
+func (i *MultiUserInbound) Process(ctx context.Context, network net.Network, connection stat.Connection, dispatcher routing.Dispatcher) error {
 	inbound := session.InboundFromContext(ctx)
 	inbound.Name = "shadowsocks-2022-multi"
 	inbound.CanSpliceCopy = 3
@@ -212,7 +209,6 @@ func (i *MultiUserInbound) processTCP(ctx context.Context, conn net.Conn, dispat
 	headerBuf := make([]byte, headerLen)
 	n, err := conn.Read(headerBuf)
 	if err != nil || n < headerLen {
-		diagnosticsFromContext(ctx).Record(diagnostics.DecodeError)
 		ResetTCPConn(conn)
 		return errors.New("failed to read complete handshake header")
 	}
@@ -225,7 +221,6 @@ func (i *MultiUserInbound) processTCP(ctx context.Context, conn net.Conn, dispat
 
 	decryptedHash, err := DecryptEIH(i.method, i.masterPSK, saltSlice, eih)
 	if err != nil {
-		diagnosticsFromContext(ctx).Record(diagnostics.AuthRejected)
 		ResetTCPConn(conn)
 		return err
 	}
@@ -233,7 +228,6 @@ func (i *MultiUserInbound) processTCP(ctx context.Context, conn net.Conn, dispat
 	// Lookup user
 	user, ok := i.usersByHash.Load(decryptedHash)
 	if !ok {
-		diagnosticsFromContext(ctx).Record(diagnostics.AuthRejected)
 		ResetTCPConn(conn)
 		return ErrInvalidRequest
 	}
@@ -241,7 +235,6 @@ func (i *MultiUserInbound) processTCP(ctx context.Context, conn net.Conn, dispat
 
 	reader, reqHeader, err := InitServerStream(conn, i.method, userPSK, saltSlice, salt, fixedChunk, i.saltFilter)
 	if err != nil {
-		recordDecodeError(diagnosticsFromContext(ctx), err)
 		ResetTCPConn(conn)
 		return err
 	}
@@ -279,7 +272,6 @@ func (i *MultiUserInbound) processTCP(ctx context.Context, conn net.Conn, dispat
 }
 
 func (i *MultiUserInbound) processUDP(ctx context.Context, conn stat.Connection, dispatcher routing.Dispatcher) error {
-	d := diagnosticsFromContext(ctx)
 	reader := buf.NewPacketReader(conn)
 	for {
 		mb, err := reader.ReadMultiBuffer()
@@ -294,7 +286,6 @@ func (i *MultiUserInbound) processUDP(ctx context.Context, conn stat.Connection,
 			// Followed by 16 bytes EIH
 			packetBytes := b.Bytes()
 			if len(packetBytes) < 32+1+8+2 {
-				d.Record(diagnostics.DecodeError)
 				b.Release()
 				continue
 			}
@@ -308,7 +299,6 @@ func (i *MultiUserInbound) processUDP(ctx context.Context, conn stat.Connection,
 			sessionItem := i.udpSessions.GetOrCreate(sessionID)
 
 			if !sessionItem.CheckPacketID(packetID) {
-				d.Record(diagnostics.ReplayError)
 				b.Release()
 				continue
 			}
@@ -326,7 +316,6 @@ func (i *MultiUserInbound) processUDP(ctx context.Context, conn stat.Connection,
 
 				user, ok := i.usersByHash.Load(decryptedHash)
 				if !ok {
-					d.Record(diagnostics.AuthRejected)
 					b.Release()
 					continue
 				}
@@ -337,7 +326,6 @@ func (i *MultiUserInbound) processUDP(ctx context.Context, conn stat.Connection,
 			decoded, err := sessionItem.decryptAESPayload(i.method, userPSK, sessionID, packetID, rawHeader[:], packetBytes[32:], currentUser)
 			b.Release()
 			if err != nil {
-				recordDecodeError(d, err)
 				continue
 			}
 

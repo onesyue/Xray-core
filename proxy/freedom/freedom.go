@@ -529,7 +529,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	var newCtx context.Context
 	var newCancel context.CancelFunc
 	if session.TimeoutOnlyFromContext(ctx) {
-		newCtx, newCancel = context.WithCancel(context.Background())
+		newCtx, newCancel = context.WithCancel(context.WithoutCancel(ctx))
 	}
 
 	plcy := h.policy()
@@ -557,7 +557,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 				writer = buf.NewWriter(conn)
 			}
 		} else {
-			writer = NewPacketWriter(conn, h, defaultRule, UDPOverride, destination, outGateway)
+			writer = newPacketWriter(ctx, dialer, conn, h, defaultRule, UDPOverride, destination, outGateway, true)
 			if h.config.Noises != nil {
 				errors.LogDebug(ctx, "NOISE", h.config.Noises)
 				writer = &NoisePacketWriter{
@@ -687,6 +687,17 @@ func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 
 // DialDest means the dial target used in the dialer when creating conn
 func NewPacketWriter(conn net.Conn, h *Handler, defaultRule *FinalRule, UDPOverride net.Destination, DialDest net.Destination, outGateway net.Address) buf.Writer {
+	return newPacketWriter(context.Background(), nil, conn, h, defaultRule, UDPOverride, DialDest, outGateway, false)
+}
+
+// NewPacketWriterContext constructs a PacketWriter bound to ctx and dialer so
+// per-packet XUDP destination switches delegate resolution and policy checks to
+// any configured internet.UDPDestinationResolver.
+func NewPacketWriterContext(ctx context.Context, dialer internet.Dialer, conn net.Conn, h *Handler, defaultRule *FinalRule, UDPOverride net.Destination, DialDest net.Destination, outGateway net.Address) buf.Writer {
+	return newPacketWriter(ctx, dialer, conn, h, defaultRule, UDPOverride, DialDest, outGateway, false)
+}
+
+func newPacketWriter(ctx context.Context, dialer internet.Dialer, conn net.Conn, h *Handler, defaultRule *FinalRule, UDPOverride net.Destination, DialDest net.Destination, outGateway net.Address, validatedDialDest bool) buf.Writer {
 	iConn := conn
 	statConn, ok := iConn.(*stat.CounterConnection)
 	if ok {
@@ -697,21 +708,48 @@ func NewPacketWriter(conn net.Conn, h *Handler, defaultRule *FinalRule, UDPOverr
 		counter = statConn.WriteCounter
 	}
 	if c, ok := iConn.(*net.PacketConnWrapper); ok {
-		// If DialDest is a domain, it will be resolved in dialer
-		// check this behavior and add it to map
-		resolvedUDPAddr := utils.NewTypedSyncMap[string, net.Address]()
-		if DialDest.Address.Family().IsDomain() {
-			resolvedUDPAddr.Store(DialDest.Address.Domain(), net.DestinationFromAddr(conn.RemoteAddr()).Address)
+		if ctx == nil {
+			ctx = context.Background()
 		}
-		return &PacketWriter{
+		DialDest.Network = net.Network_UDP
+		resolvedUDPAddr := utils.NewTypedSyncMap[string, net.Address]()
+		pw := &PacketWriter{
 			PacketConnWrapper: c,
 			Counter:           counter,
 			Handler:           h,
+			Ctx:               ctx,
+			Dialer:            dialer,
 			DefaultRule:       defaultRule,
 			UDPOverride:       UDPOverride,
+			Target:            DialDest,
 			ResolvedUDPAddr:   resolvedUDPAddr,
 			OutGateway:        outGateway,
 		}
+		if remoteUDP, ok := conn.RemoteAddr().(*stdnet.UDPAddr); ok && remoteUDP != nil && len(remoteUDP.IP) > 0 {
+			if remoteIP := net.IPAddress(remoteUDP.IP); remoteIP != nil {
+				allowed := validatedDialDest
+				if !allowed && pw.udpDestinationResolver() == nil {
+					rule := (*FinalRule)(nil)
+					if h != nil {
+						rule = h.matchFinalRule(net.Network_UDP, remoteIP, DialDest.Port, defaultRule)
+					} else if defaultRule != nil && defaultRule.Apply(net.Network_UDP, remoteIP, DialDest.Port) {
+						rule = defaultRule
+					}
+					allowed = rule == nil || rule.action != RuleAction_Block
+				}
+				if allowed {
+					if DialDest.Address != nil && DialDest.Address.Family().IsDomain() {
+						resolvedUDPAddr.Store(DialDest.Address.Domain(), remoteIP)
+					}
+					if DialDest.Address != nil {
+						pw.hasLastDest = true
+						pw.lastDest = DialDest
+						pw.lastUDPAddr = remoteUDP
+					}
+				}
+			}
+		}
+		return pw
 	}
 	return &buf.SequentialWriter{Writer: conn}
 }
@@ -720,8 +758,11 @@ type PacketWriter struct {
 	*net.PacketConnWrapper
 	stats.Counter
 	*Handler
+	Ctx         context.Context
+	Dialer      internet.Dialer
 	DefaultRule *FinalRule
 	UDPOverride net.Destination
+	Target      net.Destination
 
 	// Dest of udp packets might be a domain, we will resolve them to IP
 	// But resolver will return a random one if the domain has many IPs
@@ -729,6 +770,135 @@ type PacketWriter struct {
 	// So, cache and keep the resolve result
 	ResolvedUDPAddr *utils.TypedSyncMap[string, net.Address]
 	OutGateway      net.Address
+
+	hasLastDest bool
+	lastDest    net.Destination
+	lastUDPAddr *stdnet.UDPAddr
+}
+
+func (w *PacketWriter) udpDestinationResolver() internet.UDPDestinationResolver {
+	if r, ok := w.Dialer.(internet.UDPDestinationResolver); ok && r != nil {
+		return r
+	}
+	return internet.EffectiveUDPDestinationResolver()
+}
+
+func (w *PacketWriter) matchUDPRule(addr net.Address, port net.Port) *FinalRule {
+	if w.Handler != nil {
+		return w.Handler.matchFinalRule(net.Network_UDP, addr, port, w.DefaultRule)
+	}
+	if w.DefaultRule != nil && w.DefaultRule.Apply(net.Network_UDP, addr, port) {
+		return w.DefaultRule
+	}
+	return nil
+}
+
+func (w *PacketWriter) resolveSwitchedUDPDest(target net.Destination) (*stdnet.UDPAddr, bool) {
+	if target.Address == nil {
+		return nil, false
+	}
+	ctx := w.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if resolver := w.udpDestinationResolver(); resolver != nil {
+		udpAddr, err := resolver.ResolveUDPDestination(ctx, target)
+		if err != nil || udpAddr == nil || len(udpAddr.IP) == 0 {
+			return nil, false
+		}
+		ipAddr := net.IPAddress(udpAddr.IP)
+		if ipAddr == nil {
+			return nil, false
+		}
+		port := int(target.Port)
+		if udpAddr.Port != 0 {
+			port = udpAddr.Port
+		}
+		if target.Address.Family().IsDomain() && w.ResolvedUDPAddr != nil {
+			if pinned, loaded := w.ResolvedUDPAddr.LoadOrStore(target.Address.Domain(), ipAddr); loaded {
+				ipAddr = pinned
+				udpAddr = &stdnet.UDPAddr{IP: pinned.IP(), Port: port, Zone: udpAddr.Zone}
+			} else if udpAddr.Port != port {
+				udpAddr = &stdnet.UDPAddr{IP: udpAddr.IP, Port: port, Zone: udpAddr.Zone}
+			}
+		} else if udpAddr.Port != port {
+			udpAddr = &stdnet.UDPAddr{IP: udpAddr.IP, Port: port, Zone: udpAddr.Zone}
+		}
+		if rule := w.matchUDPRule(ipAddr, net.Port(port)); rule != nil && rule.action == RuleAction_Block {
+			return nil, false
+		}
+		return udpAddr, true
+	}
+
+	ipAddr := target.Address
+	var zone string
+	if ipAddr.Family().IsDomain() {
+		domain := ipAddr.Domain()
+		var cached bool
+		if w.ResolvedUDPAddr != nil {
+			ipAddr, cached = w.ResolvedUDPAddr.Load(domain)
+		}
+		if !cached {
+			var resolved net.Address
+			shouldUseSystemResolver := true
+			if w.Handler != nil {
+				if strategy := w.Handler.resolveStrategy; strategy.HasStrategy() {
+					ips, err := internet.LookupForIPContext(ctx, domain, strategy, w.OutGateway)
+					if err != nil {
+						if strategy.ForceIP() {
+							return nil, false
+						}
+					} else if len(ips) > 0 {
+						resolved = net.IPAddress(ips[dice.Roll(len(ips))])
+						shouldUseSystemResolver = false
+					}
+				}
+			}
+			if shouldUseSystemResolver {
+				addrs, err := stdnet.DefaultResolver.LookupIPAddr(ctx, domain)
+				if err != nil || len(addrs) == 0 {
+					return nil, false
+				}
+				var chosen *stdnet.IPAddr
+				for i := range addrs {
+					a := &addrs[i]
+					v4 := a.IP.To4() != nil
+					if !v4 && len(a.IP) != stdnet.IPv6len {
+						continue
+					}
+					if w.OutGateway != nil && w.OutGateway != net.AnyIP && w.OutGateway.Family().IsIPv4() != v4 {
+						continue
+					}
+					if chosen == nil || v4 {
+						chosen = a
+					}
+					if v4 {
+						break
+					}
+				}
+				if chosen == nil {
+					return nil, false
+				}
+				resolved = net.IPAddress(chosen.IP)
+				zone = chosen.Zone
+			}
+			if resolved == nil {
+				return nil, false
+			}
+			if w.ResolvedUDPAddr != nil {
+				ipAddr, _ = w.ResolvedUDPAddr.LoadOrStore(domain, resolved)
+			} else {
+				ipAddr = resolved
+			}
+		}
+	}
+	if ipAddr == nil || !ipAddr.Family().IsIP() {
+		return nil, false
+	}
+	if rule := w.matchUDPRule(ipAddr, target.Port); rule != nil && rule.action == RuleAction_Block {
+		return nil, false
+	}
+	return &stdnet.UDPAddr{IP: ipAddr.IP(), Port: int(target.Port), Zone: zone}, true
 }
 
 func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -741,52 +911,27 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		var n int
 		var err error
 		if b.UDP != nil {
+			target := *b.UDP
+			target.Network = net.Network_UDP
 			if w.UDPOverride.Address != nil {
-				b.UDP.Address = w.UDPOverride.Address
+				target.Address = w.UDPOverride.Address
 			}
 			if w.UDPOverride.Port != 0 {
-				b.UDP.Port = w.UDPOverride.Port
+				target.Port = w.UDPOverride.Port
 			}
-			if b.UDP.Address.Family().IsDomain() {
-				if ip, ok := w.ResolvedUDPAddr.Load(b.UDP.Address.Domain()); ok {
-					b.UDP.Address = ip
-				} else {
-					shouldUseSystemResolver := true
-					if strategy := w.Handler.resolveStrategy; strategy.HasStrategy() {
-						ips, err := internet.LookupForIP(b.UDP.Address.Domain(), strategy, w.OutGateway)
-						if err != nil {
-							// drop packet if resolve failed when forceIP
-							if strategy.ForceIP() {
-								b.Release()
-								continue
-							}
-						} else {
-							ip = net.IPAddress(ips[dice.Roll(len(ips))])
-							shouldUseSystemResolver = false
-						}
-					}
-					if shouldUseSystemResolver {
-						udpAddr, err := net.ResolveUDPAddr("udp", b.UDP.NetAddr())
-						if err != nil {
-							b.Release()
-							continue
-						} else {
-							ip = net.IPAddress(udpAddr.IP)
-						}
-					}
-					if ip != nil {
-						b.UDP.Address, _ = w.ResolvedUDPAddr.LoadOrStore(b.UDP.Address.Domain(), ip)
-					}
+			var destAddr *stdnet.UDPAddr
+			if w.hasLastDest && target == w.lastDest {
+				destAddr = w.lastUDPAddr
+			} else {
+				var ok bool
+				destAddr, ok = w.resolveSwitchedUDPDest(target)
+				if !ok {
+					b.Release()
+					continue
 				}
-			}
-			if rule := w.matchFinalRule(net.Network_UDP, b.UDP.Address, b.UDP.Port, w.DefaultRule); rule != nil && rule.action == RuleAction_Block {
-				b.Release()
-				continue
-			}
-			destAddr := b.UDP.RawNetAddr()
-			if destAddr == nil {
-				b.Release()
-				continue
+				w.hasLastDest = true
+				w.lastDest = target
+				w.lastUDPAddr = destAddr
 			}
 			n, err = w.PacketConnWrapper.WriteTo(b.Bytes(), destAddr)
 		} else {
