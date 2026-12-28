@@ -674,7 +674,8 @@ func ReshapeMultiBuffer(ctx context.Context, buffer buf.MultiBuffer) buf.MultiBu
 		return buffer
 	}
 	mb2 := make(buf.MultiBuffer, 0, len(buffer)+needReshape)
-	toPrint := ""
+	debugLog := log.GetSeverity() >= log.Severity_Debug
+	var toPrint string
 	for i, buffer1 := range buffer {
 		if buffer1.Len() >= buf.Size-21 {
 			index := int32(bytes.LastIndex(buffer1.Bytes(), TlsApplicationDataStart))
@@ -684,24 +685,32 @@ func ReshapeMultiBuffer(ctx context.Context, buffer buf.MultiBuffer) buf.MultiBu
 			tail := buffer1.BytesFrom(index)
 			buffer1.Resize(0, index)
 			mb2 = append(mb2, buffer1)
-			toPrint += " " + strconv.Itoa(int(index))
+			if debugLog {
+				toPrint += " " + strconv.Itoa(int(index))
+			}
 			// A transport may supply a buffer much larger than buf.Size.
 			for len(tail) > 0 {
 				n := min(len(tail), buf.Size-21)
 				next := buf.New()
 				copy(next.Extend(int32(n)), tail[:n])
 				mb2 = append(mb2, next)
-				toPrint += " " + strconv.Itoa(n)
+				if debugLog {
+					toPrint += " " + strconv.Itoa(n)
+				}
 				tail = tail[n:]
 			}
 		} else {
 			mb2 = append(mb2, buffer1)
-			toPrint += " " + strconv.Itoa(int(buffer1.Len()))
+			if debugLog {
+				toPrint += " " + strconv.Itoa(int(buffer1.Len()))
+			}
 		}
 		buffer[i] = nil
 	}
 	buffer = buffer[:0]
-	errors.LogDebug(ctx, "ReshapeMultiBuffer ", toPrint)
+	if debugLog {
+		errors.LogDebug(ctx, "ReshapeMultiBuffer ", toPrint)
+	}
 	return mb2
 }
 
@@ -847,7 +856,9 @@ func XtlsUnpadding(b *buf.Buffer, s *TrafficState, isUplink bool, ctx context.Co
 				*remainingPadding = int32(data) << 8
 			case 1:
 				*remainingPadding = *remainingPadding | int32(data)
-				errors.LogDebug(ctx, "Xtls Unpadding new block, content ", *remainingContent, " padding ", *remainingPadding, " command ", *currentCommand)
+				if log.GetSeverity() >= log.Severity_Debug {
+					errors.LogDebug(ctx, "Xtls Unpadding new block, content ", *remainingContent, " padding ", *remainingPadding, " command ", *currentCommand)
+				}
 			}
 			*remainingCommand--
 		} else if *remainingContent > 0 {
@@ -917,12 +928,14 @@ func XtlsFilterTls(buffer buf.MultiBuffer, trafficState *TrafficState, ctx conte
 						cipherSuite := b.BytesRange(43+sessionIdLen+1, 43+sessionIdLen+3)
 						trafficState.Cipher = uint16(cipherSuite[0])<<8 | uint16(cipherSuite[1])
 					}
-				} else {
+				} else if log.GetSeverity() >= log.Severity_Debug {
 					errors.LogDebug(ctx, "XtlsFilterTls short server hello, tls 1.2 or older? ", b.Len(), " ", trafficState.RemainingServerHello)
 				}
 			} else if bytes.Equal(TlsClientHandShakeStart, startsBytes[:2]) && startsBytes[5] == TlsHandshakeTypeClientHello {
 				trafficState.IsTLS = true
-				errors.LogDebug(ctx, "XtlsFilterTls found tls client hello! ", buffer.Len())
+				if log.GetSeverity() >= log.Severity_Debug {
+					errors.LogDebug(ctx, "XtlsFilterTls found tls client hello! ", buffer.Len())
+				}
 			}
 		}
 		if trafficState.RemainingServerHello > 0 {
@@ -933,23 +946,32 @@ func XtlsFilterTls(buffer buf.MultiBuffer, trafficState *TrafficState, ctx conte
 			trafficState.RemainingServerHello -= b.Len()
 			if bytes.Contains(b.BytesTo(end), Tls13SupportedVersions) {
 				v, ok := Tls13CipherSuiteDic[trafficState.Cipher]
-				if !ok {
-					v = "Old cipher: " + strconv.FormatUint(uint64(trafficState.Cipher), 16)
-				} else if v != "TLS_AES_128_CCM_8_SHA256" {
+				if ok && v != "TLS_AES_128_CCM_8_SHA256" {
 					trafficState.EnableXtls = true
 				}
-				errors.LogDebug(ctx, "XtlsFilterTls found tls 1.3! ", b.Len(), " ", v)
+				if log.GetSeverity() >= log.Severity_Debug {
+					if !ok {
+						v = "Old cipher: " + strconv.FormatUint(uint64(trafficState.Cipher), 16)
+					}
+					errors.LogDebug(ctx, "XtlsFilterTls found tls 1.3! ", b.Len(), " ", v)
+				}
 				trafficState.NumberOfPacketToFilter = 0
 				return
 			} else if trafficState.RemainingServerHello <= 0 {
-				errors.LogDebug(ctx, "XtlsFilterTls found tls 1.2! ", b.Len())
+				if log.GetSeverity() >= log.Severity_Debug {
+					errors.LogDebug(ctx, "XtlsFilterTls found tls 1.2! ", b.Len())
+				}
 				trafficState.NumberOfPacketToFilter = 0
 				return
 			}
-			errors.LogDebug(ctx, "XtlsFilterTls inconclusive server hello ", b.Len(), " ", trafficState.RemainingServerHello)
+			if log.GetSeverity() >= log.Severity_Debug {
+				errors.LogDebug(ctx, "XtlsFilterTls inconclusive server hello ", b.Len(), " ", trafficState.RemainingServerHello)
+			}
 		}
 		if trafficState.NumberOfPacketToFilter <= 0 {
-			errors.LogDebug(ctx, "XtlsFilterTls stop filtering", buffer.Len())
+			if log.GetSeverity() >= log.Severity_Debug {
+				errors.LogDebug(ctx, "XtlsFilterTls stop filtering", buffer.Len())
+			}
 		}
 	}
 }

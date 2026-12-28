@@ -203,7 +203,11 @@ func (h *Handler) GetReverse(a *vless.MemoryAccount) (*Reverse, error) {
 		picker, _ := reverse.NewStaticMuxPicker()
 		r = &Reverse{tag: a.Reverse.Tag, picker: picker, client: &mux.ClientManager{Picker: picker}}
 		for len(h.outboundHandlerManager.ListHandlers(h.ctx)) == 0 {
-			time.Sleep(time.Second) // prevents this outbound from becoming the default outbound
+			select {
+			case <-h.ctx.Done():
+				return nil, h.ctx.Err()
+			case <-time.After(time.Second): // prevents this outbound from becoming the default outbound
+			}
 		}
 		if err := h.outboundHandlerManager.AddHandler(h.ctx, r); err != nil {
 			return nil, err
@@ -432,12 +436,20 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 			ctx = policy.ContextWithBufferPolicy(ctx, sessionPolicy.Buffer)
 
 			var conn net.Conn
-			if err := retry.ExponentialBackoff(5, 100).On(func() error {
-				var dialer net.Dialer
-				conn, err = dialer.DialContext(ctx, fb.Type, fb.Dest)
-				if err != nil {
-					return err
+			if err := retry.ExponentialBackoff(5, 100).OnContext(ctx, nil, func() error {
+				dialer := net.Dialer{Timeout: sessionPolicy.Timeouts.Handshake}
+				rawConn, dialErr := dialer.DialContext(ctx, fb.Type, fb.Dest)
+				if dialErr == nil && ctx.Err() != nil {
+					_ = rawConn.Close()
+					return ctx.Err()
 				}
+				if dialErr != nil {
+					if rawConn != nil {
+						_ = rawConn.Close()
+					}
+					return dialErr
+				}
+				conn = rawConn
 				return nil
 			}); err != nil {
 				return errors.New("failed to dial to " + fb.Dest).Base(err)

@@ -14,13 +14,28 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 )
 
+const (
+	defaultREALITYDialTimeout      = 10 * time.Second
+	defaultREALITYProbeDialTimeout = 5 * time.Second
+)
+
 // DialContextFunc dials a REALITY camouflage destination.
 type DialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 var (
 	customDialContext  atomic.Pointer[DialContextFunc]
-	defaultREALITYDial net.Dialer
+	defaultREALITYDial = net.Dialer{Timeout: defaultREALITYDialTimeout}
 )
+
+func init() {
+	reality.SetProbeDialForTest(realityProbeDial)
+}
+
+func realityProbeDial(network, addr string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultREALITYProbeDialTimeout)
+	defer cancel()
+	return realityDialContext(ctx, network, addr)
+}
 
 // RegisterDialContext installs an optional process-wide dialer for REALITY
 // camouflage handshakes. Passing nil restores the default net.Dialer.DialContext.

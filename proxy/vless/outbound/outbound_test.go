@@ -158,3 +158,51 @@ func TestPreconnectDialPanicUnblocksWaiter(t *testing.T) {
 		t.Fatalf("expected handler shutdown before timeout, got %v", err)
 	}
 }
+
+func TestOutboundDialRetryCancellationAndLateConnClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dest := net.TCPDestination(net.LocalHostIP, 443)
+		h := &Handler{server: &protocol.ServerSpec{Destination: dest}}
+		ctx, cancel := context.WithCancel(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}))
+		defer cancel()
+
+		calls := 0
+		dial := preDialer(func(ctx context.Context) (stat.Connection, error) {
+			calls++
+			if calls == 2 {
+				cancel()
+			}
+			return nil, io.ErrUnexpectedEOF
+		})
+		start := time.Now()
+		err := h.Process(ctx, nil, dial)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Process error = %v, want context.Canceled", err)
+		}
+		if calls != 2 {
+			t.Fatalf("dial attempts = %d, want 2 (must stop immediately on cancel without sleeping 2000ms)", calls)
+		}
+		if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
+			t.Fatalf("canceled dial backoff slept %v, want immediate abort", elapsed)
+		}
+	})
+
+	// Also verify a late-succeeding dial racing with context cancellation closes the unclaimed connection.
+	dest := net.TCPDestination(net.LocalHostIP, 443)
+	h := &Handler{server: &protocol.ServerSpec{Destination: dest}}
+	ctx, cancel := context.WithCancel(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}))
+	raw, peer := stdnet.Pipe()
+	defer peer.Close()
+	dial := preDialer(func(context.Context) (stat.Connection, error) {
+		cancel()
+		return raw, nil
+	})
+	err := h.Process(ctx, nil, dial)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Process error = %v, want context.Canceled", err)
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, readErr := peer.Read(make([]byte, 1)); readErr != io.EOF {
+		t.Fatalf("late-dialed connection was leaked open: %v", readErr)
+	}
+}

@@ -289,6 +289,115 @@ type benchWarnLogHandler struct{}
 func (benchWarnLogHandler) Handle(log.Message)     {}
 func (benchWarnLogHandler) Severity() log.Severity { return log.Severity_Warning }
 
+type benchDebugLogHandler struct{}
+
+func (benchDebugLogHandler) Handle(log.Message)     {}
+func (benchDebugLogHandler) Severity() log.Severity { return log.Severity_Debug }
+
+func TestReshapeMultiBufferZeroDebugAllocations(t *testing.T) {
+	log.RegisterHandler(benchWarnLogHandler{})
+	ctx := context.Background()
+
+	// 1. Fast-path (no buffer >= buf.Size-21) must allocate 0 objects.
+	small := buf.New()
+	_, _ = small.Write(bytes.Repeat([]byte{0x42}, 512))
+	mbFast := buf.MultiBuffer{small}
+	fastAllocs := testing.AllocsPerRun(100, func() {
+		mbFast = ReshapeMultiBuffer(ctx, mbFast)
+	})
+	buf.ReleaseMulti(mbFast)
+	if fastAllocs != 0 {
+		t.Fatalf("ReshapeMultiBuffer fast-path allocs = %v, want 0", fastAllocs)
+	}
+
+	// 2. Reshape path at Warning severity must only allocate the output MultiBuffer
+	// slice header (1 alloc when buf.Pool is warm) — zero strconv/string/LogDebug allocs!
+	raw := make([]byte, buf.Size)
+	for i := range raw {
+		raw[i] = byte(i)
+	}
+	copy(raw[4096:], TlsApplicationDataStart)
+	// Warm buf.Pool so buf.New() inside ReshapeMultiBuffer hits the pool without heap alloc.
+	warm1, warm2 := buf.New(), buf.New()
+	warm1.Release()
+	warm2.Release()
+
+	reshapeAllocs := testing.AllocsPerRun(100, func() {
+		b1 := buf.New()
+		_, _ = b1.Write(raw)
+		b2 := buf.New()
+		_, _ = b2.Write(raw[:128])
+		in := buf.MultiBuffer{b1, b2}
+		out := ReshapeMultiBuffer(ctx, in)
+		if len(out) != 3 {
+			buf.ReleaseMulti(out)
+			t.Fatalf("len(out) = %d, want 3", len(out))
+		}
+		buf.ReleaseMulti(out)
+	})
+	// b1, b2, and next := buf.New() inside ReshapeMultiBuffer each allocate 1 *buf.Buffer
+	// header (their 8 KiB backing arrays hit bytespool with 0 allocs) + 1 mb2 slice = 4 allocs,
+	// vs >= 9 allocs when Debug string construction + LogDebug boxing are active.
+	if reshapeAllocs != 4 {
+		t.Fatalf("ReshapeMultiBuffer warning-level allocs = %v, want 4 (zero debug string/log allocs)", reshapeAllocs)
+	}
+	log.RegisterHandler(benchDebugLogHandler{})
+	debugAllocs := testing.AllocsPerRun(50, func() {
+		b1 := buf.New()
+		_, _ = b1.Write(raw)
+		b2 := buf.New()
+		_, _ = b2.Write(raw[:128])
+		out := ReshapeMultiBuffer(ctx, buf.MultiBuffer{b1, b2})
+		buf.ReleaseMulti(out)
+	})
+	log.RegisterHandler(benchWarnLogHandler{})
+	if debugAllocs <= reshapeAllocs {
+		t.Fatalf("expected debug severity allocs (%v) > warning severity allocs (%v)", debugAllocs, reshapeAllocs)
+	}
+
+	// 3. Verify payload integrity under both Warning and Debug severities.
+	for _, h := range []log.Handler{benchWarnLogHandler{}, benchDebugLogHandler{}} {
+		log.RegisterHandler(h)
+		b1 := buf.New()
+		_, _ = b1.Write(raw)
+		b2 := buf.New()
+		_, _ = b2.Write(raw[:300])
+		out := ReshapeMultiBuffer(ctx, buf.MultiBuffer{b1, b2})
+		var joined bytes.Buffer
+		for _, seg := range out {
+			if seg.Len() > buf.Size-21 {
+				buf.ReleaseMulti(out)
+				t.Fatalf("reshaped segment length %d exceeds max %d", seg.Len(), buf.Size-21)
+			}
+			_, _ = joined.Write(seg.Bytes())
+		}
+		buf.ReleaseMulti(out)
+		want := append(append([]byte(nil), raw...), raw[:300]...)
+		if !bytes.Equal(joined.Bytes(), want) {
+			t.Fatal("ReshapeMultiBuffer corrupted payload bytes")
+		}
+	}
+	log.RegisterHandler(benchWarnLogHandler{})
+}
+
+func BenchmarkReshapeMultiBuffer(b *testing.B) {
+	log.RegisterHandler(benchWarnLogHandler{})
+	ctx := context.Background()
+	raw := bytes.Repeat([]byte{0xcd}, int(buf.Size))
+	copy(raw[4096:], TlsApplicationDataStart)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		seg1 := buf.New()
+		_, _ = seg1.Write(raw)
+		seg2 := buf.New()
+		_, _ = seg2.Write(raw[:256])
+		out := ReshapeMultiBuffer(ctx, buf.MultiBuffer{seg1, seg2})
+		buf.ReleaseMulti(out)
+	}
+}
+
 func BenchmarkXtlsPadding(b *testing.B) {
 	log.RegisterHandler(benchWarnLogHandler{})
 	ctx := context.Background()

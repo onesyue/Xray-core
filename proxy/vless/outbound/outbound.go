@@ -293,12 +293,24 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		defer ready.cancel()
 		conn = ready.Conn
 	} else {
-		if err := retry.ExponentialBackoff(5, 200).On(func() error {
-			var err error
-			conn, err = dialer.Dial(ctx, rec.Destination)
-			if err != nil {
-				return err
+		if err := retry.ExponentialBackoff(5, 200).OnContext(ctx, nil, func() error {
+			rawConn, dialErr := dialer.Dial(ctx, rec.Destination)
+			if dialErr == nil && ctx.Err() != nil {
+				if rawConn != nil {
+					_ = rawConn.Close()
+				}
+				return ctx.Err()
 			}
+			if dialErr != nil {
+				if rawConn != nil {
+					_ = rawConn.Close()
+				}
+				return dialErr
+			}
+			if rawConn == nil {
+				return errors.New("outbound dialer returned no connection")
+			}
+			conn = rawConn
 			return nil
 		}); err != nil {
 			return errors.New("failed to find an available destination").Base(err)

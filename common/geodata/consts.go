@@ -67,6 +67,7 @@ var privateIPMatcher = sync.OnceValue(func() IPMatcher {
 		"5f00::/16", // Segment Routing (SRv6) SIDs
 		"fc00::/7",  // Unique-Local
 		"fe80::/10", // Link-Local Unicast
+		"fec0::/10", // Site-Local Unicast (RFC 3879, deprecated)
 
 		// https://www.iana.org/assignments/ipv6-multicast-addresses
 		"ff00::/8",

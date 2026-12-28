@@ -304,3 +304,164 @@ func BenchmarkGetREALITYConfigDialContextHook(b *testing.B) {
 		}
 	}
 }
+
+func TestDetectPostHandshakeRecordsLensUsesRegisteredDialContextAndBoundsWait(t *testing.T) {
+	t.Cleanup(func() {
+		reality.RegisterDialContext(nil)
+	})
+
+	var probeCalls atomic.Int32
+	var sawDeadline atomic.Bool
+	reality.RegisterDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		probeCalls.Add(1)
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= 5*time.Second+time.Second {
+			sawDeadline.Store(true)
+		}
+		return nil, context.DeadlineExceeded
+	})
+
+	const (
+		fakeDest = "probe-hook-test.invalid:443"
+		fakeSNI  = "probe-hook-sni.example.com"
+	)
+	for _, alpn := range []string{" 0", " 1", " 2"} {
+		goreality.GlobalPostHandshakeRecordsLens.Delete(fakeDest + " " + fakeSNI + alpn)
+	}
+
+	rc := (&reality.Config{
+		Type:        "tcp",
+		Dest:        fakeDest,
+		ServerNames: []string{fakeSNI},
+	}).GetREALITYConfig()
+
+	goreality.DetectPostHandshakeRecordsLens(rc)
+
+	// Wait briefly for the 6 probe goroutines (3 ALPNs x 2 probes) to finish via the fast-failing hook.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		allReady := true
+		for _, alpn := range []string{" 0", " 1", " 2"} {
+			v, ok := goreality.GlobalPostHandshakeRecordsLens.Load(fakeDest + " " + fakeSNI + alpn)
+			if !ok {
+				allReady = false
+				break
+			}
+			if _, isSlice := v.([]int); !isSlice {
+				allReady = false
+				break
+			}
+		}
+		if allReady && probeCalls.Load() == 6 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if got := probeCalls.Load(); got != 6 {
+		t.Fatalf("DetectPostHandshakeRecordsLens DialContext calls = %d, want 6", got)
+	}
+	if !sawDeadline.Load() {
+		t.Fatal("DetectPostHandshakeRecordsLens probe context had no bounded deadline")
+	}
+	for _, alpn := range []string{" 0", " 1", " 2"} {
+		v, ok := goreality.GlobalPostHandshakeRecordsLens.Load(fakeDest + " " + fakeSNI + alpn)
+		if !ok {
+			t.Fatalf("missing GlobalPostHandshakeRecordsLens entry for %s", alpn)
+		}
+		if _, isSlice := v.([]int); !isSlice {
+			t.Fatalf("GlobalPostHandshakeRecordsLens[%s] stayed %T instead of []int", alpn, v)
+		}
+	}
+}
+
+func TestServerDirectWithoutPreseedReturnsPromptly(t *testing.T) {
+	t.Cleanup(func() {
+		reality.RegisterDialContext(nil)
+	})
+	reality.RegisterDialContext(nil)
+
+	const sni = "direct-no-preseed.example.com"
+	destLn, err := gotls.Listen("tcp", "127.0.0.1:0", &gotls.Config{
+		Certificates: []gotls.Certificate{selfSignedCert(t, sni)},
+		MinVersion:   gotls.VersionTLS13,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destLn.Close()
+	go serveAndDiscard(destLn)
+
+	for _, alpn := range []string{" 0", " 1", " 2"} {
+		goreality.GlobalPostHandshakeRecordsLens.Delete(destLn.Addr().String() + " " + sni + alpn)
+	}
+
+	priv := make([]byte, 32)
+	if _, err := rand.Read(priv); err != nil {
+		t.Fatal(err)
+	}
+	key, err := ecdh.X25519().NewPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortID := []byte{9, 8, 7, 6, 5, 4, 3, 2}
+	serverCfg := (&reality.Config{
+		Dest:        destLn.Addr().String(),
+		Type:        "tcp",
+		ServerNames: []string{sni},
+		PrivateKey:  priv,
+		ShortIds:    [][]byte{shortID},
+	}).GetREALITYConfig()
+
+	srvLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvLn.Close()
+
+	serverReturned := make(chan error, 1)
+	go func() {
+		c, acceptErr := srvLn.Accept()
+		if acceptErr != nil {
+			serverReturned <- acceptErr
+			return
+		}
+		defer c.Close()
+		rc, srvErr := reality.Server(c, serverCfg)
+		if rc != nil {
+			_ = rc.Close()
+		}
+		serverReturned <- srvErr
+	}()
+
+	rawClient, err := net.Dial("tcp", srvLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawClient.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	dest := xnet.TCPDestination(xnet.ParseAddress("127.0.0.1"), xnet.Port(srvLn.Addr().(*net.TCPAddr).Port))
+	uConn, err := reality.UClient(rawClient, &reality.Config{
+		ServerName:  sni,
+		Fingerprint: "chrome",
+		PublicKey:   key.PublicKey().Bytes(),
+		ShortId:     shortID,
+	}, ctx, dest)
+	if err != nil {
+		t.Fatalf("REALITY UClient handshake failed: %v", err)
+	}
+	_ = uConn.Close()
+
+	// goreality.Server polls GlobalPostHandshakeRecordsLens on a 5s ticker when
+	// detection launches concurrently with the first connection; without
+	// ensurePostHandshakeRecordsDetected it never terminated at all.
+	select {
+	case srvErr := <-serverReturned:
+		if srvErr != nil {
+			t.Fatalf("reality.Server returned error: %v", srvErr)
+		}
+	case <-time.After(7 * time.Second):
+		t.Fatal("reality.Server hung waiting on uninitialized GlobalPostHandshakeRecordsLens")
+	}
+}

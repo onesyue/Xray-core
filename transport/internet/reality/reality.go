@@ -66,8 +66,38 @@ func Server(c net.Conn, config *reality.Config) (net.Conn, error) {
 	return ServerContext(context.Background(), c, config)
 }
 
+func ensurePostHandshakeRecordsDetected(config *reality.Config) {
+	if config == nil || len(config.ServerNames) == 0 {
+		return
+	}
+	if config.Dest == "" {
+		for sni := range config.ServerNames {
+			for _, alpn := range [...]string{" 0", " 1", " 2"} {
+				reality.GlobalPostHandshakeRecordsLens.LoadOrStore(config.Dest+" "+sni+alpn, []int{})
+			}
+		}
+		return
+	}
+	missing := false
+	for sni := range config.ServerNames {
+		for _, alpn := range [...]string{" 0", " 1", " 2"} {
+			if _, ok := reality.GlobalPostHandshakeRecordsLens.Load(config.Dest + " " + sni + alpn); !ok {
+				missing = true
+				break
+			}
+		}
+		if missing {
+			break
+		}
+	}
+	if missing {
+		reality.DetectPostHandshakeRecordsLens(config)
+	}
+}
+
 // ServerContext keeps shutdown ownership only until REALITY authentication or fallback completes.
 func ServerContext(ctx context.Context, c net.Conn, config *reality.Config) (net.Conn, error) {
+	ensurePostHandshakeRecordsDetected(config)
 	realityConn, err := reality.Server(ctx, c, config)
 	if err != nil {
 		return nil, err

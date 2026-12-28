@@ -291,6 +291,9 @@ func TestPrivateIPMatcherBlocksAllTransitionAndPrivatePrefixes(t *testing.T) {
 		"::ffff:169.254.169.254",   // IPv4-mapped metadata
 		"fc00::1",
 		"fe80::1",
+		"febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff", // upper bound of fe80::/10
+		"fec0::1", // RFC 3879 deprecated IPv6 site-local fec0::/10
+		"feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", // upper bound of fec0::/10
 	}
 	for _, raw := range blocked {
 		ip := stdnet.ParseIP(raw)
@@ -312,6 +315,8 @@ func TestPrivateIPMatcherBlocksAllTransitionAndPrivatePrefixes(t *testing.T) {
 		"::ffff:8.8.8.8",
 		"2606:4700:4700::1111",
 		"2001:4860:4860::8888",
+		"fe00::1", // outside fc00::/7, fe80::/10, and fec0::/10
+		"fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff", // immediately below fe80::/10
 	}
 	for _, raw := range allowed {
 		ip := stdnet.ParseIP(raw)
@@ -321,5 +326,30 @@ func TestPrivateIPMatcherBlocksAllTransitionAndPrivatePrefixes(t *testing.T) {
 		if m.Match(ip) {
 			t.Errorf("GetPrivateIPMatcher().Match(%q) = true, want false", raw)
 		}
+	}
+}
+
+type failingMultiBufferWriter struct{}
+
+func (failingMultiBufferWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	buf.ReleaseMulti(mb)
+	return stderrors.New("simulated noise write failure")
+}
+
+func TestNoisePacketWriterReleasesCallerMultiBufferOnError(t *testing.T) {
+	w := &NoisePacketWriter{
+		Writer:     failingMultiBufferWriter{},
+		noises:     []*Noise{{ApplyTo: "ip", Packet: []byte{0x01, 0x02}}},
+		firstWrite: true,
+		remoteAddr: net.ParseAddress("1.1.1.1"),
+	}
+	payload := buf.New()
+	_, _ = payload.Write([]byte("caller-udp-payload"))
+	err := w.WriteMultiBuffer(buf.MultiBuffer{payload})
+	if err == nil {
+		t.Fatal("expected error from failing underlying writer")
+	}
+	if !payload.IsEmpty() {
+		t.Fatal("NoisePacketWriter leaked caller MultiBuffer on noise write error")
 	}
 }

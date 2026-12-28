@@ -993,10 +993,12 @@ func (w *NoisePacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 					int64(n.LengthMax)))
 			}
 			if err != nil {
+				buf.ReleaseMulti(mb)
 				return err
 			}
 			err = w.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(noise)})
 			if err != nil {
+				buf.ReleaseMulti(mb)
 				return err
 			}
 
