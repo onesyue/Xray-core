@@ -82,6 +82,15 @@ first_name=John&last_name=Doe&action=Submit`,
 			err:    true,
 		},
 		{
+			input:  "GET /foo.php HTTP/1.1\r\nUser-Agent: curl/8.0\r\nContent-Length: 15\r\n\r\nHost: localhost",
+			domain: "",
+			err:    true,
+		},
+		{
+			input:  "POST /foo.php HTTP/1.1\r\nHost: example.com\r\nContent-Length: 15\r\n\r\nHost: localhost",
+			domain: "example.com",
+		},
+		{
 			input:  `GET /tutorials/other/top-20-mysql-best-practices/ HTTP/1.1`,
 			domain: "",
 			err:    true,
@@ -103,4 +112,28 @@ first_name=John&last_name=Doe&action=Submit`,
 			}
 		}
 	}
+}
+
+func TestSniffHTTPStopsBeforeBodyHost(t *testing.T) {
+	t.Run("body host only", func(t *testing.T) {
+		input := "GET /foo.php HTTP/1.1\r\nUser-Agent: curl/8.0\r\nContent-Length: 15\r\n\r\nHost: localhost"
+		header, err := SniffHTTP([]byte(input), context.TODO())
+		if err == nil {
+			domain := ""
+			if header != nil {
+				domain = header.Domain()
+			}
+			t.Fatalf("sniffed body Host %q", domain)
+		}
+	})
+	t.Run("header host wins", func(t *testing.T) {
+		input := "POST /foo.php HTTP/1.1\r\nHost: example.com\r\nContent-Length: 15\r\n\r\nHost: localhost"
+		header, err := SniffHTTP([]byte(input), context.TODO())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if header.Domain() != "example.com" {
+			t.Fatalf("domain %q", header.Domain())
+		}
+	})
 }
