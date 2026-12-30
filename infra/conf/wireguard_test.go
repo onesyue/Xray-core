@@ -11,13 +11,15 @@ import (
 func TestWireGuardMalformedRemoteDNSNoPanic(t *testing.T) {
 	key := base64.StdEncoding.EncodeToString(make([]byte, 32))
 
-	bad := &WireGuardConfig{
-		IsClient:  true,
-		SecretKey: key,
-		DNS:       []string{"not-an-ip"},
-	}
-	if _, err := bad.Build(); err == nil {
-		t.Fatal("expected error for invalid WireGuard remoteDNS")
+	for _, badDNS := range []string{"not-an-ip", "", "1.1.1.1/32", "1.1.1.1:53"} {
+		bad := &WireGuardConfig{
+			IsClient:  true,
+			SecretKey: key,
+			DNS:       []string{badDNS},
+		}
+		if _, err := bad.Build(); err == nil {
+			t.Fatalf("expected error for invalid WireGuard remoteDNS %q", badDNS)
+		}
 	}
 
 	good := &WireGuardConfig{
@@ -31,7 +33,7 @@ func TestWireGuardMalformedRemoteDNSNoPanic(t *testing.T) {
 }
 
 func TestMalformedOutboundAndXDNSConfigNoPanic(t *testing.T) {
-	t.Run("XDNS rejects brutal congestion", func(t *testing.T) {
+	t.Run("XDNS rejects brutal congestion and accepts bbr", func(t *testing.T) {
 		var xdnsCfg XDNS
 		raw := `{
 			"domains": [{"names": ["example.com"]}],
@@ -42,6 +44,18 @@ func TestMalformedOutboundAndXDNSConfigNoPanic(t *testing.T) {
 		}
 		if _, err := xdnsCfg.Build(); err == nil {
 			t.Fatal("expected error for XDNS brutal congestion")
+		}
+
+		var validXDNS XDNS
+		validRaw := `{
+			"domains": [{"names": ["example.com"]}],
+			"resolvers": [{"addrs": ["1.1.1.1:53"], "quicConfig": {"congestion": "bbr"}}]
+		}`
+		if err := json.Unmarshal([]byte(validRaw), &validXDNS); err != nil {
+			t.Fatalf("unmarshal valid XDNS: %v", err)
+		}
+		if _, err := validXDNS.Build(); err != nil {
+			t.Fatalf("expected valid XDNS with bbr congestion to build, got: %v", err)
 		}
 	})
 

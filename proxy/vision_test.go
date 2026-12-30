@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"net"
 	"testing"
 
@@ -341,4 +342,170 @@ func TestVisionWriterFragmentedTLSRecordsAcrossWrites(t *testing.T) {
 			}
 		})
 	}
+}
+
+type failingWriter struct {
+	err   error
+	calls int
+}
+
+func (w *failingWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	w.calls++
+	buf.ReleaseMulti(mb)
+	return w.err
+}
+
+func TestVisionWriterFragmentedEdgeCases(t *testing.T) {
+	uuid := make([]byte, 16)
+	rand.Read(uuid)
+
+	t.Run("write error with trailing rest aborts without recursing or arming splice", func(t *testing.T) {
+		ad1 := tlsRecord(0x17, 200)
+		ad2 := tlsRecord(0x17, 150)
+		// Partial trailing ad2 forces tlsRecordEnd to return end=len(ad1) < mb.Len(),
+		// producing a non-empty rest slice.
+		stream := append(append([]byte(nil), ad1...), ad2[:60]...)
+
+		state := NewTrafficState(uuid)
+		state.NumberOfPacketToFilter = 0
+		state.IsTLS, state.IsTLS12orAbove, state.EnableXtls = true, true, true
+
+		inbound := &session.Inbound{CanSpliceCopy: 2}
+		ctx := session.ContextWithInbound(context.Background(), inbound)
+
+		wantErr := errors.New("injected write failure")
+		fw, raw := &failingWriter{err: wantErr}, &recordConn{}
+		w := NewVisionWriter(fw, state, false, ctx, raw, nil, nil)
+
+		if err := w.WriteMultiBuffer(splitTinyMultiBuffer(stream, 17, false)); !errors.Is(err, wantErr) {
+			t.Fatalf("WriteMultiBuffer() error = %v, want %v", err, wantErr)
+		}
+		if fw.calls != 1 {
+			t.Fatalf("padded writer calls = %d, want 1", fw.calls)
+		}
+		if raw.written.Len() != 0 {
+			t.Fatalf("raw conn wrote %d bytes after padded write error, want 0", raw.written.Len())
+		}
+		if inbound.CanSpliceCopy != 2 {
+			t.Fatalf("CanSpliceCopy = %d, want 2 (unchanged on error)", inbound.CanSpliceCopy)
+		}
+	})
+
+	t.Run("uplink split never arms inbound CanSpliceCopy", func(t *testing.T) {
+		ad1 := tlsRecord(0x17, 180)
+		ad2 := tlsRecord(0x17, 120)
+		first := append(append([]byte(nil), ad1...), ad2[:50]...)
+		second := ad2[50:]
+
+		state := NewTrafficState(uuid)
+		state.NumberOfPacketToFilter = 0
+		state.IsTLS, state.IsTLS12orAbove, state.EnableXtls = true, true, true
+
+		inbound := &session.Inbound{CanSpliceCopy: 2}
+		ctx := session.ContextWithInbound(context.Background(), inbound)
+
+		padded, raw := &recordWriter{}, &recordConn{}
+		w := NewVisionWriter(padded, state, true, ctx, raw, nil, nil)
+
+		if err := w.WriteMultiBuffer(splitTinyMultiBuffer(first, 11, false)); err != nil {
+			t.Fatalf("WriteMultiBuffer(first) failed: %v", err)
+		}
+		if err := w.WriteMultiBuffer(splitTinyMultiBuffer(second, 11, false)); err != nil {
+			t.Fatalf("WriteMultiBuffer(second) failed: %v", err)
+		}
+		if inbound.CanSpliceCopy != 2 {
+			t.Fatalf("uplink modified inbound.CanSpliceCopy = %d, want 2", inbound.CanSpliceCopy)
+		}
+		if !bytes.Equal(raw.written.Bytes(), ad2) {
+			t.Fatalf("raw conn wrote %d bytes, want full trailing ad2 (%d bytes)", raw.written.Len(), len(ad2))
+		}
+	})
+
+	t.Run("non-XTLS TLS finishes with CommandPaddingEnd and stays on padded writer", func(t *testing.T) {
+		ad1 := tlsRecord(0x17, 160)
+		ad2 := tlsRecord(0x17, 140)
+		first := append(append([]byte(nil), ad1...), ad2[:55]...)
+		second := ad2[55:]
+		stream := append(append([]byte(nil), ad1...), ad2...)
+
+		state := NewTrafficState(uuid)
+		state.NumberOfPacketToFilter = 0
+		state.IsTLS, state.IsTLS12orAbove, state.EnableXtls = true, true, false
+
+		inbound := &session.Inbound{CanSpliceCopy: 2}
+		ctx := session.ContextWithInbound(context.Background(), inbound)
+
+		padded, raw := &recordWriter{}, &recordConn{}
+		w := NewVisionWriter(padded, state, false, ctx, raw, nil, nil)
+
+		if err := w.WriteMultiBuffer(splitTinyMultiBuffer(first, 23, false)); err != nil {
+			t.Fatalf("WriteMultiBuffer(first) failed: %v", err)
+		}
+		if err := w.WriteMultiBuffer(splitTinyMultiBuffer(second, 23, false)); err != nil {
+			t.Fatalf("WriteMultiBuffer(second) failed: %v", err)
+		}
+		if raw.written.Len() != 0 {
+			t.Fatalf("non-XTLS wrote %d bytes to raw conn, want 0", raw.written.Len())
+		}
+		if inbound.CanSpliceCopy != 2 {
+			t.Fatalf("non-XTLS armed CanSpliceCopy = %d, want 2", inbound.CanSpliceCopy)
+		}
+
+		reader := NewTrafficState(uuid)
+		var out []byte
+		for _, b := range padded.mb {
+			if reader.Outbound.CurrentCommand == int(CommandPaddingEnd) {
+				out = append(out, b.Bytes()...)
+				continue
+			}
+			out = append(out, XtlsUnpadding(b, reader, false, context.Background()).Bytes()...)
+		}
+		if reader.Outbound.CurrentCommand != int(CommandPaddingEnd) {
+			t.Fatalf("CurrentCommand = %d, want %d (CommandPaddingEnd)", reader.Outbound.CurrentCommand, CommandPaddingEnd)
+		}
+		if !bytes.Equal(out, stream) {
+			t.Fatalf("reconstructed %d bytes != original %d bytes", len(out), len(stream))
+		}
+	})
+
+	t.Run("large handshake split across 3 writes stays padded until subsequent appdata completes", func(t *testing.T) {
+		hs := tlsRecord(0x16, 450)
+		ad1 := tlsRecord(0x17, 220)
+		ad2 := tlsRecord(0x17, 180)
+		stream := bytes.Join([][]byte{hs, ad1, ad2}, nil)
+
+		state := NewTrafficState(uuid)
+		state.NumberOfPacketToFilter = 0
+		state.IsTLS, state.IsTLS12orAbove, state.EnableXtls = true, true, true
+
+		padded, raw := &recordWriter{}, &recordConn{}
+		w := NewVisionWriter(padded, state, false, context.Background(), raw, nil, nil)
+
+		// Split handshake across 3 writes; 3rd write ends with hs tail + full ad1,
+		// so tlsRecordEnd must see carried handshake (end==0) and only switch on ad2.
+		batches := []int{150, 150, len(hs) - 300 + len(ad1), len(ad2)}
+		for pos, idx := 0, 0; pos < len(stream); idx++ {
+			n := batches[idx]
+			if err := w.WriteMultiBuffer(splitTinyMultiBuffer(stream[pos:pos+n], 19, false)); err != nil {
+				t.Fatalf("batch %d failed: %v", idx, err)
+			}
+			pos += n
+		}
+
+		reader := NewTrafficState(uuid)
+		var content []byte
+		for _, b := range padded.mb {
+			content = append(content, XtlsUnpadding(b, reader, false, context.Background()).Bytes()...)
+		}
+		if reader.Outbound.CurrentCommand != int(CommandPaddingDirect) {
+			t.Fatalf("CurrentCommand = %d, want %d (CommandPaddingDirect)", reader.Outbound.CurrentCommand, CommandPaddingDirect)
+		}
+		if len(content) != len(stream) || raw.written.Len() != 0 {
+			t.Fatalf("expected handshake+ad1+ad2 padded (%d bytes) and 0 raw, got padded=%d raw=%d",
+				len(stream), len(content), raw.written.Len())
+		}
+		if !bytes.Equal(content, stream) {
+			t.Fatalf("unpadded stream mismatch")
+		}
+	})
 }

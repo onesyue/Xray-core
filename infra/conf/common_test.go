@@ -246,4 +246,7 @@ func TestAddressZeroValueSafe(t *testing.T) {
 	if built == nil || !built.AsAddress().Family().IsIP() || built.AsAddress().String() != "0.0.0.0" {
 		t.Fatalf("zero Address.Build() = %v, want AnyIP (0.0.0.0)", built)
 	}
+	if nilAddr.Build() != nil {
+		t.Fatalf("nil Address.Build() = %v, want nil", nilAddr.Build())
+	}
 }

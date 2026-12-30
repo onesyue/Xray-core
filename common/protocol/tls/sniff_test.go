@@ -259,3 +259,74 @@ func TestSniffTLSIncompleteClientHelloNeedMoreData(t *testing.T) {
 		})
 	}
 }
+
+func TestIsValidTLSVersionBounds(t *testing.T) {
+	cases := []struct {
+		major, minor byte
+		want         bool
+	}{
+		{2, 3, false},
+		{3, 0, false},
+		{3, 1, true},
+		{3, 2, true},
+		{3, 3, true},
+		{3, 4, true},
+		{3, 5, false},
+		{4, 1, false},
+	}
+	for _, tc := range cases {
+		if got := IsValidTLSVersion(tc.major, tc.minor); got != tc.want {
+			t.Errorf("IsValidTLSVersion(%d, %d) = %v, want %v", tc.major, tc.minor, got, tc.want)
+		}
+	}
+}
+
+func TestSniffTLSEdgeBoundaries(t *testing.T) {
+	record := buildLargeTLSClientHelloRecord("bounds.example.org", 1600)
+
+	t.Run("max legal record length 16384 requests more data when truncated", func(t *testing.T) {
+		buf := append([]byte(nil), record[:64]...)
+		binary.BigEndian.PutUint16(buf[3:5], 16384)
+		h, err := SniffTLS(buf)
+		if h != nil || !errors.Is(err, protocol.ErrProtoNeedMoreData) {
+			t.Fatalf("headerLen=16384 truncated: got (%v, %v), want (nil, ErrProtoNeedMoreData)", h, err)
+		}
+	})
+
+	t.Run("additional definitive rejections", func(t *testing.T) {
+		badCases := []struct {
+			name   string
+			mutate func([]byte)
+		}{
+			{"non-handshake record type 0x17", func(b []byte) { b[0] = 0x17 }},
+			{"invalid record major 0x02", func(b []byte) { b[1] = 0x02 }},
+			{"invalid record major 0x04", func(b []byte) { b[1] = 0x04 }},
+			{"invalid handshake major 0x02", func(b []byte) { b[9] = 0x02 }},
+			{"invalid handshake major 0x04", func(b []byte) { b[9] = 0x04 }},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				buf := append([]byte(nil), record[:64]...)
+				tc.mutate(buf)
+				h, err := SniffTLS(buf)
+				if h != nil || err == nil || errors.Is(err, common.ErrNoClue) || errors.Is(err, protocol.ErrProtoNeedMoreData) {
+					t.Fatalf("got (%v, %v), want definitive non-TLS rejection", h, err)
+				}
+			})
+		}
+	})
+
+	t.Run("TLS 1.0-1.3 record and handshake version combinations", func(t *testing.T) {
+		for _, recMinor := range []byte{1, 2, 3, 4} {
+			for _, hsMinor := range []byte{1, 2, 3, 4} {
+				buf := append([]byte(nil), record...)
+				buf[2] = recMinor
+				buf[10] = hsMinor
+				h, err := SniffTLS(buf)
+				if err != nil || h == nil || h.Domain() != "bounds.example.org" {
+					t.Fatalf("recMinor=%d hsMinor=%d: got (%v, %v), want bounds.example.org", recMinor, hsMinor, h, err)
+				}
+			}
+		}
+	})
+}

@@ -258,3 +258,114 @@ func TestVLessMalformedEncryptionNoPanic(t *testing.T) {
 		t.Fatal("expected error for vnext: [null]")
 	}
 }
+
+func TestVLessEncryptionAltKeysMultiSegmentAndFallbacks(t *testing.T) {
+	key32 := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	key64 := base64.RawURLEncoding.EncodeToString(make([]byte, 64))
+	key1184 := base64.RawURLEncoding.EncodeToString(make([]byte, 1184))
+	key24 := base64.RawURLEncoding.EncodeToString(make([]byte, 24)) // >20 base64 chars, invalid decoded len
+
+	t.Run("inbound native single seconds no padding 64B key", func(t *testing.T) {
+		cfg := &VLessInboundConfig{
+			Decryption: "mlkem768x25519plus.native.600s." + key64,
+		}
+		msg, err := cfg.Build()
+		if err != nil {
+			t.Fatalf("Build() failed: %v", err)
+		}
+		inCfg := msg.(*inbound.Config)
+		if inCfg.Decryption != key64 || inCfg.Padding != "" || inCfg.XorMode != 0 || inCfg.SecondsFrom != 600 || inCfg.SecondsTo != 0 {
+			t.Fatalf("unexpected inbound config: keyLen=%d padding=%q xor=%d sec=%d-%d",
+				len(inCfg.Decryption), inCfg.Padding, inCfg.XorMode, inCfg.SecondsFrom, inCfg.SecondsTo)
+		}
+	})
+
+	t.Run("inbound multi-segment padding and multi-key chain", func(t *testing.T) {
+		cfg := &VLessInboundConfig{
+			Decryption: "mlkem768x25519plus.random.10-30s.100-111-1111.75-0-111." + key32 + "." + key64,
+		}
+		msg, err := cfg.Build()
+		if err != nil {
+			t.Fatalf("Build() failed: %v", err)
+		}
+		inCfg := msg.(*inbound.Config)
+		wantKey := key32 + "." + key64
+		if inCfg.Decryption != wantKey || inCfg.Padding != "100-111-1111.75-0-111" || inCfg.XorMode != 2 || inCfg.SecondsFrom != 10 || inCfg.SecondsTo != 30 {
+			t.Fatalf("unexpected multi-key inbound config: key=%q padding=%q xor=%d sec=%d-%d",
+				inCfg.Decryption, inCfg.Padding, inCfg.XorMode, inCfg.SecondsFrom, inCfg.SecondsTo)
+		}
+	})
+
+	t.Run("inbound rejects 1184B outbound key, 24B key, short segment list, wrong scheme, and fallbacks with decryption", func(t *testing.T) {
+		for _, dec := range []string{
+			"mlkem768x25519plus.native.600s",
+			"aes-128-gcm.native.600s." + key32,
+			"mlkem768x25519plus.native.600s." + key1184,
+			"mlkem768x25519plus.native.600s." + key24,
+			"mlkem768x25519plus.native.600s." + key32 + "." + key24,
+		} {
+			if _, err := (&VLessInboundConfig{Decryption: dec}).Build(); err == nil {
+				t.Fatalf("expected inbound Build error for %q", dec)
+			}
+		}
+		withFallbacks := &VLessInboundConfig{
+			Decryption: "mlkem768x25519plus.native.600s." + key32,
+			Fallbacks:  []*VLessInboundFallback{{Dest: json.RawMessage(`"127.0.0.1:80"`)}},
+		}
+		if _, err := withFallbacks.Build(); err == nil {
+			t.Fatal("expected error when fallbacks are combined with non-none decryption")
+		}
+	})
+
+	t.Run("outbound native 1rtt 1184B alt key and multi-key chain", func(t *testing.T) {
+		raw, _ := json.Marshal(map[string]any{
+			"address":    "example.com",
+			"port":       443,
+			"id":         "27848739-7e62-4138-9fd3-098a63964b6b",
+			"encryption": "mlkem768x25519plus.native.1rtt." + key32 + "." + key1184,
+		})
+		cfg := new(VLessOutboundConfig)
+		if err := json.Unmarshal(raw, cfg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		msg, err := cfg.Build()
+		if err != nil {
+			t.Fatalf("Build() failed: %v", err)
+		}
+		outCfg := msg.(*outbound.Config)
+		accInst, err := outCfg.Vnext.User.Account.GetInstance()
+		if err != nil {
+			t.Fatalf("GetInstance: %v", err)
+		}
+		acc := accInst.(*vless.Account)
+		wantKey := key32 + "." + key1184
+		if acc.Encryption != wantKey || acc.Padding != "" || acc.XorMode != 0 || acc.Seconds != 0 {
+			t.Fatalf("unexpected outbound config: keyLen=%d padding=%q xor=%d sec=%d",
+				len(acc.Encryption), acc.Padding, acc.XorMode, acc.Seconds)
+		}
+	})
+
+	t.Run("outbound rejects 64B inbound key, 24B key, short segment list, and wrong scheme", func(t *testing.T) {
+		for _, enc := range []string{
+			"mlkem768x25519plus.native.1rtt",
+			"aes-128-gcm.native.1rtt." + key32,
+			"mlkem768x25519plus.native.1rtt." + key64,
+			"mlkem768x25519plus.native.1rtt." + key24,
+			"mlkem768x25519plus.native.1rtt." + key32 + "." + key64,
+		} {
+			raw, _ := json.Marshal(map[string]any{
+				"address":    "example.com",
+				"port":       443,
+				"id":         "27848739-7e62-4138-9fd3-098a63964b6b",
+				"encryption": enc,
+			})
+			cfg := new(VLessOutboundConfig)
+			if err := json.Unmarshal(raw, cfg); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if _, err := cfg.Build(); err == nil {
+				t.Fatalf("expected outbound Build error for %q", enc)
+			}
+		}
+	})
+}
