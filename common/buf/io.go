@@ -58,6 +58,11 @@ func (r *TimeoutWrapperReader) Interrupt() {
 	_ = common.Interrupt(r.Reader)
 }
 
+// Close implements io.Closer.
+func (r *TimeoutWrapperReader) Close() error {
+	return common.Close(r.Reader)
+}
+
 // ReturnAnError and Recover preserve the pipe-reader control surface when a
 // mux session is wrapped for timeout and accounting.
 func (r *TimeoutWrapperReader) ReturnAnError(err error) {
