@@ -83,6 +83,9 @@ func (v *HTTPClientConfig) Build() (proto.Message, error) {
 		return nil, errors.New(`HTTP settings: "servers" should have one and only one member. Multiple endpoints in "servers" should use multiple HTTP outbounds and routing balancer instead`)
 	}
 	for _, serverConfig := range v.Servers {
+		if serverConfig == nil || serverConfig.Address == nil {
+			return nil, errors.New(`HTTP servers: "address" is not set`)
+		}
 		if len(serverConfig.Users) > 1 {
 			return nil, errors.New(`HTTP servers: "users" should have one member at most. Multiple members in "users" should use multiple HTTP outbounds and routing balancer instead`)
 		}

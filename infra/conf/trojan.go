@@ -61,7 +61,7 @@ func (c *TrojanClientConfig) Build() (proto.Message, error) {
 	config := &trojan.ClientConfig{}
 
 	for _, rec := range c.Servers {
-		if rec.Address == nil {
+		if rec == nil || rec.Address == nil {
 			return nil, errors.New("Trojan server address is not set.")
 		}
 		if rec.Port == 0 {

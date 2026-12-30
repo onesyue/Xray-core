@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/session"
 )
 
 type recordConn struct {
@@ -237,5 +238,107 @@ func TestTlsRecordEndSplitHeadersAndZeroAlloc(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("tlsRecordEnd allocated %v times/op, want 0", allocs)
+	}
+}
+
+func TestVisionWriterFragmentedTLSRecordsAcrossWrites(t *testing.T) {
+	uuid := make([]byte, 16)
+	rand.Read(uuid)
+
+	hs := tlsRecord(0x16, 120)
+	ad1 := tlsRecord(0x17, 400)
+	ad2 := tlsRecord(0x17, 300)
+	ad3 := tlsRecord(0x17, 250)
+
+	cases := []struct {
+		name     string
+		stream   []byte
+		batches  []int
+		segStep  int
+		wantEnd  int
+		isUplink bool
+	}{
+		{
+			name:     "handshake then fragmented appdata across tiny multi-segment writes",
+			stream:   bytes.Join([][]byte{hs, ad1, ad2}, nil),
+			batches:  []int{len(hs) + 17, 113, 140, 200, len(ad2)},
+			segStep:  7,
+			wantEnd:  len(hs) + len(ad1),
+			isUplink: true,
+		},
+		{
+			name:     "appdata record split across 4 writes with trailing record in last write",
+			stream:   bytes.Join([][]byte{ad1, ad2, ad3}, nil),
+			batches:  []int{90, 110, 100, 150, len(ad2) + len(ad3)},
+			segStep:  13,
+			wantEnd:  len(ad1),
+			isUplink: true,
+		},
+		{
+			name:     "downlink split with trailing rest arms CanSpliceCopy after recursive write",
+			stream:   bytes.Join([][]byte{ad1, ad2}, nil),
+			batches:  []int{100, len(ad1) - 100 + 80, len(ad2) - 80},
+			segStep:  19,
+			wantEnd:  len(ad1),
+			isUplink: false,
+		},
+		{
+			name:     "header cut across write boundary recovers cleanly on next record",
+			stream:   bytes.Join([][]byte{ad1, ad2, ad3}, nil),
+			batches:  []int{len(ad1) + 2, len(ad2) - 2 + len(ad3)},
+			segStep:  5,
+			wantEnd:  len(ad1),
+			isUplink: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			state := NewTrafficState(uuid)
+			state.NumberOfPacketToFilter = 0
+			state.IsTLS, state.IsTLS12orAbove, state.EnableXtls = true, true, true
+
+			inbound := &session.Inbound{CanSpliceCopy: 2}
+			ctx := session.ContextWithInbound(context.Background(), inbound)
+
+			padded, raw := &recordWriter{}, &recordConn{}
+			w := NewVisionWriter(padded, state, tc.isUplink, ctx, raw, nil, nil)
+
+			for pos, idx := 0, 0; pos < len(tc.stream); idx++ {
+				n := len(tc.stream) - pos
+				if idx < len(tc.batches) && tc.batches[idx] < n {
+					n = tc.batches[idx]
+				}
+				mb := splitTinyMultiBuffer(tc.stream[pos:pos+n], tc.segStep, false)
+				if err := w.WriteMultiBuffer(mb); err != nil {
+					t.Fatalf("WriteMultiBuffer(%d..%d) failed: %v", pos, pos+n, err)
+				}
+				pos += n
+			}
+
+			reader := NewTrafficState(uuid)
+			var content []byte
+			for _, b := range padded.mb {
+				content = append(content, XtlsUnpadding(b, reader, tc.isUplink, context.Background()).Bytes()...)
+			}
+			gotCmd := reader.Inbound.CurrentCommand
+			if !tc.isUplink {
+				gotCmd = reader.Outbound.CurrentCommand
+			}
+			if gotCmd != int(CommandPaddingDirect) {
+				t.Fatalf("CurrentCommand = %d, want %d (CommandPaddingDirect)", gotCmd, CommandPaddingDirect)
+			}
+			if len(content) != tc.wantEnd {
+				t.Fatalf("padding ended at %d, want %d", len(content), tc.wantEnd)
+			}
+			if !tc.isUplink && inbound.CanSpliceCopy != 1 {
+				t.Fatalf("downlink CanSpliceCopy = %d, want 1 after recursive rest write", inbound.CanSpliceCopy)
+			}
+			reconstructed := append(content, raw.written.Bytes()...)
+			if !bytes.Equal(reconstructed, tc.stream) {
+				t.Fatalf("reconstructed %d bytes (padded %d + raw %d) != stream %d bytes",
+					len(reconstructed), len(content), raw.written.Len(), len(tc.stream))
+			}
+		})
 	}
 }

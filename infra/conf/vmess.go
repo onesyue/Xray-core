@@ -137,11 +137,11 @@ func (c *VMessOutboundConfig) Build() (proto.Message, error) {
 		return nil, errors.New(`VMess settings: "vnext" should have one and only one member. Multiple endpoints in "vnext" should use multiple VMess outbounds and routing balancer instead`)
 	}
 	for _, rec := range c.Receivers {
+		if rec == nil || rec.Address == nil {
+			return nil, errors.New(`VMess vnext: "address" is not set`)
+		}
 		if len(rec.Users) != 1 {
 			return nil, errors.New(`VMess vnext: "users" should have one and only one member. Multiple members in "users" should use multiple VMess outbounds and routing balancer instead`)
-		}
-		if rec.Address == nil {
-			return nil, errors.New(`VMess vnext: "address" is not set`)
 		}
 		spec := &protocol.ServerEndpoint{
 			Address: rec.Address.Build(),

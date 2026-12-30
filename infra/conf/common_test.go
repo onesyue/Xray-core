@@ -227,3 +227,23 @@ func TestInvalidUserJson(t *testing.T) {
 		t.Error("nil error")
 	}
 }
+
+func TestAddressZeroValueSafe(t *testing.T) {
+	var zero Address
+	raw, err := zero.MarshalJSON()
+	if err != nil {
+		t.Fatalf("zero Address.MarshalJSON() error = %v", err)
+	}
+	if string(raw) != `"0.0.0.0"` {
+		t.Fatalf("zero Address.MarshalJSON() = %s, want %q", raw, "0.0.0.0")
+	}
+	var nilAddr *Address
+	rawNil, err := nilAddr.MarshalJSON()
+	if err != nil || string(rawNil) != `"0.0.0.0"` {
+		t.Fatalf("nil Address.MarshalJSON() = (%s, %v), want (\"0.0.0.0\", nil)", rawNil, err)
+	}
+	built := zero.Build()
+	if built == nil || !built.AsAddress().Family().IsIP() || built.AsAddress().String() != "0.0.0.0" {
+		t.Fatalf("zero Address.Build() = %v, want AnyIP (0.0.0.0)", built)
+	}
+}

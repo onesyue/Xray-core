@@ -100,6 +100,9 @@ func (v *SocksClientConfig) Build() (proto.Message, error) {
 		return nil, errors.New(`SOCKS settings: "servers" should have one and only one member. Multiple endpoints in "servers" should use multiple SOCKS outbounds and routing balancer instead`)
 	}
 	for _, serverConfig := range v.Servers {
+		if serverConfig == nil || serverConfig.Address == nil {
+			return nil, errors.New(`SOCKS servers: "address" is not set`)
+		}
 		if len(serverConfig.Users) > 1 {
 			return nil, errors.New(`SOCKS servers: "users" should have one member at most. Multiple members in "users" should use multiple SOCKS outbounds and routing balancer instead`)
 		}

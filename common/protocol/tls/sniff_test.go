@@ -1,8 +1,12 @@
 package tls_test
 
 import (
+	"encoding/binary"
+	"errors"
 	"testing"
 
+	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/protocol"
 	. "github.com/xtls/xray-core/common/protocol/tls"
 )
 
@@ -157,5 +161,101 @@ func TestTLSHeaders(t *testing.T) {
 				t.Error("expect domain ", test.domain, " but got ", header.Domain())
 			}
 		}
+	}
+}
+
+func buildLargeTLSClientHelloRecord(sni string, paddingBytes int) []byte {
+	// SNI extension (type 0x0000)
+	sniBytes := []byte(sni)
+	sniEntryLen := 3 + len(sniBytes)
+	sniExt := make([]byte, 0, 4+2+sniEntryLen)
+	sniExt = binary.BigEndian.AppendUint16(sniExt, 0x0000)
+	sniExt = binary.BigEndian.AppendUint16(sniExt, uint16(2+sniEntryLen))
+	sniExt = binary.BigEndian.AppendUint16(sniExt, uint16(sniEntryLen))
+	sniExt = append(sniExt, 0x00)
+	sniExt = binary.BigEndian.AppendUint16(sniExt, uint16(len(sniBytes)))
+	sniExt = append(sniExt, sniBytes...)
+
+	// Padding extension (type 0x0015) to push ClientHello past 1500B MTU (like PQ MLKEM768)
+	padExt := make([]byte, 4+paddingBytes)
+	binary.BigEndian.PutUint16(padExt[0:2], 0x0015)
+	binary.BigEndian.PutUint16(padExt[2:4], uint16(paddingBytes))
+
+	exts := append(sniExt, padExt...)
+
+	body := make([]byte, 0, 39+4+2+2+len(exts))
+	body = append(body, 0x03, 0x03)             // legacy_version TLS 1.2
+	body = append(body, make([]byte, 32)...)    // random
+	body = append(body, 0x00)                   // session_id len
+	body = append(body, 0x00, 0x02, 0x13, 0x01) // cipher_suites
+	body = append(body, 0x01, 0x00)             // compression_methods
+	body = binary.BigEndian.AppendUint16(body, uint16(len(exts)))
+	body = append(body, exts...)
+
+	hs := make([]byte, 4+len(body))
+	hs[0] = 0x01 // ClientHello
+	hs[1] = byte(len(body) >> 16)
+	hs[2] = byte(len(body) >> 8)
+	hs[3] = byte(len(body))
+	copy(hs[4:], body)
+
+	record := make([]byte, 5+len(hs))
+	record[0] = 0x16 // Handshake
+	record[1] = 0x03
+	record[2] = 0x01 // Record version TLS 1.0
+	binary.BigEndian.PutUint16(record[3:5], uint16(len(hs)))
+	copy(record[5:], hs)
+	return record
+}
+
+func TestSniffTLSIncompleteClientHelloNeedMoreData(t *testing.T) {
+	record := buildLargeTLSClientHelloRecord("pq-mtu.example.com", 1600)
+	if len(record) <= 1500 {
+		t.Fatalf("expected record > 1500 bytes, got %d", len(record))
+	}
+
+	// Fewer than 11 bytes cannot validate the ClientHello header yet.
+	for _, n := range []int{0, 1, 5, 10} {
+		h, err := SniffTLS(record[:n])
+		if h != nil || !errors.Is(err, common.ErrNoClue) {
+			t.Fatalf("prefix %d: got (%v, %v), want (nil, common.ErrNoClue)", n, h, err)
+		}
+	}
+
+	// Truncated valid ClientHello at MTU boundaries must request more data.
+	for _, cut := range []int{11, 64, 512, 1200, 1460, len(record) - 1} {
+		h, err := SniffTLS(record[:cut])
+		if h != nil || !errors.Is(err, protocol.ErrProtoNeedMoreData) {
+			t.Fatalf("cut %d: got (%v, %v), want (nil, protocol.ErrProtoNeedMoreData)", cut, h, err)
+		}
+	}
+
+	// Complete record extracts SNI cleanly.
+	h, err := SniffTLS(record)
+	if err != nil || h == nil || h.Protocol() != "tls" || h.Domain() != "pq-mtu.example.com" {
+		t.Fatalf("complete record: got (%v, %v), want domain pq-mtu.example.com", h, err)
+	}
+
+	// Invalid headers must be rejected outright, not treated as ErrProtoNeedMoreData.
+	badCases := []struct {
+		name   string
+		mutate func([]byte)
+	}{
+		{"invalid record minor 0x00 (SSL 3.0)", func(b []byte) { b[2] = 0x00 }},
+		{"invalid record minor 0x05", func(b []byte) { b[2] = 0x05 }},
+		{"non-ClientHello handshake type", func(b []byte) { b[5] = 0x02 }},
+		{"invalid handshake minor 0x00", func(b []byte) { b[10] = 0x00 }},
+		{"invalid handshake minor 0x05", func(b []byte) { b[10] = 0x05 }},
+		{"record length exceeds 16384", func(b []byte) { binary.BigEndian.PutUint16(b[3:5], 16385) }},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := append([]byte(nil), record[:64]...)
+			tc.mutate(buf)
+			h, err := SniffTLS(buf)
+			if h != nil || err == nil || errors.Is(err, common.ErrNoClue) || errors.Is(err, protocol.ErrProtoNeedMoreData) {
+				t.Fatalf("got (%v, %v), want definitive non-TLS/non-ClientHello rejection", h, err)
+			}
+		})
 	}
 }
